@@ -265,6 +265,11 @@ export class FlintTerminalUI {
           `${prefix} ${ANSI.amber}! Budget warning [${ev.scope}${ev.agentId ? `:${ev.agentId}` : ""}] ${Math.round(ev.ratio * 100)}% ($${ev.costUsd.toFixed(2)}/$${ev.limitUsd.toFixed(2)})${ANSI.reset}`,
         );
         break;
+      case "watchdog_alert":
+        this.writeLine(
+          `${prefix} ${ANSI.amber}! Watchdog [${ev.agentId} · ${ev.reason}]: ${ev.detail}${ANSI.reset}`,
+        );
+        break;
       case "telemetry_updated":
         this.lastTelemetry = ev.telemetry;
         if (!isTty) {

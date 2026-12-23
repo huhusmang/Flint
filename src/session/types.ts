@@ -15,8 +15,9 @@ import type {
 export type SessionStreamEvent =
   | { type: "text_delta"; delta: string }
   | { type: "thinking_delta"; delta: string }
-  | { type: "tool_start"; toolName: string; argsPreview: string }
-  | { type: "tool_end"; toolName: string; isError: boolean; resultPreview: string }
+  | { type: "tool_start"; toolCallId?: string; toolName: string; argsPreview: string }
+  | { type: "tool_output"; toolCallId?: string; toolName?: string; chunk: string }
+  | { type: "tool_end"; toolCallId?: string; toolName: string; isError: boolean; resultPreview: string }
   | { type: "user_message_started"; text: string }
   | { type: "usage"; usage: TokenUsageDelta }
   | { type: "turn_end"; text: string }
@@ -44,7 +45,10 @@ export interface AgentSession {
   readonly modelSpec: ModelSpec;
   isStreaming(): boolean;
   prompt(message: string): Promise<string>;
-  deliverPrompt(message: string, behavior: DeliveryBehavior): Promise<"steered" | "queued" | "interrupted">;
+  deliverPrompt(
+    message: string,
+    behavior: DeliveryBehavior,
+  ): Promise<"steered" | "queued" | "interrupted" | "interrupted_unresponsive">;
   abort(): Promise<void>;
   compact(instructions?: string): Promise<void>;
   subscribe(listener: (event: SessionStreamEvent) => void): () => void;
@@ -72,7 +76,11 @@ export interface AgentSessionCreateOptions {
   allowFactWrite: boolean;
   allowClaimWrite: boolean;
   allowVerifiedWrite: boolean;
-  onBlackboardWrite?: (kind: "fact" | "claim" | "note" | "verified", relPath: string) => void;
+  allowEnvNotesWrite?: boolean;
+  onBlackboardWrite?: (
+    kind: "fact" | "claim" | "note" | "verified" | "env_note",
+    relPath: string,
+  ) => void;
 }
 
 export type AgentSessionFactory = (opts: AgentSessionCreateOptions) => Promise<AgentSession>;

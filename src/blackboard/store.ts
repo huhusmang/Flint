@@ -21,6 +21,7 @@ type Input<K extends keyof IBlackboardStore> = IBlackboardStore[K] extends (inpu
   ? T
   : never;
 
+const FACTS_INDEX_REL = "facts/.index.json";
 const INDEX_REL = "claims/.index.json";
 const RUN_META_REL = "run-meta.json";
 const REPORT_REL = "REPORT.md";
@@ -211,14 +212,80 @@ export class BlackboardStore implements IBlackboardStore {
   async init(): Promise<void> {
     fs.mkdirSync(this.auditDir, { recursive: true, mode: 0o700 });
     this.root = fs.realpathSync(this.auditDir);
-    for (const dir of ["facts", "claims", "notes", "verified", "logs"]) {
+    for (const dir of ["facts", "claims", "notes", "verified", "verified/_env", "logs"]) {
       fs.mkdirSync(this.file(dir), { recursive: true, mode: 0o700 });
     }
+    this.reconcileFacts();
     this.reconcileClaims();
   }
 
+  private loadFactsIndex(): FactRecord[] {
+    if (!fs.existsSync(this.file(FACTS_INDEX_REL))) return [];
+    try {
+      return JSON.parse(this.read(FACTS_INDEX_REL)) as FactRecord[];
+    } catch {
+      return [];
+    }
+  }
+
+  private saveFactsIndex(facts: FactRecord[]): void {
+    const sorted = [...facts].sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+    this.replace(FACTS_INDEX_REL, JSON.stringify(sorted, null, 2) + "\n");
+  }
+
+  private reconcileFacts(): FactRecord[] {
+    const facts = this.loadFactsIndex();
+    const byRelPath = new Map(facts.map((f) => [f.relPath, f]));
+    const usedIds = new Set(facts.map((f) => f.id));
+    const dir = this.file("facts");
+    if (!fs.existsSync(dir)) return facts;
+
+    let changed = false;
+    for (const name of fs.readdirSync(dir).sort()) {
+      if (!name.endsWith(".md") || name.startsWith(".")) continue;
+      const relPath = `facts/${name}`;
+      if (byRelPath.has(relPath)) continue;
+
+      const filePath = this.file(relPath);
+      const { meta, content } = parseStored<FactRecord>(this.read(relPath));
+      const match = FACT_NAME_RE.exec(name);
+      const parsed = parseFactMarkdown(content, name);
+      const candidateId = meta?.id ?? match?.[1];
+      const id =
+        candidateId && !usedIds.has(candidateId)
+          ? candidateId
+          : nextSequentialId(dir, "F", usedIds);
+      usedIds.add(id);
+
+      const rec: FactRecord = {
+        id,
+        slug: meta?.slug ?? match?.[2] ?? parsed.slug,
+        relPath,
+        filePath,
+        title: oneLine(meta?.title ?? parsed.title),
+        authorId: meta?.authorId ?? "unknown",
+        anchors: meta?.anchors ?? parsed.anchors,
+        createdAt: meta?.createdAt ?? fs.statSync(filePath).mtime.toISOString(),
+      };
+      facts.push(rec);
+      byRelPath.set(relPath, rec);
+      changed = true;
+    }
+
+    const sorted = facts.sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+    if (changed || !fs.existsSync(this.file(FACTS_INDEX_REL))) {
+      this.saveFactsIndex(sorted);
+    }
+    return sorted;
+  }
+
   async writeFact(input: Input<"writeFact">): Promise<FactRecord> {
-    const id = nextSequentialId(this.file("facts"), "F");
+    const existing = this.reconcileFacts();
+    const id = nextSequentialId(
+      this.file("facts"),
+      "F",
+      existing.map((f) => f.id),
+    );
     const slug = sanitizeSegment(input.slug, "fact");
     const relPath = `facts/${id}-${slug}.md`;
     const fact: FactRecord = {
@@ -232,27 +299,33 @@ export class BlackboardStore implements IBlackboardStore {
       createdAt: nowIso(),
     };
     fs.writeFileSync(fact.filePath, wrapMetadata(fact, input.content), { flag: "wx", mode: 0o400 });
+    existing.push(fact);
+    this.saveFactsIndex(existing);
     this.eventBus?.emit({ type: "fact_written", fact });
     return fact;
   }
 
   /**
    * Indexes a fact file written directly by an agent via Pi's native `write` tool.
+   * Persists the assigned permanent sequential ID in `facts/.index.json` so IDs never collide or drift.
    */
   async indexExternalFactWrite(relPath: string, authorId: string): Promise<FactRecord> {
     const normalizedRel = relPath.replace(/\\/g, "/");
+    const existing = this.loadFactsIndex();
+    const already = existing.find((f) => f.relPath === normalizedRel);
+    if (already) return already;
+
     const filePath = this.file(normalizedRel);
     const raw = fs.readFileSync(filePath, "utf8");
     const { meta, content } = parseStored<FactRecord>(raw);
     const base = path.basename(normalizedRel);
     const match = FACT_NAME_RE.exec(base);
-    const existingFacts = await this.listFacts(false);
-    const matchedListed = existingFacts.find((f) => f.relPath === normalizedRel);
+    const usedIds = new Set(existing.map((f) => f.id));
+    const candidateId = meta?.id ?? match?.[1];
     const id =
-      meta?.id ??
-      match?.[1] ??
-      matchedListed?.id ??
-      nextSequentialId(this.file("facts"), "F", existingFacts.map((f) => f.id));
+      candidateId && !usedIds.has(candidateId)
+        ? candidateId
+        : nextSequentialId(this.file("facts"), "F", usedIds);
     const parsed = parseFactMarkdown(content, base);
     const fact: FactRecord = {
       id,
@@ -264,36 +337,25 @@ export class BlackboardStore implements IBlackboardStore {
       anchors: meta?.anchors ?? parsed.anchors,
       createdAt: meta?.createdAt ?? nowIso(),
     };
+    existing.push(fact);
+    this.saveFactsIndex(existing);
     this.eventBus?.emit({ type: "fact_written", fact });
     return fact;
   }
 
   async listFacts(includeContent = false): Promise<FactRecord[]> {
-    const dir = this.file("facts");
-    if (!fs.existsSync(dir)) return [];
-    const facts: FactRecord[] = [];
-    let fallbackIdx = 1;
-    for (const name of fs.readdirSync(dir).sort()) {
-      if (!name.endsWith(".md") || name.startsWith(".")) continue;
-      const relPath = `facts/${name}`;
-      const filePath = this.file(relPath);
-      const { meta, content } = parseStored<FactRecord>(this.read(relPath));
-      const match = FACT_NAME_RE.exec(name);
-      const parsed = parseFactMarkdown(content, name);
-      const id = meta?.id ?? match?.[1] ?? `F-${String(fallbackIdx++).padStart(3, "0")}`;
-      facts.push({
-        id,
-        slug: meta?.slug ?? match?.[2] ?? parsed.slug,
-        relPath,
-        filePath,
-        title: meta?.title ?? parsed.title,
-        authorId: meta?.authorId ?? "unknown",
-        anchors: meta?.anchors ?? parsed.anchors,
-        createdAt: meta?.createdAt ?? fs.statSync(filePath).mtime.toISOString(),
-        ...(includeContent ? { content } : {}),
-      });
+    const indexed = this.reconcileFacts();
+    const results: FactRecord[] = [];
+    for (const rec of indexed) {
+      if (!fs.existsSync(rec.filePath)) continue;
+      if (includeContent) {
+        const { content } = parseStored<FactRecord>(this.read(rec.relPath));
+        results.push({ ...rec, content });
+      } else {
+        results.push({ ...rec });
+      }
     }
-    return facts.sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+    return results;
   }
 
   private loadIndex(): ClaimRecord[] {

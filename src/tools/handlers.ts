@@ -256,42 +256,84 @@ export function createVerifierPrepareHandler(
     description:
       "L2 on-demand build step (call ONLY when L1 offline code execution is insufficient and dependencies/service build are required). " +
       "Runs `setupScript` once inside `baseImage` under `/opt/flint` with controlled network access, commits a reusable read-only snapshot image, " +
-      "and switches subsequent `bash` PoC executions strictly back to offline (`--network none` or `--internal`). Built artifacts persist in `/opt/flint` (NOT `/work`).",
+      "and switches subsequent `bash` PoC executions strictly back to offline (`--network none` or `--internal`). Built artifacts persist in `/opt/flint` (NOT `/work`). " +
+      "You may also pass an existing peer `flint-snap-*` image as `baseImage` and omit `setupScript` for instant 0ms reuse, or provide `setupScript` to layer incremental installs on top.",
     parameters: Type.Object({
       baseImage: Type.String({
-        description: "Official base Docker image (e.g. `node:22-slim`, `python:3.12-slim`, `golang:1.23`).",
+        description:
+          "Official base Docker image (e.g. `node:22-slim`, `python:3.12-slim`) OR an existing peer `flint-snap-*` snapshot from `/audit/verified/_env/_snapshots.md`.",
       }),
-      setupScript: Type.String({
-        description: "Shell commands to install/build dependencies under `/opt/flint` from read-only `/repo`.",
-      }),
+      setupScript: Type.Optional(
+        Type.String({
+          description:
+            "Shell commands (runs under bash when available, else sh) to install/build dependencies under `/opt/flint` from read-only `/repo`. Omit to reuse an existing peer `flint-snap-*` snapshot directly.",
+        }),
+      ),
       useInternalNetwork: Type.Optional(
         Type.Boolean({
           description: "Set true only if target requires container-to-container `--internal` (no-internet) networking.",
         }),
       ),
     }),
-    async execute(_toolCallId, params) {
-      const res = await sandboxRuntime.prepareSnapshot({
-        baseImage: String(params.baseImage),
-        setupScript: String(params.setupScript),
-        useInternalNetwork: Boolean(params.useInternalNetwork),
-        claimId,
-      });
-      return {
-        content: [
-          {
-            type: "text",
-            text: [
-              `Snapshot ready: ${res.snapshotImage} (${res.cached ? "reused cached snapshot" : "newly built"})`,
-              `Base image: ${res.baseImage}`,
-              `Persisted build directory inside container: /opt/flint (use /work for scratch files and /audit/verified/${claimId ?? "<claimId>"}/ for PoC scripts)`,
-              `Network mode for subsequent bash/PoC runs: ${res.useInternalNetwork ? "--internal (no internet)" : "--network none"}`,
-              `Full build log: ${res.logPath}`,
-            ].join("\n"),
-          },
-        ],
-        details: res as unknown as Record<string, unknown>,
+    async execute(_toolCallId, params, signal, onUpdate) {
+      let bufferedChunk = "";
+      let lastPushAt = 0;
+      const pushProgress = (chunk: string, force = false) => {
+        if (!onUpdate) return;
+        bufferedChunk += chunk;
+        const now = Date.now();
+        if (force || now - lastPushAt >= 1000 || bufferedChunk.length >= 2048) {
+          const text = bufferedChunk.slice(-2048);
+          bufferedChunk = "";
+          lastPushAt = now;
+          try {
+            onUpdate({ content: [{ type: "text", text }] });
+          } catch {
+            // ignore streaming update callback errors
+          }
+        }
       };
+
+      try {
+        const res = await sandboxRuntime.prepareSnapshot({
+          baseImage: String(params.baseImage),
+          setupScript: params.setupScript !== undefined ? String(params.setupScript) : undefined,
+          useInternalNetwork: Boolean(params.useInternalNetwork),
+          claimId,
+          signal,
+          onOutput: (chunk) => pushProgress(chunk),
+        });
+        if (bufferedChunk) pushProgress("", true);
+        const metaParts = [
+          res.cached ? "reused snapshot" : "newly built",
+          res.durationSec !== undefined ? `${res.durationSec}s` : null,
+          res.sizeLabel || null,
+        ].filter(Boolean);
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                `Snapshot ready: ${res.snapshotImage} (${metaParts.join(", ")})`,
+                `Base image: ${res.baseImage}`,
+                `Persisted build directory inside container: /opt/flint (use /work for scratch files and /audit/verified/${claimId ?? "<claimId>"}/ for PoC scripts)`,
+                `Network mode for subsequent bash/PoC runs: ${res.useInternalNetwork ? "--internal (no internet)" : "--network none"}`,
+                `Full build log: ${res.logPath}`,
+                `Shared snapshots ledger updated: /audit/verified/_env/_snapshots.md`,
+              ].join("\n"),
+            },
+          ],
+          details: res as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        const baseErr = err instanceof Error ? err.message : String(err);
+        const peerIndex = (await sandboxRuntime.formatPeerEnvIndex?.().catch(() => ""))?.trim();
+        if (peerIndex) {
+          throw new Error(`${baseErr}\n\n${peerIndex}`);
+        }
+        throw err;
+      }
     },
   };
 }

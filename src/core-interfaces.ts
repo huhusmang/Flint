@@ -95,11 +95,15 @@ export interface ITelemetryTracker {
 export interface VerifierSandboxRuntime {
   prepareSnapshot(input: {
     baseImage: string;
-    setupScript: string;
+    setupScript?: string;
     useInternalNetwork?: boolean;
     claimId?: string;
+    signal?: AbortSignal;
+    onOutput?: (chunk: string) => void;
   }): Promise<SandboxPrepareResult>;
   getPreparedSnapshot(claimId?: string): SandboxPrepareResult | undefined;
+  listRunSnapshots?(): SandboxPrepareResult[];
+  formatPeerEnvIndex?(): Promise<string>;
   runDeterministicReplay(input: {
     claimId: string;
     pocRelPath: string;

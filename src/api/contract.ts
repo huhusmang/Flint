@@ -370,6 +370,7 @@ export interface AgentTraceItem {
   kind: AgentTraceItemKind;
   ts: string;
   text?: string;
+  toolCallId?: string;
   toolName?: string;
   argsPreview?: string;
   resultPreview?: string;

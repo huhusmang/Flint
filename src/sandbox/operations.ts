@@ -29,13 +29,17 @@ export interface FlintOperationsOptions {
   allowFactWrite: boolean;
   allowClaimWrite: boolean;
   allowVerifiedWrite: boolean;
+  allowEnvNotesWrite?: boolean;
   sandboxMode: "static" | "docker";
   staticSandbox?: StaticSandboxRunner;
   dockerRuntime?: DockerVerifierRuntime;
   claimId?: string;
   verifierWorkDir?: string;
   onFileTouched?: (absPath: string) => void;
-  onBlackboardWrite?: (kind: "fact" | "claim" | "note" | "verified", relPath: string) => void;
+  onBlackboardWrite?: (
+    kind: "fact" | "claim" | "note" | "verified" | "env_note",
+    relPath: string,
+  ) => void;
 }
 
 export interface FlintToolOperationsBundle {
@@ -102,6 +106,7 @@ export async function createFlintOperations(
   const claimsReal = path.join(auditReal, "claims");
   const notesReal = path.join(auditReal, "notes");
   const verifiedReal = path.join(auditReal, "verified");
+  const envNotesReal = path.join(verifiedReal, "_env");
   const logsReal = path.join(auditReal, "logs");
 
   await Promise.all([
@@ -109,6 +114,7 @@ export async function createFlintOperations(
     fs.mkdir(claimsReal, { recursive: true }),
     fs.mkdir(notesReal, { recursive: true }),
     fs.mkdir(verifiedReal, { recursive: true }),
+    fs.mkdir(envNotesReal, { recursive: true }),
     fs.mkdir(logsReal, { recursive: true }),
   ]);
 
@@ -152,9 +158,9 @@ export async function createFlintOperations(
       );
     }
 
-    // Never allow reading internal claims index or audit-wide events/meta/logs
-    if (real === path.join(claimsReal, ".index.json")) {
-      throw new Error(`Access denied: internal claims index is not directly readable.`);
+    // Never allow reading internal claims/facts indices or audit-wide events/meta/logs
+    if (real === path.join(claimsReal, ".index.json") || real === path.join(factsReal, ".index.json")) {
+      throw new Error(`Access denied: internal blackboard index is not directly readable.`);
     }
     if (isWithin(real, logsReal)) {
       if (opts.role !== "lead" && opts.role !== "verifier") {
@@ -201,8 +207,14 @@ export async function createFlintOperations(
       return;
     }
 
-    // verified/
+    // verified/ (including verified/_env/ shared Verifier runtime notes — physically hidden from Adversary!)
     if (isWithin(real, verifiedReal)) {
+      if (isWithin(real, envNotesReal)) {
+        if (opts.role === "lead" || opts.role === "verifier") return;
+        throw new Error(
+          `Access denied: /audit/verified/_env/ is isolated from ${opts.role} (Verifier & Lead only).`,
+        );
+      }
       if (opts.role === "lead") return;
       if ((opts.role === "adversary" || opts.role === "verifier") && safeClaimDir) {
         if (isWithin(real, safeClaimDir)) return;
@@ -251,7 +263,7 @@ export async function createFlintOperations(
   const assertWritable = async (
     rawPath: string,
     isEdit: boolean,
-  ): Promise<{ real: string; zone: "fact" | "claim" | "note" | "verified" | "work" }> => {
+  ): Promise<{ real: string; zone: "fact" | "claim" | "note" | "verified" | "env_note" | "work" }> => {
     const mapped = resolveVirtualPath(rawPath);
     const canonical = await resolveCanonicalPath(mapped);
 
@@ -272,6 +284,9 @@ export async function createFlintOperations(
     if (isWithin(canonical, factsReal) && canonical !== factsReal) {
       if (!opts.allowFactWrite) {
         throw new Error(`Access denied: role "${opts.role}" cannot write to /audit/facts/.`);
+      }
+      if (path.basename(canonical) === ".index.json") {
+        throw new Error("Blackboard invariant: cannot write directly to facts/.index.json.");
       }
       if (isEdit) {
         throw new Error("Blackboard invariant: /audit/facts/ is append-only; write a new fact file instead of editing.");
@@ -326,6 +341,39 @@ export async function createFlintOperations(
         );
       }
       return { real: canonical, zone: "note" };
+    }
+
+    if (isWithin(canonical, envNotesReal) && canonical !== envNotesReal) {
+      if (!opts.allowEnvNotesWrite) {
+        throw new Error(`Access denied: role "${opts.role}" cannot write to /audit/verified/_env/.`);
+      }
+      const base = path.basename(canonical);
+      if (base === "_snapshots.md" || base.startsWith(".")) {
+        throw new Error(`Blackboard invariant: "${base}" is engine-maintained and read-only.`);
+      }
+      if (path.dirname(canonical) !== envNotesReal) {
+        throw new Error("Blackboard invariant: environment notes must be flat Markdown files directly under /audit/verified/_env/.");
+      }
+      const requiredPrefix = `${sanitizePathSegment(opts.agentId)}-`;
+      if (!base.startsWith(requiredPrefix) || !base.endsWith(".md")) {
+        throw new Error(
+          `Blackboard invariant: environment notes must be named "${requiredPrefix}<topic>.md" inside /audit/verified/_env/ to prevent concurrent overwrites.`,
+        );
+      }
+      if (isEdit) {
+        throw new Error(
+          "Blackboard invariant: /audit/verified/_env/ notes are append-only; write a new note file instead of editing.",
+        );
+      }
+      try {
+        await fs.access(canonical);
+        throw new Error(
+          `Blackboard invariant: /audit/verified/_env/${base} already exists (append-only).`,
+        );
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Blackboard invariant:")) throw err;
+      }
+      return { real: canonical, zone: "env_note" };
     }
 
     if (isWithin(canonical, verifiedReal) && canonical !== verifiedReal) {
@@ -418,6 +466,7 @@ export async function createFlintOperations(
         (opts.allowFactWrite && isWithin(canonical, factsReal)) ||
         (opts.allowClaimWrite && isWithin(canonical, claimsReal)) ||
         (!opts.hideNotesDir && isWithin(canonical, notesReal)) ||
+        (opts.allowEnvNotesWrite && isWithin(canonical, envNotesReal)) ||
         (opts.allowVerifiedWrite &&
           (safeClaimDir ? isWithin(canonical, safeClaimDir) : isWithin(canonical, verifiedReal))) ||
         (verifierWorkReal ? isWithin(canonical, verifierWorkReal) : false);

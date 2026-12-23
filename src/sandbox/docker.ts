@@ -29,6 +29,23 @@ export function sanitizePathSegment(input: string): string {
   return input.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 64) || "general";
 }
 
+/** Prefer /bin/bash when present in container (supports pipefail, arrays, etc.), else fallback to /bin/sh */
+function preferBashShellArgs(script: string): string[] {
+  return [
+    "/bin/sh",
+    "-c",
+    'if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; else exec /bin/sh -c "$1"; fi',
+    "--",
+    script,
+  ];
+}
+
+function formatImageSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)}GB`;
+  return `${Math.round(bytes / (1024 * 1024))}MB`;
+}
+
 function killProcessTree(pid: number | undefined): void {
   if (!pid) return;
   try {
@@ -66,6 +83,7 @@ function killProcessTree(pid: number | undefined): void {
 export class DockerVerifierRuntime implements VerifierSandboxRuntime {
   private readonly opts: Required<DockerVerifierRuntimeOptions>;
   private readonly snapshotCache = new Map<string, SandboxPrepareResult>();
+  private readonly runSnapshots = new Map<string, SandboxPrepareResult>();
   private readonly preparedByClaim = new Map<string, SandboxPrepareResult>();
   private readonly createdImages = new Set<string>();
   private readonly activeContainers = new Set<string>();
@@ -112,38 +130,152 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     return [...this.preparedByClaim.values()].at(-1);
   }
 
+  listRunSnapshots(): SandboxPrepareResult[] {
+    return [...this.runSnapshots.values()];
+  }
+
+  private getEnvNotesDir(): string {
+    return path.join(this.opts.auditDir, "verified", "_env");
+  }
+
+  private async writeSnapshotsLedger(): Promise<void> {
+    const envDir = this.getEnvNotesDir();
+    await fs.mkdir(envDir, { recursive: true });
+    const snapshots = this.listRunSnapshots();
+    const lines = [
+      "# Run Snapshots (Engine-Maintained, Read-Only)",
+      "",
+      "Pass any `snapshotImage` below as `baseImage` in `sandbox_prepare` (omit `setupScript` for 0ms direct reuse, or provide `setupScript` to layer incremental installs on top).",
+      "",
+    ];
+    if (snapshots.length === 0) {
+      lines.push("(No snapshots built yet in this run.)");
+    } else {
+      for (const s of snapshots) {
+        const meta = [
+          s.claimId ? `claim=${s.claimId}` : null,
+          `base=${s.baseImage}`,
+          s.durationSec !== undefined ? `${s.durationSec}s` : null,
+          s.sizeLabel || null,
+          s.useInternalNetwork ? "net=--internal" : "net=none",
+          s.logPath ? `log=${s.logPath}` : null,
+        ]
+          .filter(Boolean)
+          .join(" | ");
+        lines.push(`- \`${s.snapshotImage}\` (${meta})`);
+      }
+    }
+    const target = path.join(envDir, "_snapshots.md");
+    const tmp = path.join(envDir, `._snapshots.${crypto.randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(tmp, lines.join("\n") + "\n", { flag: "wx", mode: 0o600 });
+      await fs.rename(tmp, target);
+    } finally {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+    }
+  }
+
+  async formatPeerEnvIndex(): Promise<string> {
+    const snapshots = this.listRunSnapshots();
+    const envDir = this.getEnvNotesDir();
+    let noteFiles: string[] = [];
+    try {
+      const entries = await fs.readdir(envDir);
+      noteFiles = entries
+        .filter((f) => f.endsWith(".md") && !f.startsWith(".") && f !== "_snapshots.md")
+        .sort()
+        .map((f) => `/audit/verified/_env/${f}`);
+    } catch {
+      // directory not created yet
+    }
+
+    if (snapshots.length === 0 && noteFiles.length === 0) return "";
+
+    const parts: string[] = [];
+    if (snapshots.length > 0) {
+      parts.push(
+        "Peer Snapshots Already Built in This Run (reuse directly via `sandbox_prepare(baseImage=\"<snapshot>\")` with omitted `setupScript`, or layer on top):",
+        ...snapshots.map((s) => {
+          const meta = [
+            s.claimId ? `from ${s.claimId}` : null,
+            s.durationSec !== undefined ? `${s.durationSec}s` : null,
+            s.sizeLabel || null,
+            `base=${s.baseImage}`,
+          ]
+            .filter(Boolean)
+            .join(", ");
+          return `- \`${s.snapshotImage}\` (${meta})`;
+        }),
+      );
+    }
+    if (noteFiles.length > 0) {
+      parts.push(
+        "Peer Environment Notes (`/audit/verified/_env/`, read via `read` tool before rebuilding):",
+        ...noteFiles.map((f) => `- ${f}`),
+      );
+    }
+    return parts.join("\n");
+  }
+
   async prepareSnapshot(input: {
     baseImage: string;
-    setupScript: string;
+    setupScript?: string;
     useInternalNetwork?: boolean;
     claimId?: string;
+    signal?: AbortSignal;
+    onOutput?: (chunk: string) => void;
   }): Promise<SandboxPrepareResult> {
-    const cacheKey = crypto
-      .createHash("sha256")
-      .update(`${input.baseImage}\n---\n${input.setupScript}`)
-      .digest("hex")
-      .slice(0, 12);
-
+    const baseImage = input.baseImage.trim();
+    const setupScript = (input.setupScript ?? "").trim();
     const claimKey = input.claimId ? sanitizePathSegment(input.claimId) : "default";
-    const existing = this.snapshotCache.get(cacheKey);
-    if (existing) {
-      const reused = { ...existing, cached: true };
+
+    // 0ms direct reuse when referencing an already-built peer snapshot from this run with no extra setupScript
+    const peerSnap = this.runSnapshots.get(baseImage);
+    if (peerSnap && !setupScript) {
+      const reused: SandboxPrepareResult = {
+        ...peerSnap,
+        cached: true,
+        useInternalNetwork: input.useInternalNetwork ?? peerSnap.useInternalNetwork,
+      };
       this.preparedByClaim.set(claimKey, reused);
       return reused;
     }
 
+    if (!setupScript) {
+      throw new Error(
+        `setupScript is required when baseImage "${baseImage}" is not an existing run snapshot (${[...this.runSnapshots.keys()].join(", ") || "none built yet"}).`,
+      );
+    }
+
+    const cacheKey = crypto
+      .createHash("sha256")
+      .update(`${baseImage}\n---\n${setupScript}`)
+      .digest("hex")
+      .slice(0, 12);
+
+    const existing = this.snapshotCache.get(cacheKey);
+    if (existing) {
+      const reused: SandboxPrepareResult = {
+        ...existing,
+        cached: true,
+        useInternalNetwork: input.useInternalNetwork ?? existing.useInternalNetwork,
+      };
+      this.preparedByClaim.set(claimKey, reused);
+      return reused;
+    }
+
+    const startMs = Date.now();
     const repoReal = await fs.realpath(this.opts.repoPath);
     const logsDir = path.join(this.opts.auditDir, "logs");
     await fs.mkdir(logsDir, { recursive: true });
     const logPath = path.join(logsDir, `sandbox-prepare-${cacheKey}.log`);
 
-    const containerName = `flint-prep-${sanitizeDockerTag(this.opts.runId)}-${cacheKey}`;
+    const containerName = `flint-prep-${sanitizeDockerTag(this.opts.runId)}-${cacheKey}-${crypto.randomBytes(2).toString("hex")}`;
     const snapshotImage = `flint-snap-${sanitizeDockerTag(this.opts.runId)}:${cacheKey}`;
 
     const chunks: Buffer[] = [];
-    // P1-8 FIX: Build into `/opt/flint` (NOT `/work`, which is bind-mounted at verify/replay time!).
-    // Grant world-readable/executable permissions on `/opt/flint` so `--user uid:gid` containers can use it.
-    const wrappedSetup = `mkdir -p /opt/flint && cd /opt/flint && (${input.setupScript}) && chmod -R a+rX /opt/flint`;
+    // Build into `/opt/flint` (NEVER shadowed by later `/work` mounts!) and grant a+rX for `--user uid:gid`.
+    const wrappedSetup = `mkdir -p /opt/flint && cd /opt/flint && (\n${setupScript}\n) && chmod -R a+rX /opt/flint`;
     const runArgs = [
       "run",
       "--name",
@@ -157,16 +289,20 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       `${repoReal}:/repo:ro`,
       "-w",
       "/opt/flint",
-      input.baseImage,
-      "/bin/sh",
-      "-c",
-      wrappedSetup,
+      baseImage,
+      ...preferBashShellArgs(wrappedSetup),
     ];
 
+    this.activeContainers.add(containerName);
     try {
-      const { exitCode } = await this.spawnDocker(runArgs, {
-        timeoutSec: 1200,
-        onData: (chunk) => chunks.push(chunk),
+      const { exitCode, signal: exitSignal } = await this.spawnDocker(runArgs, {
+        timeoutSec: 0,
+        signal: input.signal,
+        onAbortContainer: containerName,
+        onData: (chunk) => {
+          chunks.push(chunk);
+          input.onOutput?.(chunk.toString("utf8"));
+        },
       });
 
       const fullLog = Buffer.concat(chunks).toString("utf8");
@@ -174,25 +310,68 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
 
       if (exitCode !== 0) {
         await execFileAsync("docker", ["rm", "-f", containerName], { timeout: 15000 }).catch(() => {});
+        const exitDesc = exitSignal ? `signal ${exitSignal}` : `code ${exitCode}`;
         throw new Error(
-          `sandbox_prepare exited with code ${exitCode}. Full build log saved to ${logPath}.\nTail:\n${fullLog.slice(-4000)}`,
+          `sandbox_prepare exited with ${exitDesc}. Full build log saved to ${logPath}.\nTail:\n${fullLog.slice(-4000)}`,
         );
       }
 
-      await execFileAsync("docker", ["commit", containerName, snapshotImage], { timeout: 120000 });
+      input.onOutput?.(`[flint] setup finished in ${Math.round((Date.now() - startMs) / 1000)}s; committing snapshot ${snapshotImage}...\n`);
+
+      const commitStdout: Buffer[] = [];
+      const commitStderr: Buffer[] = [];
+      const commitRes = await this.spawnDockerSplit(["commit", containerName, snapshotImage], {
+        timeoutSec: 0,
+        signal: input.signal,
+        onAbortContainer: containerName,
+        onStdout: (c) => commitStdout.push(c),
+        onStderr: (c) => commitStderr.push(c),
+      });
+
+      if (commitRes.exitCode !== 0) {
+        const cOut = Buffer.concat(commitStdout).toString("utf8").trim();
+        const cErr = Buffer.concat(commitStderr).toString("utf8").trim();
+        const detail = [cErr, cOut].filter(Boolean).join("\n") || "(no docker commit stderr)";
+        await fs
+          .appendFile(logPath, `\n\n--- docker commit failed (exit=${commitRes.exitCode}, signal=${commitRes.signal ?? "none"}) ---\n${detail}\n`, "utf8")
+          .catch(() => {});
+        throw new Error(
+          `docker commit failed (${commitRes.signal ? `signal ${commitRes.signal}` : `exit ${commitRes.exitCode}`}) for ${snapshotImage}: ${detail.slice(-2000)}\nFull build log: ${logPath}`,
+        );
+      }
+
       this.createdImages.add(snapshotImage);
+
+      let sizeLabel: string | undefined;
+      try {
+        const { stdout: sizeOut } = await execFileAsync(
+          "docker",
+          ["image", "inspect", "--format", "{{.Size}}", snapshotImage],
+          { timeout: 5000 },
+        );
+        sizeLabel = formatImageSize(Number(sizeOut.trim())) || undefined;
+      } catch {
+        // best-effort metadata
+      }
 
       const result: SandboxPrepareResult = {
         snapshotImage,
-        baseImage: input.baseImage,
+        baseImage,
         useInternalNetwork: Boolean(input.useInternalNetwork),
         logPath,
         cached: false,
+        claimId: input.claimId,
+        durationSec: Math.max(1, Math.round((Date.now() - startMs) / 1000)),
+        sizeLabel,
+        createdAt: new Date().toISOString(),
       };
       this.snapshotCache.set(cacheKey, result);
+      this.runSnapshots.set(snapshotImage, result);
       this.preparedByClaim.set(claimKey, result);
+      await this.writeSnapshotsLedger().catch(() => {});
       return result;
     } finally {
+      this.activeContainers.delete(containerName);
       await execFileAsync("docker", ["rm", "-f", containerName], { timeout: 15000 }).catch(() => {});
     }
   }
@@ -214,7 +393,11 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     const safeClaim = sanitizePathSegment(input.claimId || "general");
     const workDir = await this.getWorkDir(safeClaim);
     const verifiedClaimDir = path.join(this.opts.auditDir, "verified", safeClaim);
-    await fs.mkdir(verifiedClaimDir, { recursive: true });
+    const envNotesDir = this.getEnvNotesDir();
+    await Promise.all([
+      fs.mkdir(verifiedClaimDir, { recursive: true }),
+      fs.mkdir(envNotesDir, { recursive: true }),
+    ]);
 
     const snap = this.preparedByClaim.get(safeClaim);
     const image = input.image ?? snap?.snapshotImage ?? this.opts.defaultImage;
@@ -246,17 +429,17 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       `${workDir}:/work:rw`,
       "-v",
       `${verifiedClaimDir}:/audit/verified/${safeClaim}:rw`,
+      "-v",
+      `${envNotesDir}:/audit/verified/_env:ro`,
       "-w",
       "/work",
       image,
-      "/bin/sh",
-      "-c",
-      input.command,
+      ...preferBashShellArgs(input.command),
     ];
 
     try {
       return await this.spawnDocker(args, {
-        timeoutSec: input.timeoutSec ?? 300,
+        timeoutSec: input.timeoutSec ?? 0,
         signal: input.signal,
         onData: input.onData,
         onAbortContainer: containerName,
@@ -362,9 +545,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         "-w",
         "/work",
         image,
-        "/bin/sh",
-        "-c",
-        cmd,
+        ...preferBashShellArgs(cmd),
       ];
 
       const { exitCode } = await this.spawnDockerSplit(args, {
@@ -437,7 +618,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       onData?: (chunk: Buffer) => void;
       onAbortContainer?: string;
     },
-  ): Promise<{ exitCode: number | null }> {
+  ): Promise<{ exitCode: number | null; signal?: NodeJS.Signals | null }> {
     return this.spawnDockerSplit(args, {
       timeoutSec: opts.timeoutSec,
       signal: opts.signal,
@@ -456,7 +637,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       onStderr?: (chunk: Buffer) => void;
       onAbortContainer?: string;
     },
-  ): Promise<{ exitCode: number | null }> {
+  ): Promise<{ exitCode: number | null; signal?: NodeJS.Signals | null }> {
     return new Promise((resolve, reject) => {
       if (opts.signal?.aborted) {
         reject(new Error("aborted"));
@@ -482,29 +663,32 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         opts.signal.addEventListener("abort", onAbort, { once: true });
       }
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        killContainer();
-      }, Math.max(10, opts.timeoutSec) * 1000);
+      const timer =
+        opts.timeoutSec > 0
+          ? setTimeout(() => {
+              timedOut = true;
+              killContainer();
+            }, Math.max(10, opts.timeoutSec) * 1000)
+          : null;
 
       child.stdout?.on("data", (c: Buffer) => opts.onStdout?.(c));
       child.stderr?.on("data", (c: Buffer) => opts.onStderr?.(c));
 
       child.on("error", (err) => {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
         reject(err);
       });
 
-      child.on("close", (code) => {
-        clearTimeout(timer);
+      child.on("close", (code, closeSignal) => {
+        if (timer) clearTimeout(timer);
         if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
         if (opts.signal?.aborted) {
           reject(new Error("aborted"));
         } else if (timedOut) {
           reject(new Error(`timeout:${opts.timeoutSec}`));
         } else {
-          resolve({ exitCode: code });
+          resolve({ exitCode: code, signal: closeSignal });
         }
       });
     });

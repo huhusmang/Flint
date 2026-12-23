@@ -233,8 +233,19 @@ export class StaticSandboxRunner {
       }
     };
 
-    // facts/ is readable (strictly RO in bash; writes must go through Pi `write` tool!)
+    // facts/ is readable (strictly RO in bash; mask internal .index.json just like claims/.index.json!)
     mountRoZone(factsDir, "facts");
+    const emptyIdx = path.join(maskDir, ".empty-index");
+    await fs.writeFile(emptyIdx, "", "utf8");
+    const hostFactsIdx = path.join(factsDir, ".index.json");
+    try {
+      await fs.access(hostFactsIdx);
+      for (const root of auditRoots) {
+        args.push("--ro-bind", emptyIdx, path.join(root, "facts", ".index.json"));
+      }
+    } catch {
+      // facts index not created yet
+    }
 
     // claims/: Lead & Investigator see claims/ RO (with .index.json masked); Adversary sees ONLY its target claim file!
     if (this.policy.role === "adversary") {
@@ -252,8 +263,6 @@ export class StaticSandboxRunner {
     } else {
       // Mount individual claim markdown files (not .index.json) or mount claimsDir RO and mask .index.json
       mountRoZone(claimsDir, "claims");
-      const emptyIdx = path.join(maskDir, ".empty-index");
-      await fs.writeFile(emptyIdx, "", "utf8");
       const hostIdx = path.join(claimsDir, ".index.json");
       try {
         await fs.access(hostIdx);
@@ -361,6 +370,16 @@ export class StaticSandboxRunner {
       "-v",
       `${path.join(auditReal, "facts")}:/audit/facts:ro`,
     ];
+
+    const emptyIdx = path.join(maskDir, ".empty-index");
+    await fs.writeFile(emptyIdx, "", "utf8");
+    const hostFactsIdx = path.join(auditReal, "facts", ".index.json");
+    try {
+      await fs.access(hostFactsIdx);
+      args.push("-v", `${emptyIdx}:/audit/facts/.index.json:ro`);
+    } catch {
+      // ignore if missing
+    }
 
     if (this.policy.role === "adversary") {
       if (this.policy.targetClaimRelPath) {

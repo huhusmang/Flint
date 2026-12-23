@@ -218,6 +218,7 @@ export function createPiAgentSessionFactory(deps: {
       allowFactWrite: opts.allowFactWrite,
       allowClaimWrite: opts.allowClaimWrite,
       allowVerifiedWrite: opts.allowVerifiedWrite,
+      allowEnvNotesWrite: opts.allowEnvNotesWrite,
       sandboxMode: opts.sandboxMode,
       staticSandbox,
       dockerRuntime: deps.dockerRuntime,
@@ -269,6 +270,7 @@ export function createPiAgentSessionFactory(deps: {
       opts.allowFactWrite ||
       opts.allowClaimWrite ||
       opts.allowVerifiedWrite ||
+      opts.allowEnvNotesWrite ||
       !opts.hideNotesDir ||
       Boolean(verifierWorkDir);
 
@@ -395,6 +397,8 @@ class PiSessionAdapter implements AgentSession {
   private readonly listeners = new Set<(event: SessionStreamEvent) => void>();
   private readonly unsubPi: () => void;
   private disposed = false;
+  private currentAssistantStreamText = "";
+  private lastNonEmptyStreamText = "";
 
   constructor(
     session: PiAgentSessionImpl,
@@ -417,9 +421,15 @@ class PiSessionAdapter implements AgentSession {
       // P1-11 FIX: Emit exact `user_message_started` when Pi actually consumes a user/steer message!
       if (ev.type === "message_start" && ev.message?.role === "user") {
         this.emit({ type: "user_message_started", text: extractMessageText(ev.message) });
+      } else if (ev.type === "message_start" && ev.message?.role === "assistant") {
+        this.currentAssistantStreamText = "";
       } else if (ev.type === "message_update" && ev.assistantMessageEvent) {
         const ame = ev.assistantMessageEvent;
         if (ame.type === "text_delta" && typeof ame.delta === "string") {
+          this.currentAssistantStreamText += ame.delta;
+          if (this.currentAssistantStreamText.trim().length > 0) {
+            this.lastNonEmptyStreamText = this.currentAssistantStreamText;
+          }
           this.emit({ type: "text_delta", delta: ame.delta });
         } else if (ame.type === "thinking_delta" && typeof ame.delta === "string") {
           this.emit({ type: "thinking_delta", delta: ame.delta });
@@ -427,12 +437,30 @@ class PiSessionAdapter implements AgentSession {
       } else if (ev.type === "tool_execution_start") {
         this.emit({
           type: "tool_start",
+          toolCallId: typeof ev.toolCallId === "string" ? ev.toolCallId : undefined,
           toolName: String(ev.toolName ?? "tool"),
           argsPreview: formatToolArgsEvent(ev.args),
         });
+      } else if (ev.type === "tool_execution_update") {
+        const rawChunk = ev.partialResult?.content?.[0]?.text ?? ev.partialResult;
+        const chunk =
+          typeof rawChunk === "string"
+            ? rawChunk
+            : rawChunk !== undefined
+              ? String(rawChunk)
+              : "";
+        if (chunk) {
+          this.emit({
+            type: "tool_output",
+            toolCallId: typeof ev.toolCallId === "string" ? ev.toolCallId : undefined,
+            toolName: typeof ev.toolName === "string" ? ev.toolName : undefined,
+            chunk,
+          });
+        }
       } else if (ev.type === "tool_execution_end") {
         this.emit({
           type: "tool_end",
+          toolCallId: typeof ev.toolCallId === "string" ? ev.toolCallId : undefined,
           toolName: String(ev.toolName ?? "tool"),
           isError: Boolean(ev.isError),
           resultPreview: formatToolResultEvent(ev.result?.content?.[0]?.text ?? ev.result),
@@ -492,6 +520,8 @@ class PiSessionAdapter implements AgentSession {
 
   async prompt(message: string): Promise<string> {
     const beforeCount = this.session.messages.length;
+    this.currentAssistantStreamText = "";
+    this.lastNonEmptyStreamText = "";
     await this.session.prompt(message, { expandPromptTemplates: false });
 
     // P0-8 FIX: Pi's `prompt()` resolves normally even when the LLM provider returns 401/429/500
@@ -512,23 +542,48 @@ class PiSessionAdapter implements AgentSession {
       }
     }
 
-    return this.session.getLastAssistantText() ?? "";
+    const fromSdk = (this.session.getLastAssistantText() ?? "").trim();
+    if (fromSdk) return fromSdk;
+
+    // Fallback 1: reverse-scan recent assistant messages in case the last message had only tool calls
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const msg = recent[i] as any;
+      if (msg?.role === "assistant") {
+        const extracted = extractMessageText(msg).trim();
+        if (extracted) return extracted;
+      }
+    }
+
+    // Fallback 2: recover lossless streamed text accumulated during this turn
+    return this.currentAssistantStreamText.trim() || this.lastNonEmptyStreamText.trim() || "";
   }
 
   /**
-   * P0-9 FIX:
-   * - `interrupt`: ONLY aborts the active turn cleanly — NEVER spawns a detached racing `session.prompt()`!
-   *   The orchestrator stores the interrupt message and awaits it on the very next turn iteration.
+   * P0-9 + V1.1 FIX:
+   * - `interrupt`: aborts active turn cleanly with a 5s confirmation bound so a wedged tool/provider
+   *   never blocks Lead indefinitely (unresponsive aborts continue settling in background).
    * - `steer`: calls `session.steer(message)` when streaming (non-blocking); orchestrator handles unread fallback.
    * - `queue`: calls `session.followUp(message)` when streaming.
    */
   async deliverPrompt(
     message: string,
     behavior: DeliveryBehavior,
-  ): Promise<"steered" | "queued" | "interrupted"> {
+  ): Promise<"steered" | "queued" | "interrupted" | "interrupted_unresponsive"> {
     if (behavior === "interrupt") {
       if (this.session.isStreaming) {
-        await this.session.abort();
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          const settled = await Promise.race([
+            this.session.abort().then(() => true),
+            new Promise<boolean>((resolve) => {
+              timer = setTimeout(() => resolve(false), 5000);
+              timer.unref();
+            }),
+          ]);
+          return settled ? "interrupted" : "interrupted_unresponsive";
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       }
       return "interrupted";
     }

@@ -188,6 +188,7 @@ export function buildAgentTrace(events: Iterable<FlintEvent>, agentId: string): 
           turnIndex,
           kind: "tool",
           ts: ev.ts,
+          toolCallId: ev.toolCallId,
           toolName: ev.toolName,
           argsPreview: ev.argsPreview,
           done: false,
@@ -196,14 +197,28 @@ export function buildAgentTrace(events: Iterable<FlintEvent>, agentId: string): 
       case "agent_tool_end": {
         if (ev.agentId !== agentId) break;
         let matched = false;
-        for (let i = items.length - 1; i >= 0; i -= 1) {
-          const item = items[i];
-          if (item.kind === "tool" && item.toolName === ev.toolName && !item.done) {
-            item.done = true;
-            item.isError = ev.isError;
-            item.resultPreview = ev.resultPreview;
-            matched = true;
-            break;
+        if (ev.toolCallId) {
+          for (let i = items.length - 1; i >= 0; i -= 1) {
+            const item = items[i];
+            if (item.kind === "tool" && item.toolCallId === ev.toolCallId && !item.done) {
+              item.done = true;
+              item.isError = ev.isError;
+              item.resultPreview = ev.resultPreview;
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          for (let i = items.length - 1; i >= 0; i -= 1) {
+            const item = items[i];
+            if (item.kind === "tool" && item.toolName === ev.toolName && !item.done) {
+              item.done = true;
+              item.isError = ev.isError;
+              item.resultPreview = ev.resultPreview;
+              matched = true;
+              break;
+            }
           }
         }
         if (!matched) {
@@ -212,6 +227,7 @@ export function buildAgentTrace(events: Iterable<FlintEvent>, agentId: string): 
             turnIndex,
             kind: "tool",
             ts: ev.ts,
+            toolCallId: ev.toolCallId,
             toolName: ev.toolName,
             argsPreview: "",
             resultPreview: ev.resultPreview,
@@ -262,6 +278,11 @@ export function buildAgentTrace(events: Iterable<FlintEvent>, agentId: string): 
       case "prompt_delivered":
         if (ev.targetAgentId === agentId) {
           pushMilestone(ev.ts, `收到指令 (${ev.behavior})`, { detail: ev.message });
+        }
+        break;
+      case "watchdog_alert":
+        if (ev.agentId === agentId) {
+          pushMilestone(ev.ts, `看门狗告警 (${ev.reason})`, { detail: ev.detail, isError: true });
         }
         break;
       case "agent_completed":

@@ -33,6 +33,17 @@ import {
   type SpawnAgentParams,
 } from "../tools/handlers.js";
 
+export interface WatchdogConfig {
+  checkIntervalMs?: number;
+  idleStallMs?: number;
+  toolSilentStallMs?: number;
+  toolLongRunCheckMs?: number;
+  consecutiveToolErrorThreshold?: number;
+  consecutivePrepareErrorThreshold?: number;
+  baseCooldownMs?: number;
+  interruptConfirmMs?: number;
+}
+
 export interface AuditOrchestratorDeps {
   config: AuditConfig;
   blackboard: IBlackboardStore;
@@ -49,11 +60,29 @@ export interface AuditOrchestratorDeps {
   getSkillsForRole: (role: RoleName) => SkillInfo[];
   isResume?: boolean;
   resumeBrief?: string;
+  watchdog?: WatchdogConfig;
 }
 
+type WatchdogAlertReason = "failure_loop" | "tool_stall" | "idle_stall";
+
 interface WakeSignalItem {
-  priority: "human" | "budget" | "child";
+  priority: "human" | "budget" | "watchdog" | "child";
   text: string;
+}
+
+interface ActiveToolTrack {
+  toolCallId: string;
+  toolName: string;
+  argsPreview: string;
+  startedAtMs: number;
+  lastOutputAtMs: number;
+  liveTailLines: string[];
+}
+
+interface ChildErrorEntry {
+  ts: string;
+  toolName: string;
+  detail: string;
 }
 
 interface ActiveChildState {
@@ -65,7 +94,23 @@ interface ActiveChildState {
   pendingInterruptPrompt: string | null;
   softBudgetWarned: boolean;
   hardBudgetAborted: boolean;
-  writtenRelPaths: Array<{ kind: "fact" | "claim" | "note" | "verified"; relPath: string }>;
+  writtenRelPaths: Array<{
+    kind: "fact" | "claim" | "note" | "verified" | "env_note";
+    relPath: string;
+  }>;
+  startedAtMs: number;
+  lastActivityAtMs: number;
+  activeTools: Map<string, ActiveToolTrack>;
+  toolFallbackSeq: number;
+  consecutiveToolErrors: number;
+  consecutivePrepareErrors: number;
+  hasPrepareSucceeded: boolean;
+  recentErrors: ChildErrorEntry[];
+  artifactsWritten: string[];
+  wroteClaim: boolean;
+  currentTurnText: string;
+  lastAssistantSnippet: string;
+  watchdogCooldown: Record<WatchdogAlertReason, { count: number; nextAllowedAtMs: number }>;
 }
 
 function seedChildCounterFromEvents(eventsFilePath: string): number {
@@ -123,11 +168,26 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   private cachedClaims: ClaimRecord[] = [];
   private cachedFactsCount = 0;
   private telemetryTimer: NodeJS.Timeout | null = null;
+  private watchdogTimer: NodeJS.Timeout | null = null;
+  private indexChain: Promise<void> = Promise.resolve();
+  private lastTelemetryEmitMs = 0;
+  private lastTelemetryKey = "";
+  private readonly watchdogCfg: Required<WatchdogConfig>;
 
   constructor(deps: AuditOrchestratorDeps) {
     this.deps = deps;
     this.runId = deps.config.runId;
     this.sameFamilyWarning = isSameFamilyAdversary(deps.config.roles);
+    this.watchdogCfg = {
+      checkIntervalMs: deps.watchdog?.checkIntervalMs ?? 15_000,
+      idleStallMs: deps.watchdog?.idleStallMs ?? 4 * 60_000,
+      toolSilentStallMs: deps.watchdog?.toolSilentStallMs ?? 5 * 60_000,
+      toolLongRunCheckMs: deps.watchdog?.toolLongRunCheckMs ?? 15 * 60_000,
+      consecutiveToolErrorThreshold: deps.watchdog?.consecutiveToolErrorThreshold ?? 5,
+      consecutivePrepareErrorThreshold: deps.watchdog?.consecutivePrepareErrorThreshold ?? 2,
+      baseCooldownMs: deps.watchdog?.baseCooldownMs ?? 6 * 60_000,
+      interruptConfirmMs: deps.watchdog?.interruptConfirmMs ?? 5_000,
+    };
     // P2-4 FIX: Seed childCounter from persisted events so resumed/fresh rounds never collide with old agent IDs!
     this.childCounter = seedChildCounterFromEvents(deps.eventBus.eventsFilePath);
 
@@ -157,9 +217,15 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     this.queue = new TaskQueue(deps.config.maxConcurrentAgents, {
       onQueued: (record) => {
         this.deps.eventBus.emit({ type: "agent_queued", agent: { ...record } });
-        this.emitTelemetry();
+        this.emitTelemetry(true);
       },
       onStarted: (record) => {
+        const child = this.activeChildren.get(record.agentId);
+        if (child) {
+          const now = Date.now();
+          child.startedAtMs = now;
+          child.lastActivityAtMs = now;
+        }
         this.deps.eventBus.emit({
           type: "agent_started",
           agentId: record.agentId,
@@ -167,7 +233,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           model: record.model,
           family: record.family,
         });
-        this.emitTelemetry();
+        this.emitTelemetry(true);
       },
       onCompleted: (record, summary) => {
         this.deps.eventBus.emit({
@@ -183,11 +249,22 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           pricingKnown: record.pricingKnown,
           turns: record.turns,
         });
+        const child = this.activeChildren.get(record.agentId);
+        const wakeLines = [
+          `[Child Completed] ${record.agentId} (${record.role}, model=${record.model}, cost=${record.pricingKnown === false ? "unpriced" : `$${record.costUsd.toFixed(3)}`})${record.claimId ? ` [claim=${record.claimId}]` : ""}:`,
+          summary,
+        ];
+        if (child && child.artifactsWritten.length > 0) {
+          wakeLines.push(`Artifacts written: ${child.artifactsWritten.join(", ")}`);
+        }
+        if (child?.wroteClaim && this.cachedClaims.length > 0) {
+          wakeLines.push(`Current Claims Index:\n${this.formatCachedClaimsIndex()}`);
+        }
         this.pushWake({
           priority: "child",
-          text: `[Child Completed] ${record.agentId} (${record.role}, model=${record.model}, cost=${record.pricingKnown === false ? "unpriced" : `$${record.costUsd.toFixed(3)}`})${record.claimId ? ` [claim=${record.claimId}]` : ""}:\n${summary}`,
+          text: wakeLines.join("\n"),
         });
-        this.emitTelemetry();
+        this.emitTelemetry(true);
       },
       onFailed: (record, error) => {
         this.deps.eventBus.emit({
@@ -207,7 +284,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           priority: "child",
           text: `[Child Failed] ${record.agentId} (${record.role})${record.claimId ? ` [claim=${record.claimId}]` : ""}: ${error}`,
         });
-        this.emitTelemetry();
+        this.emitTelemetry(true);
       },
       onCancelled: (record, reason) => {
         this.deps.eventBus.emit({
@@ -227,7 +304,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           priority: "child",
           text: `[Child Cancelled] ${record.agentId} (${record.role}): ${reason}`,
         });
-        this.emitTelemetry();
+        this.emitTelemetry(true);
       },
     });
   }
@@ -280,11 +357,20 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   }
 
   private pushWake(item: WakeSignalItem): void {
-    if (item.priority === "human") {
-      this.wakeInbox.unshift(item);
-    } else {
-      this.wakeInbox.push(item);
+    const rank: Record<WakeSignalItem["priority"], number> = {
+      human: 0,
+      budget: 1,
+      watchdog: 2,
+      child: 3,
+    };
+    let insertAt = this.wakeInbox.length;
+    for (let i = 0; i < this.wakeInbox.length; i += 1) {
+      if (rank[item.priority] < rank[this.wakeInbox[i].priority]) {
+        insertAt = i;
+        break;
+      }
     }
+    this.wakeInbox.splice(insertAt, 0, item);
     if (this.wakeResolver) {
       const fn = this.wakeResolver;
       this.wakeResolver = null;
@@ -318,10 +404,43 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     this.cachedClaims = claims;
   }
 
-  private emitTelemetry(): TelemetrySnapshot {
+  private formatCachedClaimsIndex(): string {
+    if (this.cachedClaims.length === 0) return "(no claims submitted yet)";
+    return this.cachedClaims
+      .map((c) => `- ${c.id} (v${c.version}) [${c.severity}] (${c.status}): ${c.title} — ${c.relPath}`)
+      .join("\n");
+  }
+
+  private emitTelemetry(force = false): TelemetrySnapshot {
     const snap = this.getTelemetry();
-    this.deps.eventBus.emit({ type: "telemetry_updated", telemetry: snap });
     this.checkGlobalBudget(snap);
+
+    const now = Date.now();
+    const key = [
+      snap.totalCostUsd.toFixed(4),
+      snap.totalInputTokens ?? 0,
+      snap.totalOutputTokens ?? 0,
+      snap.activeAgents,
+      snap.queuedAgents,
+      snap.touchedFilesCount,
+      snap.factsCount,
+      snap.claims.total,
+      snap.claims.passed,
+      snap.claims.rejected,
+      snap.claims.needEvidence,
+      snap.verified.confirmed,
+      snap.verified.refuted,
+      snap.verified.envBlocked,
+    ].join("|");
+
+    if (!force) {
+      if (now - this.lastTelemetryEmitMs < 2000) return snap;
+      if (key === this.lastTelemetryKey && now - this.lastTelemetryEmitMs < 30_000) return snap;
+    }
+
+    this.lastTelemetryEmitMs = now;
+    this.lastTelemetryKey = key;
+    this.deps.eventBus.emit({ type: "telemetry_updated", telemetry: snap });
     return snap;
   }
 
@@ -383,22 +502,35 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     }
   }
 
+  private enqueueIndexWrite(
+    agentId: string,
+    authorModelFamily: string,
+    item: { kind: "fact" | "claim" | "note" | "verified" | "env_note"; relPath: string },
+  ): void {
+    this.indexChain = this.indexChain
+      .then(() => this.indexWrittenArtifacts(agentId, authorModelFamily, [item]))
+      .catch(() => {});
+  }
+
   private async indexWrittenArtifacts(
     agentId: string,
     authorModelFamily: string,
-    writes: Array<{ kind: "fact" | "claim" | "note" | "verified"; relPath: string }>,
+    writes: Array<{ kind: "fact" | "claim" | "note" | "verified" | "env_note"; relPath: string }>,
   ): Promise<void> {
     if (writes.length === 0) return;
     if (!(this.deps.blackboard instanceof BlackboardStore)) {
       await this.refreshBoardCache();
       return;
     }
+    let boardChanged = false;
     for (const w of writes) {
       try {
         if (w.kind === "fact") {
           await this.deps.blackboard.indexExternalFactWrite(w.relPath, agentId);
+          boardChanged = true;
         } else if (w.kind === "claim") {
           await this.deps.blackboard.indexExternalClaimWrite(w.relPath, agentId, authorModelFamily);
+          boardChanged = true;
         } else if (w.kind === "note") {
           this.deps.eventBus.emit({ type: "note_written", agentId, relPath: w.relPath });
         }
@@ -406,7 +538,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         // Ignore already-indexed or invalid draft paths
       }
     }
-    await this.refreshBoardCache();
+    if (boardChanged) {
+      await this.refreshBoardCache();
+    }
   }
 
   private async spawnChild(params: SpawnAgentParams): Promise<{
@@ -502,6 +636,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       recentActions: [],
     };
 
+    const nowMs = Date.now();
     const childState: ActiveChildState = {
       record,
       capturedClaimVersion,
@@ -511,6 +646,23 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       softBudgetWarned: false,
       hardBudgetAborted: false,
       writtenRelPaths: [],
+      startedAtMs: nowMs,
+      lastActivityAtMs: nowMs,
+      activeTools: new Map(),
+      toolFallbackSeq: 0,
+      consecutiveToolErrors: 0,
+      consecutivePrepareErrors: 0,
+      hasPrepareSucceeded: false,
+      recentErrors: [],
+      artifactsWritten: [],
+      wroteClaim: false,
+      currentTurnText: "",
+      lastAssistantSnippet: "",
+      watchdogCooldown: {
+        failure_loop: { count: 0, nextAllowedAtMs: 0 },
+        tool_stall: { count: 0, nextAllowedAtMs: 0 },
+        idle_stall: { count: 0, nextAllowedAtMs: 0 },
+      },
     };
     this.activeChildren.set(agentId, childState);
 
@@ -589,9 +741,19 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       allowFactWrite: record.role === "investigator",
       allowClaimWrite: record.role === "investigator",
       allowVerifiedWrite: record.role === "adversary" || record.role === "verifier",
+      allowEnvNotesWrite: record.role === "verifier",
       onBlackboardWrite: (kind, relPath) => {
-        child.writtenRelPaths.push({ kind, relPath });
-        this.recordAction(record, kind === "verified" ? "status" : kind, `wrote ${relPath}`);
+        const normalized = relPath.replace(/\\/g, "/");
+        if (!child.artifactsWritten.includes(normalized)) {
+          child.artifactsWritten.push(normalized);
+        }
+        if (kind === "claim") {
+          child.wroteClaim = true;
+        }
+        child.lastActivityAtMs = Date.now();
+        this.resetChildWatchdogCooldown(child);
+        this.recordAction(record, kind === "verified" ? "status" : kind, `wrote ${normalized}`);
+        this.enqueueIndexWrite(record.agentId, record.family, { kind, relPath: normalized });
       },
     });
 
@@ -602,7 +764,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       if (ev.type === "user_message_started" && child.pendingSteers.length > 0) {
         child.pendingSteers = child.pendingSteers.filter((s) => !ev.text.includes(s));
       }
-      this.handleSessionEvent(record, ev);
+      this.handleSessionEvent(record, ev, child);
       if (ev.type === "usage") {
         void this.checkChildBudget(child);
       }
@@ -652,22 +814,27 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         }
       }
 
-      // Index written artifacts before finalizing verdicts
+      // Wait for all real-time blackboard index writes to settle before finalizing verdicts
+      await this.indexChain;
       if (child.writtenRelPaths.length > 0) {
         const batch = child.writtenRelPaths.splice(0);
         await this.indexWrittenArtifacts(record.agentId, record.family, batch);
       }
 
+      const resolvedFinalText = finalText.trim() || child.lastAssistantSnippet.trim();
+
       if (record.role === "adversary" && record.claimId) {
-        return await this.finalizeAdversaryOutput(child, finalText);
+        return await this.finalizeAdversaryOutput(child, resolvedFinalText);
       }
       if (record.role === "verifier" && record.claimId) {
-        return await this.finalizeVerifierOutput(record, finalText);
+        return await this.finalizeVerifierOutput(record, resolvedFinalText);
       }
 
-      return finalText.trim() || `Completed ${record.role} task.`;
+      return resolvedFinalText || `Completed ${record.role} task.`;
     } finally {
-      // P1-3 FIX: ALWAYS index facts/claims already written to disk even if the child was cancelled/aborted!
+      child.activeTools.clear();
+      // ALWAYS wait for real-time indexing to finish even if the child was cancelled/aborted!
+      await this.indexChain.catch(() => {});
       if (child.writtenRelPaths.length > 0) {
         const remaining = child.writtenRelPaths.splice(0);
         await this.indexWrittenArtifacts(record.agentId, record.family, remaining).catch(() => {});
@@ -692,6 +859,13 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           `## Target Claim (${claim.id} v${claim.version} — ${claim.severity.toUpperCase()})\n` +
             `File: \`${claim.relPath}\`\n\n${claim.content ?? claim.title}`,
         );
+      }
+    }
+
+    if (record.role === "verifier" && this.deps.sandboxRuntime?.formatPeerEnvIndex) {
+      const peerEnv = (await this.deps.sandboxRuntime.formatPeerEnvIndex().catch(() => ""))?.trim();
+      if (peerEnv) {
+        sections.push(`## Available Peer Environment Snapshots & Notes\n${peerEnv}`);
       }
     }
 
@@ -923,32 +1097,147 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     }
   }
 
-  private handleSessionEvent(record: AgentTaskRecord, ev: SessionStreamEvent): void {
+  private resetChildWatchdogCooldown(child: ActiveChildState, reason?: WatchdogAlertReason): void {
+    const targets: WatchdogAlertReason[] = reason
+      ? [reason]
+      : ["failure_loop", "tool_stall", "idle_stall"];
+    for (const r of targets) {
+      child.watchdogCooldown[r] = { count: 0, nextAllowedAtMs: 0 };
+    }
+  }
+
+  private appendTailLines(lines: string[], chunk: string, maxLines = 20): void {
+    const incoming = chunk
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((l) => l.trimEnd())
+      .filter((l) => l.length > 0);
+    for (const line of incoming) {
+      lines.push(line.length > 300 ? `${line.slice(0, 300)}...` : line);
+    }
+    if (lines.length > maxLines) {
+      lines.splice(0, lines.length - maxLines);
+    }
+  }
+
+  private handleSessionEvent(
+    record: AgentTaskRecord,
+    ev: SessionStreamEvent,
+    child?: ActiveChildState,
+  ): void {
+    const now = Date.now();
+    if (child) {
+      child.lastActivityAtMs = now;
+    }
+
     switch (ev.type) {
       case "text_delta":
+        if (child) {
+          child.currentTurnText += ev.delta;
+          if (child.currentTurnText.trim().length > 0) {
+            child.lastAssistantSnippet = child.currentTurnText.trim().slice(-2000);
+          }
+        }
         this.deps.eventBus.emit({ type: "agent_text_delta", agentId: record.agentId, delta: ev.delta });
         break;
       case "thinking_delta":
         this.deps.eventBus.emit({ type: "agent_thinking_delta", agentId: record.agentId, delta: ev.delta });
         break;
-      case "tool_start":
+      case "tool_start": {
+        if (child) {
+          const callKey = ev.toolCallId || `${ev.toolName}#${++child.toolFallbackSeq}`;
+          child.activeTools.set(callKey, {
+            toolCallId: callKey,
+            toolName: ev.toolName,
+            argsPreview: ev.argsPreview,
+            startedAtMs: now,
+            lastOutputAtMs: now,
+            liveTailLines: [],
+          });
+        }
         this.recordAction(record, "tool_start", `${ev.toolName}(${ev.argsPreview})`);
         this.deps.eventBus.emit({
           type: "agent_tool_start",
           agentId: record.agentId,
+          toolCallId: ev.toolCallId,
           toolName: ev.toolName,
           argsPreview: ev.argsPreview,
         });
         break;
-      case "tool_end":
-        this.recordAction(record, "tool_end", `${ev.toolName} -> ${ev.isError ? "ERR" : "OK"}`);
+      }
+      case "tool_output": {
+        if (child) {
+          let target = ev.toolCallId ? child.activeTools.get(ev.toolCallId) : undefined;
+          if (!target && ev.toolName) {
+            for (const t of child.activeTools.values()) {
+              if (t.toolName === ev.toolName) target = t;
+            }
+          }
+          if (!target && child.activeTools.size === 1) {
+            target = child.activeTools.values().next().value;
+          }
+          if (target) {
+            target.lastOutputAtMs = now;
+            this.appendTailLines(target.liveTailLines, ev.chunk, 20);
+          }
+        }
+        break;
+      }
+      case "tool_end": {
+        if (child) {
+          if (ev.toolCallId && child.activeTools.has(ev.toolCallId)) {
+            child.activeTools.delete(ev.toolCallId);
+          } else {
+            for (const [k, t] of child.activeTools.entries()) {
+              if (t.toolName === ev.toolName) {
+                child.activeTools.delete(k);
+                break;
+              }
+            }
+          }
+
+          if (ev.isError) {
+            const errDetail = (ev.resultPreview || "(empty error)").replace(/\s+/g, " ").trim().slice(0, 600);
+            child.recentErrors.push({ ts: new Date().toISOString(), toolName: ev.toolName, detail: errDetail });
+            if (child.recentErrors.length > 5) child.recentErrors.shift();
+
+            if (ev.toolName === "sandbox_prepare") {
+              child.consecutivePrepareErrors += 1;
+            }
+            if (ev.toolName !== "grep" && ev.toolName !== "find") {
+              child.consecutiveToolErrors += 1;
+            }
+            void this.evaluateChildWatchdog(child, now);
+          } else {
+            child.consecutiveToolErrors = 0;
+            if (ev.toolName === "sandbox_prepare") {
+              child.consecutivePrepareErrors = 0;
+              child.hasPrepareSucceeded = true;
+            }
+            this.resetChildWatchdogCooldown(child);
+          }
+        }
+        const actionDetail = ev.isError
+          ? `${ev.toolName} -> ERR: ${(ev.resultPreview || "").replace(/\s+/g, " ").trim().slice(0, 240)}`
+          : `${ev.toolName} -> OK`;
+        this.recordAction(record, "tool_end", actionDetail);
         this.deps.eventBus.emit({
           type: "agent_tool_end",
           agentId: record.agentId,
+          toolCallId: ev.toolCallId,
           toolName: ev.toolName,
           isError: ev.isError,
           resultPreview: ev.resultPreview,
         });
+        break;
+      }
+      case "turn_end":
+        if (child) {
+          if (ev.text.trim()) {
+            child.lastAssistantSnippet = ev.text.trim().slice(-2000);
+          }
+          child.currentTurnText = "";
+        }
         break;
       case "usage":
         record.turns += 1;
@@ -966,9 +1255,180 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           record.contextUsageRatio = ev.usage.contextUsageRatio;
         }
         this.deps.telemetry.recordUsage(record.agentId, ev.usage);
-        this.emitTelemetry();
+        this.emitTelemetry(false);
         break;
     }
+  }
+
+  private async evaluateAllWatchdogs(): Promise<void> {
+    if (this.aborted) return;
+    const now = Date.now();
+    for (const child of this.activeChildren.values()) {
+      if (child.record.status !== "running") continue;
+      await this.evaluateChildWatchdog(child, now);
+    }
+  }
+
+  private async evaluateChildWatchdog(child: ActiveChildState, nowMs: number): Promise<void> {
+    if (this.aborted || child.record.status !== "running") return;
+
+    const triggerAlert = async (
+      reason: WatchdogAlertReason,
+      headline: string,
+      liveTail?: string[],
+    ): Promise<boolean> => {
+      const state = child.watchdogCooldown[reason];
+      if (nowMs < state.nextAllowedAtMs) return false;
+
+      const cooldownMs = this.watchdogCfg.baseCooldownMs * Math.pow(2, Math.min(state.count, 3));
+      state.count += 1;
+      state.nextAllowedAtMs = nowMs + cooldownMs;
+
+      const elapsedSec = Math.max(0, Math.round((nowMs - child.startedAtMs) / 1000));
+      const idleSec = Math.max(0, Math.round((nowMs - child.lastActivityAtMs) / 1000));
+      const activeList = [...child.activeTools.values()].map(
+        (t) =>
+          `${t.toolName} (running ${Math.round((nowMs - t.startedAtMs) / 1000)}s, silent ${Math.round((nowMs - t.lastOutputAtMs) / 1000)}s) args=${t.argsPreview.slice(0, 180)}`,
+      );
+
+      const lines: string[] = [
+        `[WATCHDOG ALERT: ${reason}] ${child.record.agentId} (${child.record.role}${child.record.claimId ? `, claim=${child.record.claimId}` : ""})`,
+        `Issue: ${headline}`,
+        `Runtime: elapsed=${elapsedSec}s, idle=${idleSec}s, turns=${child.record.turns}, consecutiveErrors=${child.consecutiveToolErrors}, prepareErrors=${child.consecutivePrepareErrors}`,
+      ];
+      if (activeList.length > 0) {
+        lines.push(`Active tools:\n${activeList.map((a) => `  - ${a}`).join("\n")}`);
+      }
+      if (liveTail && liveTail.length > 0) {
+        lines.push(`Live tool output tail (last ${liveTail.length} lines):\n${liveTail.join("\n")}`);
+      }
+      if (child.recentErrors.length > 0) {
+        const last3 = child.recentErrors.slice(-3);
+        lines.push(
+          `Recent errors:\n${last3.map((e) => `  - [${e.toolName}] ${e.detail}`).join("\n")}`,
+        );
+      }
+      if (child.artifactsWritten.length > 0) {
+        lines.push(`Artifacts written so far: ${child.artifactsWritten.join(", ")}`);
+      }
+      if (child.record.role === "verifier" && this.deps.sandboxRuntime?.formatPeerEnvIndex) {
+        const peerEnv = (await this.deps.sandboxRuntime.formatPeerEnvIndex().catch(() => ""))?.trim();
+        if (peerEnv) {
+          lines.push(`Peer environment status:\n${peerEnv}`);
+        }
+      }
+      if (child.record.role === "adversary") {
+        lines.push(
+          `Note: Adversary cannot receive prompts; either keep waiting or use \`cancel_agent\` if genuinely wedged.`,
+        );
+      } else {
+        lines.push(
+          `Decide autonomously: keep waiting if legitimate progress is underway, \`send_agent_prompt(behavior="steer"|"interrupt")\` to redirect, or \`cancel_agent\` to cut losses.`,
+        );
+      }
+
+      this.deps.eventBus.emit({
+        type: "watchdog_alert",
+        agentId: child.record.agentId,
+        role: child.record.role,
+        reason,
+        detail: headline,
+      });
+      this.pushWake({
+        priority: "watchdog",
+        text: lines.join("\n"),
+      });
+      return true;
+    };
+
+    // 1. Failure loop (high-signal consecutive failures)
+    if (
+      !child.hasPrepareSucceeded &&
+      child.consecutivePrepareErrors >= this.watchdogCfg.consecutivePrepareErrorThreshold
+    ) {
+      if (
+        await triggerAlert(
+          "failure_loop",
+          `sandbox_prepare failed ${child.consecutivePrepareErrors} consecutive times without a working snapshot.`,
+        )
+      ) {
+        return;
+      }
+    } else if (child.consecutiveToolErrors >= this.watchdogCfg.consecutiveToolErrorThreshold) {
+      if (
+        await triggerAlert(
+          "failure_loop",
+          `${child.consecutiveToolErrors} consecutive tool errors.`,
+        )
+      ) {
+        return;
+      }
+    }
+
+    // 2. Tool stall (silent hang OR long-running check-in with live tail)
+    if (child.activeTools.size > 0) {
+      for (const tool of child.activeTools.values()) {
+        const silentMs = nowMs - tool.lastOutputAtMs;
+        const runMs = nowMs - tool.startedAtMs;
+        if (silentMs >= this.watchdogCfg.toolSilentStallMs) {
+          if (
+            await triggerAlert(
+              "tool_stall",
+              `Active tool "${tool.toolName}" has produced no output for ${Math.round(silentMs / 1000)}s (running ${Math.round(runMs / 1000)}s).`,
+              tool.liveTailLines,
+            )
+          ) {
+            return;
+          }
+        }
+        if (runMs >= this.watchdogCfg.toolLongRunCheckMs) {
+          if (
+            await triggerAlert(
+              "tool_stall",
+              `Active tool "${tool.toolName}" has been running continuously for ${Math.round(runMs / 1000)}s; check live tail to confirm real progress vs noisy loop.`,
+              tool.liveTailLines,
+            )
+          ) {
+            return;
+          }
+        }
+      }
+      return;
+    }
+
+    // 3. Idle stall (no active tool, zero stream events)
+    const idleMs = nowMs - child.lastActivityAtMs;
+    if (idleMs >= this.watchdogCfg.idleStallMs) {
+      await triggerAlert(
+        "idle_stall",
+        `No active tool and no model/stream activity for ${Math.round(idleMs / 1000)}s.`,
+      );
+    }
+  }
+
+  private formatActiveChildrenHealthSummary(): string {
+    const now = Date.now();
+    const lines: string[] = [];
+    for (const child of this.activeChildren.values()) {
+      if (child.record.status !== "running" && child.record.status !== "queued") continue;
+      if (child.record.status === "queued") {
+        lines.push(`- ${child.record.agentId} (${child.record.role}${child.record.claimId ? ` ${child.record.claimId}` : ""}) [queued]`);
+        continue;
+      }
+      const elapsedSec = Math.max(0, Math.round((now - child.startedAtMs) / 1000));
+      const longestTool = [...child.activeTools.values()].sort((a, b) => a.startedAtMs - b.startedAtMs)[0];
+      const activePart = longestTool
+        ? `active=${longestTool.toolName} ${Math.round((now - longestTool.startedAtMs) / 1000)}s`
+        : `idle=${Math.round((now - child.lastActivityAtMs) / 1000)}s`;
+      const errPart =
+        child.consecutiveToolErrors > 0 || child.consecutivePrepareErrors > 0
+          ? ` | errs=${child.consecutiveToolErrors}${child.consecutivePrepareErrors > 0 ? `(prep:${child.consecutivePrepareErrors})` : ""}`
+          : "";
+      lines.push(
+        `- ${child.record.agentId} (${child.record.role}${child.record.claimId ? ` ${child.record.claimId}` : ""}) [running ${elapsedSec}s | ${activePart}${errPart} | artifacts=${child.artifactsWritten.length}]`,
+      );
+    }
+    return lines.length > 0 ? `## Active Children\n${lines.join("\n")}` : "";
   }
 
   private async deliverChildPrompt(params: {
@@ -1004,9 +1464,23 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     }
 
     if (behavior === "interrupt") {
-      // P0-9 FIX: Store interrupt prompt for clean next-turn execution, then abort active turn cleanly
+      // P0-9 + V1.1 FIX: Store interrupt prompt for clean next-turn execution, abort with confirmation bound
       child.pendingInterruptPrompt = params.message;
-      await child.session.deliverPrompt(params.message, "interrupt");
+      this.resetChildWatchdogCooldown(child);
+      let confirmTimer: NodeJS.Timeout | undefined;
+      const deliveredResult = await (async () => {
+        try {
+          return await Promise.race([
+            child.session!.deliverPrompt(params.message, "interrupt"),
+            new Promise<"interrupted_unresponsive">((resolve) => {
+              confirmTimer = setTimeout(() => resolve("interrupted_unresponsive"), this.watchdogCfg.interruptConfirmMs);
+              confirmTimer.unref();
+            }),
+          ]);
+        } finally {
+          if (confirmTimer) clearTimeout(confirmTimer);
+        }
+      })();
       this.recordAction(child.record, "steer", `[interrupt] ${params.message}`);
       this.deps.eventBus.emit({
         type: "prompt_delivered",
@@ -1015,11 +1489,21 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         source: "lead",
         message: params.message,
       });
-      return { ok: true, agentId: params.agentId, behavior, delivered: "interrupted" };
+      return {
+        ok: true,
+        agentId: params.agentId,
+        behavior,
+        delivered: deliveredResult,
+        note:
+          deliveredResult === "interrupted_unresponsive"
+            ? "Abort signal sent; child session did not settle within confirmation window (use `cancel_agent` if it remains wedged)."
+            : undefined,
+      };
     }
 
     if (behavior === "steer") {
       child.pendingSteers.push(params.message);
+      this.resetChildWatchdogCooldown(child);
     }
 
     const res = await child.session.deliverPrompt(params.message, behavior);
@@ -1031,7 +1515,18 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       source: "lead",
       message: params.message,
     });
-    return { ok: true, agentId: params.agentId, behavior, delivered: res };
+
+    let steerNote: string | undefined;
+    if (behavior === "steer" && child.activeTools.size > 0) {
+      const now = Date.now();
+      const longest = [...child.activeTools.values()].sort((a, b) => a.startedAtMs - b.startedAtMs)[0];
+      const runningSec = Math.round((now - longest.startedAtMs) / 1000);
+      if (runningSec >= 15) {
+        steerNote = `Queued until active tool "${longest.toolName}" (running ${runningSec}s) finishes; use behavior="interrupt" to abort the running tool immediately.`;
+      }
+    }
+
+    return { ok: true, agentId: params.agentId, behavior, delivered: res, note: steerNote };
   }
 
   async deliverHumanPrompt(
@@ -1163,16 +1658,36 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       inspectAgent: async ({ agentId, includeRecentEvents }) => {
         const rec = this.getAgent(agentId);
         if (!rec) return { found: false, agentId };
+        const child = this.activeChildren.get(agentId);
+        const now = Date.now();
         return {
           found: true,
           agentId: rec.agentId,
           role: rec.role,
+          claimId: rec.claimId,
           status: rec.status,
           model: rec.model,
           family: rec.family,
           costUsd: Number(rec.costUsd.toFixed(4)),
           turns: rec.turns,
           contextUsageRatio: rec.contextUsageRatio,
+          elapsedSec: child ? Math.max(0, Math.round((now - child.startedAtMs) / 1000)) : undefined,
+          idleSec: child ? Math.max(0, Math.round((now - child.lastActivityAtMs) / 1000)) : undefined,
+          activeTools: child
+            ? [...child.activeTools.values()].map((t) => ({
+                toolCallId: t.toolCallId,
+                toolName: t.toolName,
+                argsPreview: t.argsPreview,
+                runningForSec: Math.max(0, Math.round((now - t.startedAtMs) / 1000)),
+                silentForSec: Math.max(0, Math.round((now - t.lastOutputAtMs) / 1000)),
+                liveTail: t.liveTailLines.slice(-10),
+              }))
+            : undefined,
+          consecutiveToolErrors: child?.consecutiveToolErrors,
+          consecutivePrepareErrors: child?.consecutivePrepareErrors,
+          recentErrors: child?.recentErrors.slice(-3),
+          artifactsWritten: child?.artifactsWritten,
+          lastAssistantSnippet: child?.lastAssistantSnippet || undefined,
           summary: rec.summary,
           error: rec.error,
           recentActions: includeRecentEvents ? rec.recentActions : undefined,
@@ -1186,7 +1701,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       getClaimsIndex: () => this.deps.blackboard.getClaimsTitleIndex(),
     });
 
-    const leadWritten: Array<{ kind: "fact" | "claim" | "note" | "verified"; relPath: string }> = [];
+    const leadWritten: Array<{ kind: "fact" | "claim" | "note" | "verified" | "env_note"; relPath: string }> = [];
 
     this.leadSession = await this.deps.sessionFactory({
       agentId: "lead",
@@ -1204,9 +1719,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       allowFactWrite: true,
       allowClaimWrite: false,
       allowVerifiedWrite: false,
+      allowEnvNotesWrite: false,
       onBlackboardWrite: (kind, relPath) => {
-        leadWritten.push({ kind, relPath });
-        this.recordAction(this.leadRecord, kind === "verified" ? "status" : kind, `wrote ${relPath}`);
+        const normalized = relPath.replace(/\\/g, "/");
+        this.recordAction(this.leadRecord, kind === "verified" ? "status" : kind, `wrote ${normalized}`);
+        this.enqueueIndexWrite("lead", this.leadRecord.family, { kind, relPath: normalized });
       },
     });
 
@@ -1221,9 +1738,13 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     ensureModelsCatalogFreshInBackground();
     this.leadRecord.startedAt = new Date().toISOString();
     this.telemetryTimer = setInterval(() => {
-      this.emitTelemetry();
+      this.emitTelemetry(false);
     }, 5000);
     this.telemetryTimer.unref();
+    this.watchdogTimer = setInterval(() => {
+      void this.evaluateAllWatchdogs();
+    }, this.watchdogCfg.checkIntervalMs);
+    this.watchdogTimer.unref();
 
     let finalSummary = "";
 
@@ -1326,6 +1847,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       }
       await this.queue.waitAllSettled();
 
+      await this.indexChain.catch(() => {});
       if (leadWritten.length > 0) {
         await this.indexWrittenArtifacts("lead", this.leadRecord.family, leadWritten.splice(0));
       }
@@ -1335,7 +1857,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         this.deps.blackboard.listFacts(false),
         this.deps.blackboard.listClaims(true),
       ]);
-      const finalTelemetry = this.emitTelemetry();
+      const finalTelemetry = this.emitTelemetry(true);
 
       const reportMarkdown = generateAuditReport({
         config: this.deps.config,
@@ -1421,6 +1943,10 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         clearInterval(this.telemetryTimer);
         this.telemetryTimer = null;
       }
+      if (this.watchdogTimer) {
+        clearInterval(this.watchdogTimer);
+        this.watchdogTimer = null;
+      }
       unsubLead();
       await this.leadSession?.dispose().catch(() => {});
       this.leadSession = null;
@@ -1431,13 +1957,15 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   private drainWakeInbox(): string {
     const items = this.wakeInbox.splice(0);
     const snap = this.getTelemetry();
+    const activeSummary = this.formatActiveChildrenHealthSummary();
     return [
       `## Reactive Wakeup (${items.length} event${items.length > 1 ? "s" : ""})`,
       ...items.map((it) => it.text),
+      ...(activeSummary ? [activeSummary] : []),
       ``,
       snap.formatted,
       ``,
-      `Decide next actions (dispatch new agents, steer/cancel active ones, or conclude if audit goals are met).`,
+      `Decide next actions (dispatch new agents, steer/interrupt/cancel active ones if needed, or conclude if audit goals are met).`,
     ].join("\n\n");
   }
 }

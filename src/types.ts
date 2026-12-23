@@ -169,7 +169,7 @@ export interface NoteRecord {
 
 export interface AgentAction {
   ts: string;
-  kind: "tool_start" | "tool_end" | "note" | "fact" | "claim" | "steer" | "status";
+  kind: "tool_start" | "tool_end" | "note" | "fact" | "claim" | "env_note" | "steer" | "status";
   detail: string;
 }
 
@@ -274,8 +274,8 @@ export type FlintEvent =
   | (BaseEvent & { type: "agent_started"; agentId: string; role: RoleName; model: string; family: string })
   | (BaseEvent & { type: "agent_text_delta"; agentId: string; delta: string })
   | (BaseEvent & { type: "agent_thinking_delta"; agentId: string; delta: string })
-  | (BaseEvent & { type: "agent_tool_start"; agentId: string; toolName: string; argsPreview: string })
-  | (BaseEvent & { type: "agent_tool_end"; agentId: string; toolName: string; isError: boolean; resultPreview: string })
+  | (BaseEvent & { type: "agent_tool_start"; agentId: string; toolCallId?: string; toolName: string; argsPreview: string })
+  | (BaseEvent & { type: "agent_tool_end"; agentId: string; toolCallId?: string; toolName: string; isError: boolean; resultPreview: string })
   | (BaseEvent & {
       type: "agent_completed";
       agentId: string;
@@ -323,6 +323,13 @@ export type FlintEvent =
   | (BaseEvent & { type: "verification_result"; result: VerificationRecord })
   | (BaseEvent & { type: "replay_check"; claimId: string; passed: boolean; exitCode: number; logPath: string })
   | (BaseEvent & { type: "budget_warning"; scope: "global" | "agent"; agentId?: string; ratio: number; costUsd: number; limitUsd: number })
+  | (BaseEvent & {
+      type: "watchdog_alert";
+      agentId: string;
+      role: RoleName;
+      reason: "failure_loop" | "tool_stall" | "idle_stall";
+      detail: string;
+    })
   | (BaseEvent & { type: "telemetry_updated"; telemetry: TelemetrySnapshot })
   | (BaseEvent & { type: "ask_completed"; claimId: string; entry: AskEntry });
 
@@ -375,6 +382,10 @@ export interface SandboxPrepareResult {
   useInternalNetwork: boolean;
   logPath: string;
   cached: boolean;
+  claimId?: string;
+  durationSec?: number;
+  sizeLabel?: string;
+  createdAt?: string;
 }
 
 export interface ReplayCheckResult {
