@@ -1,0 +1,819 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  ArrowRight,
+  ChevronRight,
+  FolderGit,
+  MessageSquare,
+  Play,
+  RefreshCw,
+  ShieldCheck,
+} from "lucide-react";
+import { FreshRoundDrawer } from "../components/FreshRoundDrawer";
+import { RunTable } from "../components/RunTable";
+import { PageHeader } from "../components/ui/PageHeader";
+import { PopoverMenu, PopoverPill, type PopoverGroup } from "../components/ui/PopoverMenu";
+import {
+  Button,
+  EmptyState,
+  ErrorNotice,
+  LeadStatePill,
+  LiveDot,
+  Pill,
+  SeverityDot,
+  SeverityPill,
+  Skeleton,
+  cx,
+  type Tone,
+} from "../components/ui/primitives";
+import { api } from "../lib/api";
+import {
+  EVIDENCE_TIER_LABELS,
+  ROLE_LABELS,
+  SEVERITY_LABELS,
+  SEVERITY_ORDER,
+  countByTier,
+  evidenceTier,
+  isRunLive,
+  matchesInboxTab,
+  sortClaims,
+  type EvidenceTier,
+} from "../lib/derive";
+import {
+  formatDuration,
+  formatRelative,
+  formatTokens,
+  formatUsd,
+  shortId,
+} from "../lib/format";
+import { projectSourceSummary, runProjectName } from "../lib/projectDisplay";
+import { useApp } from "../lib/store";
+import { useNow } from "../lib/useNow";
+import { useProjects } from "../lib/useProjects";
+import { useRunDetail } from "../lib/useRunDetail";
+import type { ChatSessionSummary, ProjectRecord, RunSummary } from "../types/contract";
+import type { ClaimRecord, Severity } from "../types/domain";
+
+const MAX_OVERVIEW_FINDINGS = 6;
+const MAX_OVERVIEW_PROJECTS = 6;
+const MAX_OVERVIEW_CHATS = 4;
+
+const SEVERITY_BAR_CLASS: Record<Severity, string> = {
+  critical: "bg-danger",
+  high: "bg-warn",
+  medium: "bg-info",
+  low: "bg-faint",
+};
+
+const TIER_TONE: Record<EvidenceTier, Tone> = {
+  confirmed: "ok",
+  env_blocked: "warn",
+  static_pass: "neutral",
+  pending: "neutral",
+  excluded: "danger",
+};
+
+function cleanClaimTitle(raw: string): string {
+  return raw
+    .replace(/^#+\s*/, "")
+    .replace(/^\[SEVERITY:\s*[^\]]+\]\s*/i, "")
+    .replace(/`([^`]+)`/g, "$1")
+    .trim();
+}
+
+function compactAnchor(anchor: string): string {
+  const parts = anchor.split("/");
+  if (parts.length <= 2) return anchor;
+  return `…/${parts.slice(-2).join("/")}`;
+}
+
+function runElapsedSeconds(run: RunSummary, now: number): number {
+  if (isRunLive(run)) {
+    const start = Date.parse(run.startedAt);
+    if (Number.isFinite(start)) return Math.max(0, Math.round((now - start) / 1000));
+  }
+  if (typeof run.elapsedSec === "number" && run.elapsedSec > 0) return run.elapsedSec;
+  const start = Date.parse(run.startedAt);
+  const end = Date.parse(run.updatedAt);
+  if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+    return Math.round((end - start) / 1000);
+  }
+  return 0;
+}
+
+function MetricCell({
+  label,
+  value,
+  meta,
+  dot,
+  live = false,
+  loading = false,
+  onClick,
+}: {
+  label: string;
+  value: string | number;
+  meta?: string;
+  dot?: "ok" | "warn";
+  live?: boolean;
+  loading?: boolean;
+  onClick?: () => void;
+}) {
+  const body = (
+    <>
+      <p className="flex items-center gap-1.5 text-[12.5px] text-muted">
+        {dot ? (
+          <span
+            aria-hidden="true"
+            className={cx("size-1.5 shrink-0 rounded-full", dot === "ok" ? "bg-ok" : "bg-warn")}
+          />
+        ) : null}
+        <span>{label}</span>
+        {live ? <LiveDot tone="info" /> : null}
+      </p>
+      {loading ? (
+        <Skeleton className="mt-3 h-7 w-16" />
+      ) : (
+        <div className="mt-2.5 flex items-baseline gap-2">
+          <p className="text-[28px] leading-none font-semibold tracking-[-0.03em] text-ink tabular-nums">
+            {value}
+          </p>
+          {meta ? <span className="font-mono text-[12px] text-faint tabular-nums">{meta}</span> : null}
+        </div>
+      )}
+    </>
+  );
+
+  const base =
+    "block w-full border-b border-line px-6 py-5 text-left max-lg:odd:border-r lg:border-r lg:last:border-r-0";
+
+  if (!onClick) return <div className={base}>{body}</div>;
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={`${label} ${value}`}
+      className={cx(
+        base,
+        "flint-focus-inset cursor-pointer transition-colors duration-150 hover:bg-hover",
+      )}
+    >
+      {body}
+    </button>
+  );
+}
+
+export function OverviewView() {
+  const { state, actions } = useApp();
+  const [selectedRunOverride, setSelectedRunOverride] = useState<string | null>(null);
+  const [freshRoundRun, setFreshRoundRun] = useState<RunSummary | null>(null);
+  const [recentChats, setRecentChats] = useState<ChatSessionSummary[]>([]);
+  const { projects, loading: projectsLoading } = useProjects();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api
+      .listChats(controller.signal)
+      .then((list) => {
+        const sorted = [...list].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        setRecentChats(sorted.slice(0, MAX_OVERVIEW_CHATS));
+      })
+      .catch(() => {
+        // Optional secondary panel; keep silent on abort/offline
+      });
+    return () => controller.abort();
+  }, []);
+
+  const runs = useMemo(
+    () => [...state.runs].sort((a, b) => b.startedAt.localeCompare(a.startedAt)),
+    [state.runs],
+  );
+
+  const liveRuns = useMemo(() => runs.filter(isRunLive), [runs]);
+  const now = useNow(liveRuns.length > 0, 1000);
+
+  const selectedRunId = useMemo(() => {
+    if (selectedRunOverride && runs.some((run) => run.runId === selectedRunOverride)) {
+      return selectedRunOverride;
+    }
+    const latestWithClaims = runs.find((run) => run.claimsCount > 0);
+    return latestWithClaims?.runId ?? runs[0]?.runId ?? null;
+  }, [runs, selectedRunOverride]);
+
+  const { detail, loading: detailLoading, error: detailError, reload } = useRunDetail(selectedRunId);
+
+  const totals = useMemo(
+    () =>
+      runs.reduce(
+        (acc, run) => ({
+          runs: acc.runs + 1,
+          confirmed: acc.confirmed + run.confirmedCount,
+          envBlocked: acc.envBlocked + run.envBlockedCount,
+          staticPass: acc.staticPass + (run.staticPassCount ?? 0),
+          costUsd: acc.costUsd + (run.totalCostUsd > 0 ? run.totalCostUsd : 0),
+          tokens: acc.tokens + (run.totalTokens ?? 0),
+        }),
+        { runs: 0, confirmed: 0, envBlocked: 0, staticPass: 0, costUsd: 0, tokens: 0 },
+      ),
+    [runs],
+  );
+
+  const pendingActionTotal = totals.staticPass + totals.envBlocked;
+
+  const actionableClaims = useMemo(() => {
+    if (!detail) return [];
+    return sortClaims(detail.claims.filter((claim) => matchesInboxTab(claim, "high")));
+  }, [detail]);
+
+  const topFindings = useMemo(
+    () => actionableClaims.slice(0, MAX_OVERVIEW_FINDINGS),
+    [actionableClaims],
+  );
+
+  const severityCounts = useMemo(() => {
+    const counts: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0 };
+    for (const claim of actionableClaims) {
+      counts[claim.severity] += 1;
+    }
+    return counts;
+  }, [actionableClaims]);
+
+  const detailTierTotals = useMemo(
+    () => (detail ? countByTier(detail.claims) : null),
+    [detail],
+  );
+
+  const recentProjects = useMemo(() => {
+    const source = projects.length > 0 ? projects : state.projects;
+    return [...source]
+      .sort((a, b) => (b.lastRunAt ?? b.updatedAt).localeCompare(a.lastRunAt ?? a.updatedAt))
+      .slice(0, MAX_OVERVIEW_PROJECTS);
+  }, [projects, state.projects]);
+
+  const totalProjectCount = projects.length > 0 ? projects.length : state.projects.length;
+
+  const openFindingsTier = (
+    tier: "confirmed" | "env_blocked" | "static_pass" | "high",
+    severity: Severity | "all" = "all",
+  ) => {
+    const target =
+      (tier === "confirmed"
+        ? runs.find((run) => run.confirmedCount > 0)
+        : tier === "env_blocked"
+          ? runs.find((run) => run.envBlockedCount > 0)
+          : tier === "static_pass"
+            ? runs.find((run) => (run.staticPassCount ?? 0) > 0)
+            : runs.find((run) => run.runId === selectedRunId)) ?? runs[0];
+    if (!target) {
+      actions.navigate("findings");
+      return;
+    }
+    actions.openRun(target.runId, "findings");
+    actions.setInbox({ tab: tier, severity, claimId: null, query: "" });
+  };
+
+  const openClaim = (claim: ClaimRecord) => {
+    if (!selectedRunId) return;
+    actions.openRun(selectedRunId, "findings");
+    actions.setInbox({ tab: "high", severity: "all", claimId: claim.id, query: "" });
+  };
+
+  const openProjectDetail = (project: ProjectRecord) => {
+    actions.selectProject(project.id, { replace: true });
+    actions.navigate("projects");
+  };
+
+  const startProjectAudit = (project: ProjectRecord) => {
+    actions.openNewAudit({
+      projectId: project.id,
+      businessContextText: project.businessContextText,
+      budgetUsd: project.defaultBudgetUsd,
+      wallClockMinutes: project.defaultWallClockMinutes,
+      enableDynamicVerification: project.defaultEnableDynamicVerification,
+    });
+  };
+
+  const runGroups = useMemo<PopoverGroup[]>(
+    () => [
+      {
+        id: "runs",
+        items: runs.map((run) => ({
+          id: run.runId,
+          label: `${runProjectName(run, state.projects)} · ${shortId(run.runId, 8)}`,
+          description: formatRelative(run.startedAt),
+          hint: run.confirmedCount > 0 ? `${run.confirmedCount} 已确认` : undefined,
+          mono: true,
+          selected: run.runId === selectedRunId,
+          onSelect: () => setSelectedRunOverride(run.runId),
+        })),
+      },
+    ],
+    [runs, selectedRunId, state.projects],
+  );
+
+  const selectedRunSummary = runs.find((run) => run.runId === selectedRunId) ?? null;
+
+  const costValue =
+    totals.costUsd > 0
+      ? formatUsd(totals.costUsd)
+      : totals.tokens > 0
+        ? formatTokens(totals.tokens)
+        : "—";
+  const costMeta =
+    totals.costUsd > 0 && totals.tokens > 0 ? `${formatTokens(totals.tokens)} tok` : undefined;
+
+  const completelyEmpty =
+    !state.runsLoading && !projectsLoading && runs.length === 0 && totalProjectCount === 0;
+
+  return (
+    <>
+      <PageHeader
+        title="概览"
+        actions={
+          <>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<RefreshCw className="size-3.5" />}
+              loading={state.runsLoading}
+              onClick={() => {
+                void actions.refreshRuns();
+                void actions.refreshProjects();
+              }}
+            >
+              刷新
+            </Button>
+            <Button size="sm" variant="primary" onClick={() => actions.openNewAudit()}>
+              新建审计
+            </Button>
+          </>
+        }
+      />
+
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {state.runsError ? (
+          <ErrorNotice
+            message={state.runsError}
+            onRetry={() => void actions.refreshRuns()}
+            className="mx-6 mt-5"
+          />
+        ) : null}
+
+        {state.runsLoading && runs.length === 0 && totalProjectCount === 0 ? (
+          <div className="grid grid-cols-2 border-b border-line lg:grid-cols-4">
+            {Array.from({ length: 4 }, (_, index) => (
+              <div
+                key={index}
+                className="border-b border-line px-6 py-5 lg:border-r lg:last:border-r-0"
+              >
+                <Skeleton className="h-3.5 w-20" />
+                <Skeleton className="mt-3 h-7 w-14" />
+              </div>
+            ))}
+          </div>
+        ) : completelyEmpty ? (
+          <EmptyState
+            title="还没有审计项目"
+            action={
+              <div className="flex items-center justify-center gap-2">
+                <Button variant="primary" onClick={() => actions.navigate("projects")}>
+                  导入项目
+                </Button>
+                <Button onClick={() => actions.navigate("doctor")}>环境检查</Button>
+              </div>
+            }
+          />
+        ) : (
+          <>
+            {/* 活跃运行条：仅在存在运行中任务时显示 */}
+            {liveRuns.length > 0 ? (
+              <section className="divide-y divide-line border-b border-line bg-subtle/60">
+                {liveRuns.map((run) => (
+                  <div
+                    key={run.runId}
+                    className="flex flex-wrap items-center justify-between gap-3 px-6 py-3"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <LiveDot tone="info" />
+                      <span className="truncate text-[13px] font-medium text-ink">
+                        {runProjectName(run, state.projects)}
+                      </span>
+                      <LeadStatePill state={run.status} />
+                      <span className="font-mono text-[12px] text-muted tabular-nums">
+                        {run.activeAgents} 运行
+                        {run.queuedAgents > 0 ? ` · ${run.queuedAgents} 排队` : ""}
+                        {" · "}
+                        {formatDuration(runElapsedSeconds(run, now))}
+                      </span>
+                      {run.confirmedCount > 0 ? (
+                        <Pill tone="ok" mono>
+                          {run.confirmedCount} 已确认
+                        </Pill>
+                      ) : null}
+                    </div>
+                    <Button
+                      size="xs"
+                      onClick={() => actions.openRun(run.runId, "live")}
+                      icon={<ArrowRight className="size-3.5" />}
+                    >
+                      实时监控
+                    </Button>
+                  </div>
+                ))}
+              </section>
+            ) : null}
+
+            {/* 核心态势指标条 */}
+            <section className="grid grid-cols-2 lg:grid-cols-4">
+              <MetricCell
+                label="已确认漏洞"
+                value={totals.confirmed}
+                dot={totals.confirmed > 0 ? "ok" : undefined}
+                onClick={() => openFindingsTier("confirmed")}
+              />
+              <MetricCell
+                label={totals.envBlocked > 0 ? "待处理漏洞" : "待验证漏洞"}
+                value={pendingActionTotal}
+                dot={totals.envBlocked > 0 ? "warn" : undefined}
+                onClick={() =>
+                  openFindingsTier(totals.envBlocked > 0 ? "env_blocked" : "static_pass")
+                }
+              />
+              <MetricCell
+                label="审计运行"
+                value={totals.runs}
+                meta={liveRuns.length > 0 ? `${liveRuns.length} 进行中` : undefined}
+                live={liveRuns.length > 0}
+                onClick={() => actions.navigate("live")}
+              />
+              <MetricCell
+                label="累计花费"
+                value={costValue}
+                meta={costMeta}
+                onClick={() => actions.navigate("providers")}
+              />
+            </section>
+
+            {/* 主体两栏：左高优先漏洞，右项目态势 */}
+            <section className="grid grid-cols-1 border-b border-line xl:grid-cols-12">
+              <div className="px-6 py-5 max-xl:border-b max-xl:border-line xl:col-span-7 xl:border-r">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <h2 className="text-[13.5px] font-medium text-ink">重点漏洞</h2>
+                    {runs.length > 1 && selectedRunSummary ? (
+                      <PopoverMenu
+                        label="切换运行"
+                        groups={runGroups}
+                        width={280}
+                        searchPlaceholder="搜索运行…"
+                      >
+                        {({ ref, open, toggle }) => (
+                          <PopoverPill
+                            triggerRef={ref}
+                            open={open}
+                            onToggle={toggle}
+                            label="切换数据来源运行"
+                            icon={<FolderGit className="size-3.5" />}
+                            mono
+                          >
+                            {`${runProjectName(selectedRunSummary, state.projects)} · ${shortId(selectedRunSummary.runId, 8)}`}
+                          </PopoverPill>
+                        )}
+                      </PopoverMenu>
+                    ) : null}
+                  </div>
+
+                  {selectedRunId ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => openFindingsTier("high")}
+                    >
+                      全部漏洞
+                      <ChevronRight className="size-3.5 text-faint" />
+                    </Button>
+                  ) : null}
+                </div>
+
+                {detailError ? (
+                  <ErrorNotice message={detailError} onRetry={reload} className="mt-4" />
+                ) : null}
+
+                {detailLoading && !detail ? (
+                  <div className="mt-4 space-y-3">
+                    <Skeleton className="h-2 w-full" />
+                    <Skeleton className="h-12 w-full" />
+                    <Skeleton className="h-12 w-full" />
+                    <Skeleton className="h-12 w-full" />
+                  </div>
+                ) : runs.length === 0 ? (
+                  <div className="mt-4 flex items-center justify-between gap-3 border-t border-line pt-5 text-[13px] text-muted">
+                    <span>选择右侧项目即可发起首次安全审计</span>
+                    <Button size="xs" variant="primary" onClick={() => actions.openNewAudit()}>
+                      新建审计
+                    </Button>
+                  </div>
+                ) : actionableClaims.length === 0 ? (
+                  <div className="mt-4 flex items-center justify-between gap-3 border-t border-line pt-5">
+                    <div className="flex items-center gap-2 text-[13px] text-muted">
+                      <ShieldCheck className="size-4 text-ok" />
+                      <span>本次运行未检出高确定性漏洞</span>
+                    </div>
+                    {selectedRunId ? (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => {
+                          actions.openRun(selectedRunId, "live");
+                          actions.setLiveTab("report");
+                        }}
+                      >
+                        查看报告
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : (
+                  <>
+                    {/* 紧凑严重度比例条 */}
+                    <div className="mt-4">
+                      <div
+                        className="flex h-1.5 w-full overflow-hidden rounded-full bg-hover"
+                        role="img"
+                        aria-label="漏洞严重度比例"
+                      >
+                        {SEVERITY_ORDER.map((severity) => {
+                          const count = severityCounts[severity];
+                          if (count <= 0) return null;
+                          const pct = (count / actionableClaims.length) * 100;
+                          return (
+                            <span
+                              key={severity}
+                              style={{ width: `${pct}%` }}
+                              className={cx("h-full first:rounded-l-full last:rounded-r-full", SEVERITY_BAR_CLASS[severity])}
+                            />
+                          );
+                        })}
+                      </div>
+
+                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
+                          {SEVERITY_ORDER.map((severity) => {
+                            const count = severityCounts[severity];
+                            if (count <= 0) return null;
+                            return (
+                              <button
+                                key={severity}
+                                type="button"
+                                onClick={() => openFindingsTier("high", severity)}
+                                className="flint-focus inline-flex items-center gap-1.5 rounded-[4px] text-muted transition-colors hover:text-ink"
+                              >
+                                <SeverityDot severity={severity} />
+                                <span>{SEVERITY_LABELS[severity]}</span>
+                                <span className="font-mono text-ink tabular-nums">{count}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {detailTierTotals ? (
+                          <div className="flex items-center gap-1.5 font-mono text-[11.5px] text-faint tabular-nums">
+                            {[
+                              detailTierTotals.confirmed > 0
+                                ? { key: "confirmed", text: `${detailTierTotals.confirmed} 已确认`, cls: "text-ok" }
+                                : null,
+                              detailTierTotals.env_blocked > 0
+                                ? { key: "env_blocked", text: `${detailTierTotals.env_blocked} 环境受限`, cls: "text-warn" }
+                                : null,
+                              detailTierTotals.static_pass > 0
+                                ? { key: "static_pass", text: `${detailTierTotals.static_pass} 待验证`, cls: "text-muted" }
+                                : null,
+                            ]
+                              .filter((item): item is { key: string; text: string; cls: string } => item !== null)
+                              .map((item, idx) => (
+                                <span key={item.key} className="inline-flex items-center gap-1.5">
+                                  {idx > 0 ? <span aria-hidden="true">·</span> : null}
+                                  <span className={item.cls}>{item.text}</span>
+                                </span>
+                              ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {/* 高优先漏洞直达列表 */}
+                    <div className="-mx-6 mt-4 divide-y divide-line border-t border-line">
+                      {topFindings.map((claim) => {
+                        const tier = evidenceTier(claim);
+                        const title = cleanClaimTitle(claim.title);
+                        const anchor = claim.anchors[0];
+                        return (
+                          <button
+                            key={`${claim.id}:${claim.version}`}
+                            type="button"
+                            onClick={() => openClaim(claim)}
+                            className="flint-focus-inset group flex w-full items-center gap-3 px-6 py-2.5 text-left transition-colors duration-150 hover:bg-hover"
+                          >
+                            <SeverityPill severity={claim.severity} />
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-[13px] font-medium text-ink" title={title}>
+                                {title}
+                              </p>
+                              {anchor ? (
+                                <p
+                                  className="mt-0.5 truncate font-mono text-[11.5px] text-faint"
+                                  title={anchor}
+                                >
+                                  {compactAnchor(anchor)}
+                                </p>
+                              ) : null}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2">
+                              <Pill tone={TIER_TONE[tier]}>{EVIDENCE_TIER_LABELS[tier]}</Pill>
+                              <ChevronRight className="size-3.5 text-faint transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-ink" />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {actionableClaims.length > MAX_OVERVIEW_FINDINGS ? (
+                      <div className="-mx-6 border-t border-line px-6 pt-3">
+                        <button
+                          type="button"
+                          onClick={() => openFindingsTier("high")}
+                          className="flint-focus inline-flex items-center gap-1 text-[12px] text-muted transition-colors hover:text-ink"
+                        >
+                          <span>查看全部 {actionableClaims.length} 条漏洞</span>
+                          <ChevronRight className="size-3.5" />
+                        </button>
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </div>
+
+              {/* 右栏：项目安全态势 + 最近对话（有对话时按需展开） */}
+              <div className="flex flex-col xl:col-span-5">
+                <div className="px-6 py-5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-[13.5px] font-medium text-ink">项目态势</h2>
+                      {totalProjectCount > 0 ? (
+                        <span className="font-mono text-[12px] text-faint tabular-nums">
+                          {totalProjectCount}
+                        </span>
+                      ) : null}
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => actions.navigate("projects")}
+                    >
+                      全部项目
+                      <ChevronRight className="size-3.5 text-faint" />
+                    </Button>
+                  </div>
+
+                  {projectsLoading && recentProjects.length === 0 ? (
+                    <div className="mt-4 space-y-3">
+                      <Skeleton className="h-12 w-full" />
+                      <Skeleton className="h-12 w-full" />
+                    </div>
+                  ) : recentProjects.length === 0 ? (
+                    <div className="mt-4 flex items-center justify-between gap-3 border-t border-line pt-5 text-[13px] text-muted">
+                      <span>尚未接入项目仓库</span>
+                      <Button size="xs" onClick={() => actions.navigate("projects")}>
+                        导入项目
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="-mx-6 mt-4 divide-y divide-line border-t border-line">
+                      {recentProjects.map((project) => {
+                        const projectLive = liveRuns.some((run) => run.repoPath === project.repoPath);
+                        const confirmed = project.confirmedCount ?? 0;
+                        const envBlocked = project.envBlockedCount ?? 0;
+                        const audited = (project.runsCount ?? 0) > 0;
+                        const source = projectSourceSummary(project);
+                        return (
+                          <div
+                            key={project.id}
+                            className="flex items-center justify-between gap-3 px-6 py-3 transition-colors duration-150 hover:bg-hover"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => openProjectDetail(project)}
+                              className="flint-focus group min-w-0 flex-1 rounded-[4px] text-left"
+                            >
+                              <div className="flex items-center gap-2">
+                                <span className="truncate text-[13px] font-medium text-ink group-hover:underline">
+                                  {project.name}
+                                </span>
+                                {projectLive ? <LiveDot tone="info" /> : null}
+                              </div>
+                              <p className="mt-0.5 truncate font-mono text-[11.5px] text-faint">
+                                {source}
+                                {" · "}
+                                {project.lastRunAt ? formatRelative(project.lastRunAt) : "尚未审计"}
+                              </p>
+                            </button>
+
+                            <div className="flex shrink-0 items-center gap-2">
+                              {confirmed > 0 ? (
+                                <Pill tone="ok" mono>
+                                  {confirmed} 已确认
+                                </Pill>
+                              ) : envBlocked > 0 ? (
+                                <Pill tone="warn" mono>
+                                  {envBlocked} 受限
+                                </Pill>
+                              ) : audited ? (
+                                <span className="font-mono text-[11.5px] text-faint">0 确认</span>
+                              ) : (
+                                <span className="text-[11.5px] text-faint">未审计</span>
+                              )}
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                icon={<Play className="size-3" />}
+                                onClick={() => startProjectAudit(project)}
+                              >
+                                审计
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {recentChats.length > 0 ? (
+                  <div className="border-t border-line px-6 py-5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="text-[13.5px] font-medium text-ink">最近对话</h2>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => actions.navigate("chat")}
+                      >
+                        全部对话
+                        <ChevronRight className="size-3.5 text-faint" />
+                      </Button>
+                    </div>
+                    <div className="-mx-6 mt-4 divide-y divide-line border-t border-line">
+                      {recentChats.map((chat) => (
+                        <button
+                          key={chat.id}
+                          type="button"
+                          onClick={() => {
+                            actions.selectChat(chat.id, { replace: true });
+                            actions.navigate("chat");
+                          }}
+                          className="flint-focus-inset group flex w-full items-center gap-2.5 px-6 py-2.5 text-left transition-colors duration-150 hover:bg-hover"
+                        >
+                          <MessageSquare className="size-3.5 shrink-0 text-faint" />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-[13px] font-medium text-ink">
+                              {chat.title || "未命名对话"}
+                            </p>
+                            <p className="mt-0.5 truncate text-[11.5px] text-faint">
+                              {ROLE_LABELS[chat.agentRole] ?? chat.agentRole}
+                              {" · "}
+                              {formatRelative(chat.updatedAt)}
+                            </p>
+                          </div>
+                          <ChevronRight className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-ink" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            </section>
+
+            {/* 底部整宽：最近运行 */}
+            {runs.length > 0 ? (
+              <section>
+                <div className="flex items-center justify-between px-6 py-4">
+                  <h2 className="text-[13.5px] font-medium text-ink">最近运行</h2>
+                  <span className="font-mono text-[12px] text-faint tabular-nums">
+                    {runs.length}
+                  </span>
+                </div>
+                <RunTable runs={runs} onFreshRound={(run) => setFreshRoundRun(run)} />
+              </section>
+            ) : null}
+          </>
+        )}
+      </div>
+
+      {freshRoundRun ? (
+        <FreshRoundDrawer
+          open
+          runId={freshRoundRun.runId}
+          projectLabel={runProjectName(freshRoundRun, state.projects)}
+          onClose={() => setFreshRoundRun(null)}
+        />
+      ) : null}
+    </>
+  );
+}

@@ -1,0 +1,78 @@
+import type {
+  DeliveryBehavior,
+  ModelSpec,
+  RoleName,
+  SkillInfo,
+  TokenUsageDelta,
+} from "../types.js";
+
+/**
+ * Seam #1 (V1 -> V2):
+ * Thin session abstraction over any underlying agent harness.
+ * V1 implements this directly via @mariozechner/pi-coding-agent SDK.
+ * V2 adds ClaudeCodeSession, CodexSession, and ACPSession side-by-side.
+ */
+export type SessionStreamEvent =
+  | { type: "text_delta"; delta: string }
+  | { type: "thinking_delta"; delta: string }
+  | { type: "tool_start"; toolName: string; argsPreview: string }
+  | { type: "tool_end"; toolName: string; isError: boolean; resultPreview: string }
+  | { type: "user_message_started"; text: string }
+  | { type: "usage"; usage: TokenUsageDelta }
+  | { type: "turn_end"; text: string }
+  | { type: "error"; error: string };
+
+export interface SessionToolDefinition {
+  name: string;
+  label?: string;
+  description: string;
+  parameters: unknown;
+  execute: (
+    toolCallId: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+    onUpdate?: (update: { content: Array<{ type: "text"; text: string }>; details?: unknown }) => void,
+  ) => Promise<{
+    content: Array<{ type: "text"; text: string }>;
+    details?: Record<string, unknown>;
+  }>;
+}
+
+export interface AgentSession {
+  readonly agentId: string;
+  readonly role: RoleName;
+  readonly modelSpec: ModelSpec;
+  isStreaming(): boolean;
+  prompt(message: string): Promise<string>;
+  deliverPrompt(message: string, behavior: DeliveryBehavior): Promise<"steered" | "queued" | "interrupted">;
+  abort(): Promise<void>;
+  compact(instructions?: string): Promise<void>;
+  subscribe(listener: (event: SessionStreamEvent) => void): () => void;
+  dispose(): Promise<void>;
+}
+
+export interface AgentSessionCreateOptions {
+  agentId: string;
+  role: RoleName;
+  repoPath: string;
+  auditDir: string;
+  model: ModelSpec;
+  systemPrompt: string;
+  skills: SkillInfo[];
+  customTools: SessionToolDefinition[];
+  getTelemetryBlock?: () => string;
+  onFileTouched?: (absPath: string) => void;
+  sandboxMode: "static" | "docker";
+  dockerContainerId?: string;
+  targetClaimId?: string;
+  targetClaimRelPath?: string;
+  staticSandboxBackend?: "bwrap" | "docker" | "unsafe-host";
+  hideNotesDir: boolean;
+  allowedNoteAgentId?: string;
+  allowFactWrite: boolean;
+  allowClaimWrite: boolean;
+  allowVerifiedWrite: boolean;
+  onBlackboardWrite?: (kind: "fact" | "claim" | "note" | "verified", relPath: string) => void;
+}
+
+export type AgentSessionFactory = (opts: AgentSessionCreateOptions) => Promise<AgentSession>;

@@ -1,0 +1,768 @@
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import type { RunSummary } from "../api/contract.js";
+import type { IAuditEventBus, IBlackboardStore } from "../core-interfaces.js";
+import type {
+  AdversaryResult,
+  AskEntry,
+  AuditConfig,
+  ClaimRecord,
+  FactRecord,
+  NoteRecord,
+  ResumeScanResult,
+  Severity,
+  VerificationRecord,
+} from "../types.js";
+import { auditPath, persistedEvents } from "./events.js";
+
+type RunMeta = Partial<RunSummary> & { config?: Partial<AuditConfig> };
+type Input<K extends keyof IBlackboardStore> = IBlackboardStore[K] extends (input: infer T) => unknown
+  ? T
+  : never;
+
+const INDEX_REL = "claims/.index.json";
+const RUN_META_REL = "run-meta.json";
+const REPORT_REL = "REPORT.md";
+const FACT_NAME_RE = /^(F-\d+)-(.+)\.md$/;
+const CLAIM_NAME_RE = /^(C-\d+)(\.v(\d+))?\.md$/;
+const nowIso = () => new Date().toISOString();
+const oneLine = (value: string) => value.replace(/\s+/g, " ").trim();
+
+export function extractAnchors(markdown: string): string[] {
+  return [...new Set(markdown.match(/(?:[\w@.+-]+\/)*[\w@.+-]+\.[a-zA-Z0-9]+:[1-9]\d*\b/g) ?? [])];
+}
+
+function field(text: string, key: string): string | undefined {
+  const row = text.match(new RegExp(`^[ \\t#>*_-]*(?:${key})[ \\t*]*[:：=][ \\t*]*(.+)$`, "im"));
+  const val = row?.[1]?.replace(/^[`*]+|[`*]+$/g, "").trim();
+  if (!val || /^none$/i.test(val) || /^n\/a$/i.test(val)) return undefined;
+  return val;
+}
+
+function listField(text: string, key: string): string[] | undefined {
+  const inline = field(text, key);
+  if (inline) {
+    const items = inline
+      .split(/,\s*/)
+      .map((s) => s.trim())
+      .filter((s) => s && !/^none$/i.test(s));
+    return items.length > 0 ? items : undefined;
+  }
+  const heading = text.match(new RegExp(`^[ \\t#>*_-]*(?:${key})[ \\t*:：]*$`, "im"));
+  if (!heading) return undefined;
+  const body = text.slice(heading.index! + heading[0].length).trimStart();
+  const values: string[] = [];
+  for (const row of body.split(/\r?\n/)) {
+    if (!row.trim() || /^(?:#|[\w _-]+:)/.test(row)) break;
+    if (!row.startsWith("```")) {
+      const cleaned = row
+        .trim()
+        .replace(/^(?:[-*]|\d+[.)])\s+/, "")
+        .replace(/^`|`$/g, "");
+      if (cleaned && !/^none$/i.test(cleaned)) values.push(cleaned);
+    }
+  }
+  return values.length > 0 ? values : undefined;
+}
+
+export function parseFactMarkdown(content: string, filename = "fact.md") {
+  const slug = path.basename(filename, ".md").replace(/^F-(?:\d+-)?/i, "") || "fact";
+  const title =
+    field(content, "title") ??
+    content.match(/^#{1,3}\s+(.+)$/m)?.[1]?.trim() ??
+    slug;
+  return { title, slug, content, anchors: extractAnchors(content) };
+}
+
+export function parseClaimMarkdown(content: string, filename = "claim.md") {
+  const { title, anchors } = parseFactMarkdown(content, filename);
+  const severity =
+    field(content, "severity")?.toLowerCase() ??
+    title.match(/\[(?:SEVERITY:\s*)?(critical|high|medium|low)\]/i)?.[1]?.toLowerCase() ??
+    content.match(/\[(?:SEVERITY:\s*)?(critical|high|medium|low)\]/i)?.[1]?.toLowerCase();
+  const resubmit = field(content, "resubmit(?:[ _-]?of)?(?:[ _-]?claim[ _-]?id)?");
+  const cleanTitle = title.replace(/^\[(?:SEVERITY:\s*)?(?:critical|high|medium|low)\]\s*/i, "").trim() || title;
+  return {
+    title: cleanTitle,
+    anchors,
+    content,
+    severity: (severity?.match(/^(critical|high|medium|low)\b/)?.[1] ?? "medium") as Severity,
+    resubmitOfClaimId: resubmit ?? path.basename(filename).match(/^(C-\d+)\.v\d+\.md$/)?.[1],
+  };
+}
+
+function verdictHeader(markdown: string, choices: string): string {
+  const explicit = field(markdown, "(?:adversary[ _-]?|verification[ _-]?)?(?:verdict|result|status)");
+  const value = (explicit ?? markdown.trim().split("\n")[0] ?? "").replace(/^[#*`\s]+/, "");
+  const verdict = value.match(new RegExp(`^(${choices})\\b`, "i"))?.[1]?.toUpperCase();
+  if (!verdict) {
+    // Fallback scan anywhere in the first 15 lines
+    const head = markdown.split(/\r?\n/).slice(0, 15).join("\n");
+    const fallback = head.match(new RegExp(`\\b(${choices})\\b`, "i"))?.[1]?.toUpperCase();
+    if (fallback) return fallback;
+    throw new Error(`Expected verdict header (${choices})`);
+  }
+  return verdict;
+}
+
+function summaryOf(markdown: string): string {
+  return field(markdown, "summary") ?? oneLine(markdown);
+}
+
+export function parseAdversaryReport(markdown: string) {
+  const verdict = verdictHeader(markdown, "PASS|REJECT|NEED_EVIDENCE") as AdversaryResult["verdict"];
+  const explicitAnchors = listField(markdown, "counter[ _-]?anchors|counter[ _-]?evidence(?:[ _-]?anchors)?");
+  const counterEvidenceAnchors =
+    explicitAnchors && explicitAnchors.length > 0 ? explicitAnchors : extractAnchors(markdown);
+  return {
+    verdict,
+    summary: summaryOf(markdown),
+    counterEvidenceAnchors,
+  };
+}
+
+export function parseVerificationReport(markdown: string) {
+  const verdict = verdictHeader(markdown, "CONFIRMED|REFUTED|ENV_BLOCKED") as VerificationRecord["verdict"];
+  const tierVal = field(markdown, "tier")?.toUpperCase();
+  return {
+    verdict,
+    summary: summaryOf(markdown),
+    tier: (tierVal === "L2" ? "L2" : "L1") as VerificationRecord["tier"],
+    pocPath: field(markdown, "poc(?:[ _-]?(?:path|script))?"),
+    pocCommand: field(markdown, "(?:(?:poc|replay)[ _-]?)?(?:command|cmd)"),
+    missingDependencies: listField(markdown, "missing(?:[ _-]?(?:dependencies|deps))?"),
+    selfCheckCommands: listField(markdown, "self[ _-]?check(?:[ _-]?commands)?"),
+  };
+}
+
+function wrapMetadata<T extends object>(record: T, content: string): string {
+  return `<!-- flint ${JSON.stringify(record)} -->\n${content}`;
+}
+
+function parseStored<T>(raw: string): { content: string; meta?: T } {
+  const header = raw.match(/^<!-- flint (.+) -->\r?\n/);
+  if (!header) return { content: raw, meta: undefined };
+  try {
+    return { content: raw.slice(header[0].length), meta: JSON.parse(header[1]) as T };
+  } catch {
+    return { content: raw, meta: undefined };
+  }
+}
+
+function nextSequentialId(dir: string, prefix: string, existingIds: Iterable<string> = []): string {
+  let max = 0;
+  const pattern = new RegExp(`^${prefix}-(\\d+)(?:-|\\.|\\b)`);
+  if (fs.existsSync(dir)) {
+    for (const name of fs.readdirSync(dir)) {
+      const match = name.match(pattern);
+      if (match) max = Math.max(max, Number(match[1]));
+    }
+  }
+  for (const id of existingIds) {
+    const match = id.match(pattern);
+    if (match) max = Math.max(max, Number(match[1]));
+  }
+  return `${prefix}-${String(max + 1).padStart(3, "0")}`;
+}
+
+function sanitizeSegment(raw: string, fallback: string): string {
+  return (
+    raw
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}_-]+/gu, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64) || fallback
+  );
+}
+
+export class BlackboardStore implements IBlackboardStore {
+  readonly auditDir: string;
+  private root: string;
+
+  constructor(
+    auditDir: string,
+    private readonly eventBus?: IAuditEventBus,
+  ) {
+    this.auditDir = path.resolve(auditDir);
+    this.root = this.auditDir;
+  }
+
+  private file(relPath: string): string {
+    return auditPath(this.root, relPath);
+  }
+
+  private read(relPath: string): string {
+    return fs.readFileSync(this.file(relPath), "utf8");
+  }
+
+  private replace(relPath: string, data: string): void {
+    const target = this.file(relPath);
+    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    const tmp = this.file(path.join(path.dirname(relPath), `.${randomUUID()}.tmp`));
+    try {
+      fs.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
+      fs.renameSync(tmp, target);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+
+  async init(): Promise<void> {
+    fs.mkdirSync(this.auditDir, { recursive: true, mode: 0o700 });
+    this.root = fs.realpathSync(this.auditDir);
+    for (const dir of ["facts", "claims", "notes", "verified", "logs"]) {
+      fs.mkdirSync(this.file(dir), { recursive: true, mode: 0o700 });
+    }
+    this.reconcileClaims();
+  }
+
+  async writeFact(input: Input<"writeFact">): Promise<FactRecord> {
+    const id = nextSequentialId(this.file("facts"), "F");
+    const slug = sanitizeSegment(input.slug, "fact");
+    const relPath = `facts/${id}-${slug}.md`;
+    const fact: FactRecord = {
+      id,
+      slug,
+      relPath,
+      filePath: this.file(relPath),
+      title: oneLine(input.title),
+      authorId: input.authorId,
+      anchors: input.anchors ?? extractAnchors(input.content),
+      createdAt: nowIso(),
+    };
+    fs.writeFileSync(fact.filePath, wrapMetadata(fact, input.content), { flag: "wx", mode: 0o400 });
+    this.eventBus?.emit({ type: "fact_written", fact });
+    return fact;
+  }
+
+  /**
+   * Indexes a fact file written directly by an agent via Pi's native `write` tool.
+   */
+  async indexExternalFactWrite(relPath: string, authorId: string): Promise<FactRecord> {
+    const normalizedRel = relPath.replace(/\\/g, "/");
+    const filePath = this.file(normalizedRel);
+    const raw = fs.readFileSync(filePath, "utf8");
+    const { meta, content } = parseStored<FactRecord>(raw);
+    const base = path.basename(normalizedRel);
+    const match = FACT_NAME_RE.exec(base);
+    const existingFacts = await this.listFacts(false);
+    const matchedListed = existingFacts.find((f) => f.relPath === normalizedRel);
+    const id =
+      meta?.id ??
+      match?.[1] ??
+      matchedListed?.id ??
+      nextSequentialId(this.file("facts"), "F", existingFacts.map((f) => f.id));
+    const parsed = parseFactMarkdown(content, base);
+    const fact: FactRecord = {
+      id,
+      slug: meta?.slug ?? match?.[2] ?? parsed.slug,
+      relPath: normalizedRel,
+      filePath,
+      title: oneLine(meta?.title ?? parsed.title),
+      authorId: meta?.authorId ?? authorId,
+      anchors: meta?.anchors ?? parsed.anchors,
+      createdAt: meta?.createdAt ?? nowIso(),
+    };
+    this.eventBus?.emit({ type: "fact_written", fact });
+    return fact;
+  }
+
+  async listFacts(includeContent = false): Promise<FactRecord[]> {
+    const dir = this.file("facts");
+    if (!fs.existsSync(dir)) return [];
+    const facts: FactRecord[] = [];
+    let fallbackIdx = 1;
+    for (const name of fs.readdirSync(dir).sort()) {
+      if (!name.endsWith(".md") || name.startsWith(".")) continue;
+      const relPath = `facts/${name}`;
+      const filePath = this.file(relPath);
+      const { meta, content } = parseStored<FactRecord>(this.read(relPath));
+      const match = FACT_NAME_RE.exec(name);
+      const parsed = parseFactMarkdown(content, name);
+      const id = meta?.id ?? match?.[1] ?? `F-${String(fallbackIdx++).padStart(3, "0")}`;
+      facts.push({
+        id,
+        slug: meta?.slug ?? match?.[2] ?? parsed.slug,
+        relPath,
+        filePath,
+        title: meta?.title ?? parsed.title,
+        authorId: meta?.authorId ?? "unknown",
+        anchors: meta?.anchors ?? parsed.anchors,
+        createdAt: meta?.createdAt ?? fs.statSync(filePath).mtime.toISOString(),
+        ...(includeContent ? { content } : {}),
+      });
+    }
+    return facts.sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+  }
+
+  private loadIndex(): ClaimRecord[] {
+    if (!fs.existsSync(this.file(INDEX_REL))) return [];
+    try {
+      return JSON.parse(this.read(INDEX_REL)) as ClaimRecord[];
+    } catch {
+      return [];
+    }
+  }
+
+  private saveIndex(claims: ClaimRecord[]): void {
+    this.replace(INDEX_REL, JSON.stringify(claims, null, 2) + "\n");
+  }
+
+  private reconcileClaims(): void {
+    const claims = this.loadIndex();
+    const byId = new Map(claims.map((c) => [c.id, c]));
+    const byRelPath = new Set(claims.map((c) => c.relPath));
+    const dir = this.file("claims");
+    if (!fs.existsSync(dir)) return;
+
+    let changed = false;
+    for (const name of fs.readdirSync(dir).sort()) {
+      if (!name.endsWith(".md") || name.startsWith(".")) continue;
+      const relPath = `claims/${name}`;
+      // P1-1 FIX: Skip any file whose relPath is already indexed (prevents C-<slug>.md duplication on re-init!)
+      if (byRelPath.has(relPath)) continue;
+
+      const match = CLAIM_NAME_RE.exec(name);
+      const filePath = this.file(relPath);
+      const { meta, content } = parseStored<ClaimRecord>(this.read(relPath));
+      const parsed = parseClaimMarkdown(content, name);
+
+      const id =
+        meta?.id ??
+        parsed.resubmitOfClaimId ??
+        match?.[1] ??
+        nextSequentialId(dir, "C", byId.keys());
+      const previous = byId.get(id);
+      const version = previous ? previous.version + 1 : match?.[3] ? Number(match[3]) : meta?.version ?? 1;
+      if (version > 2) continue;
+      if (previous && previous.version >= version && previous.relPath === relPath) continue;
+
+      const createdAt = meta?.createdAt ?? fs.statSync(filePath).mtime.toISOString();
+      byId.set(id, {
+        id,
+        version,
+        relPath,
+        filePath,
+        authorId: meta?.authorId ?? "unknown",
+        authorModelFamily: meta?.authorModelFamily,
+        title: oneLine(meta?.title ?? parsed.title),
+        anchors: meta?.anchors ?? parsed.anchors,
+        severity: meta?.severity ?? parsed.severity,
+        createdAt,
+        updatedAt: createdAt,
+        status: previous?.status && previous.version === version ? previous.status : "pending",
+        adversaryVerdict: previous?.version === version ? previous.adversaryVerdict : undefined,
+        verification: previous?.version === version ? previous.verification : undefined,
+        askHistory: previous?.askHistory ?? [],
+      });
+      byRelPath.add(relPath);
+      changed = true;
+    }
+
+    const restored = [...byId.values()].sort((a, b) =>
+      a.id.localeCompare(b.id, "en", { numeric: true }),
+    );
+    if (changed || !fs.existsSync(this.file(INDEX_REL))) {
+      this.saveIndex(restored);
+    }
+  }
+
+  async submitClaim(input: Input<"submitClaim">): Promise<ClaimRecord> {
+    const claims = this.loadIndex();
+    const id = input.resubmitOfClaimId ?? nextSequentialId(this.file("claims"), "C", claims.map((c) => c.id));
+    const previous = claims.find((c) => c.id === id);
+
+    if (input.resubmitOfClaimId !== undefined) {
+      if (!previous || !fs.existsSync(this.file(previous.relPath))) {
+        throw new Error(`Unknown original claim ${id}`);
+      }
+      if (previous.version >= 2 || fs.existsSync(this.file(`claims/${id}.v2.md`))) {
+        throw new Error(`${id} already has v2. Only one resubmission is allowed (no v3).`);
+      }
+    }
+
+    const version = previous ? 2 : 1;
+    const relPath = `claims/${id}${version === 2 ? ".v2" : ""}.md`;
+    const createdAt = nowIso();
+    const claim: ClaimRecord = {
+      id,
+      version,
+      relPath,
+      filePath: this.file(relPath),
+      authorId: input.authorId,
+      authorModelFamily: input.authorModelFamily,
+      title: oneLine(input.title),
+      severity: input.severity,
+      anchors: input.anchors ?? extractAnchors(input.content),
+      status: "pending",
+      askHistory: previous?.askHistory ?? [],
+      createdAt,
+      updatedAt: createdAt,
+    };
+
+    fs.writeFileSync(claim.filePath, wrapMetadata(claim, input.content), { flag: "wx", mode: 0o400 });
+    if (previous) {
+      claims[claims.indexOf(previous)] = claim;
+    } else {
+      claims.push(claim);
+    }
+    this.saveIndex(claims);
+    this.eventBus?.emit({ type: "claim_submitted", claim });
+    return claim;
+  }
+
+  /**
+   * Indexes a claim markdown file written directly by an investigator via Pi's native `write` tool.
+   * Preserves the immutable file while registering it in `.index.json` and emitting `claim_submitted`.
+   */
+  async indexExternalClaimWrite(
+    relPath: string,
+    authorId: string,
+    authorModelFamily?: string,
+  ): Promise<ClaimRecord> {
+    const normalizedRel = relPath.replace(/\\/g, "/");
+    const filePath = this.file(normalizedRel);
+    const raw = fs.readFileSync(filePath, "utf8");
+    const { meta, content } = parseStored<ClaimRecord>(raw);
+    const parsed = parseClaimMarkdown(content, path.basename(normalizedRel));
+    const claims = this.loadIndex();
+
+    const already = claims.find((c) => c.relPath === normalizedRel);
+    if (already) return already;
+
+    const baseMatch = CLAIM_NAME_RE.exec(path.basename(normalizedRel));
+    const targetResubmitId = parsed.resubmitOfClaimId;
+    const id =
+      meta?.id ??
+      targetResubmitId ??
+      baseMatch?.[1] ??
+      nextSequentialId(this.file("claims"), "C", claims.map((c) => c.id));
+
+    const previous = claims.find((c) => c.id === id);
+    if (previous && previous.version >= 2) {
+      throw new Error(`Claim ${id} already reached v2; resubmission cap exceeded.`);
+    }
+
+    const version = previous ? 2 : baseMatch?.[3] ? Number(baseMatch[3]) : 1;
+    if (version > 2) {
+      throw new Error(`Claim ${id} version v${version} exceeds v2 cap.`);
+    }
+
+    const createdAt = meta?.createdAt ?? nowIso();
+    const claim: ClaimRecord = {
+      id,
+      version,
+      relPath: normalizedRel,
+      filePath,
+      authorId: meta?.authorId ?? authorId,
+      authorModelFamily: meta?.authorModelFamily ?? authorModelFamily,
+      title: oneLine(meta?.title ?? parsed.title),
+      severity: meta?.severity ?? parsed.severity,
+      anchors: meta?.anchors ?? parsed.anchors,
+      status: "pending",
+      askHistory: previous?.askHistory ?? [],
+      createdAt,
+      updatedAt: createdAt,
+    };
+
+    if (previous) {
+      claims[claims.indexOf(previous)] = claim;
+    } else {
+      claims.push(claim);
+    }
+    this.saveIndex(claims);
+    this.eventBus?.emit({ type: "claim_submitted", claim });
+    return claim;
+  }
+
+  private attachContent(claim: ClaimRecord, includeContent: boolean): ClaimRecord {
+    const clone = { ...claim };
+    if (includeContent && fs.existsSync(this.file(claim.relPath))) {
+      clone.content = parseStored(this.read(claim.relPath)).content;
+    }
+    return clone;
+  }
+
+  async getClaim(claimId: string, includeContent = false): Promise<ClaimRecord | undefined> {
+    const claim = this.loadIndex().find((c) => c.id === claimId);
+    return claim ? this.attachContent(claim, includeContent) : undefined;
+  }
+
+  async listClaims(includeContent = false): Promise<ClaimRecord[]> {
+    return this.loadIndex().map((c) => this.attachContent(c, includeContent));
+  }
+
+  async getClaimsTitleIndex(): Promise<string> {
+    const claims = this.loadIndex();
+    if (claims.length === 0) return "(no claims submitted yet)";
+    return claims
+      .map(
+        (c) =>
+          `${c.id} (v${c.version}) [${c.severity}|${c.status}] ${oneLine(c.title)} — ${c.anchors.join(", ") || "no anchors"}`,
+      )
+      .join("\n");
+  }
+
+  async recordAdversaryResult(
+    input: Omit<AdversaryResult, "reportPath" | "createdAt"> & { reportMarkdown: string },
+  ): Promise<AdversaryResult> {
+    const claims = this.loadIndex();
+    const claim = claims.find((c) => c.id === input.claimId);
+    if (!claim) {
+      throw new Error(`Cannot record adversary result for unknown claim ${input.claimId}`);
+    }
+
+    const safeId = input.claimId.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 64) || "claim";
+    const relReport = `verified/${safeId}/adversary.md`;
+    const reportPath = this.file(relReport);
+    fs.mkdirSync(path.dirname(reportPath), { recursive: true, mode: 0o700 });
+    this.replace(relReport, input.reportMarkdown);
+
+    const result: AdversaryResult = {
+      claimId: input.claimId,
+      claimVersion: input.claimVersion,
+      verdict: input.verdict,
+      agentId: input.agentId,
+      model: input.model,
+      family: input.family,
+      heterogeneous: input.heterogeneous,
+      sameFamilyWarning: input.sameFamilyWarning,
+      summary: oneLine(input.summary),
+      counterEvidenceAnchors: input.counterEvidenceAnchors,
+      reportPath: relReport,
+      createdAt: nowIso(),
+    };
+
+    claim.adversaryVerdict = result;
+    claim.status =
+      result.verdict === "PASS"
+        ? "passed"
+        : result.verdict === "REJECT"
+          ? "rejected"
+          : "need_evidence";
+    claim.updatedAt = result.createdAt;
+    this.saveIndex(claims);
+    this.eventBus?.emit({ type: "adversary_verdict", result });
+    return result;
+  }
+
+  async recordVerificationResult(
+    input: Omit<VerificationRecord, "reportPath" | "createdAt"> & { reportMarkdown: string },
+  ): Promise<VerificationRecord> {
+    // P0-2 HARD INVARIANT GUARD: CONFIRMED is impossible at the storage layer without deterministic replay passing!
+    if (input.verdict === "CONFIRMED" && input.replayPassed !== true) {
+      throw new Error(
+        `Invariant violation: cannot persist CONFIRMED for ${input.claimId} without deterministic replay passing (replayPassed=${String(input.replayPassed)}).`,
+      );
+    }
+
+    const claims = this.loadIndex();
+    const claim = claims.find((c) => c.id === input.claimId);
+    if (!claim) {
+      throw new Error(`Cannot record verification result for unknown claim ${input.claimId}`);
+    }
+
+    const safeId = input.claimId.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 64) || "claim";
+    const relReport = `verified/${safeId}/verification.md`;
+    const reportPath = this.file(relReport);
+    fs.mkdirSync(path.dirname(reportPath), { recursive: true, mode: 0o700 });
+    this.replace(relReport, input.reportMarkdown);
+
+    const result: VerificationRecord = {
+      claimId: input.claimId,
+      verdict: input.verdict,
+      agentId: input.agentId,
+      model: input.model,
+      tier: input.tier,
+      pocPath: input.pocPath,
+      pocCommand: input.pocCommand,
+      replayExitCode: input.replayExitCode,
+      replayPassed: input.replayPassed,
+      replayLogPath: input.replayLogPath,
+      summary: oneLine(input.summary),
+      missingDependencies: input.missingDependencies,
+      selfCheckCommands: input.selfCheckCommands,
+      reportPath: relReport,
+      createdAt: nowIso(),
+    };
+
+    claim.verification = result;
+    claim.status =
+      result.verdict === "CONFIRMED"
+        ? "confirmed"
+        : result.verdict === "REFUTED"
+          ? "refuted"
+          : "env_blocked";
+    claim.updatedAt = result.createdAt;
+    this.saveIndex(claims);
+    this.eventBus?.emit({ type: "verification_result", result });
+    return result;
+  }
+
+  async recordAskEntry(claimId: string, entry: AskEntry): Promise<void> {
+    const claims = this.loadIndex();
+    const claim = claims.find((c) => c.id === claimId);
+    if (!claim) {
+      throw new Error(`Unknown claim ${claimId}`);
+    }
+    claim.askHistory = [...(claim.askHistory ?? []), entry];
+    claim.updatedAt = entry.createdAt;
+    this.saveIndex(claims);
+    this.eventBus?.emit({ type: "ask_completed", claimId, entry });
+  }
+
+  async writeNote(agentId: string, content: string, append = false): Promise<NoteRecord> {
+    const safeAgent = sanitizeSegment(agentId, "agent");
+    const relPath = `notes/${safeAgent}.md`;
+    const filePath = this.file(relPath);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    if (append && fs.existsSync(filePath)) {
+      fs.appendFileSync(filePath, `\n${content}`, { mode: 0o600 });
+    } else {
+      this.replace(relPath, content);
+    }
+    const stat = fs.statSync(filePath);
+    const note: NoteRecord = {
+      agentId,
+      relPath,
+      filePath,
+      updatedAt: stat.mtime.toISOString(),
+      sizeBytes: stat.size,
+    };
+    this.eventBus?.emit({ type: "note_written", agentId, relPath });
+    return note;
+  }
+
+  async listNotes(hideNotes = false): Promise<NoteRecord[]> {
+    if (hideNotes) return [];
+    const dir = this.file("notes");
+    if (!fs.existsSync(dir)) return [];
+    const notes: NoteRecord[] = [];
+    for (const name of fs.readdirSync(dir).sort()) {
+      if (!name.endsWith(".md") || name.startsWith(".")) continue;
+      const relPath = `notes/${name}`;
+      const filePath = this.file(relPath);
+      const stat = fs.statSync(filePath);
+      notes.push({
+        agentId: name.replace(/\.md$/, ""),
+        relPath,
+        filePath,
+        updatedAt: stat.mtime.toISOString(),
+        sizeBytes: stat.size,
+      });
+    }
+    return notes;
+  }
+
+  async readSafeFile(relPath: string): Promise<{ relPath: string; content: string }> {
+    const cleaned = relPath.replace(/^\/+/, "");
+    const abs = this.file(cleaned);
+    const real = fs.realpathSync(abs);
+    if (real !== this.root && !real.startsWith(this.root + path.sep)) {
+      throw new Error(`Path escapes audit directory: ${relPath}`);
+    }
+    const raw = fs.readFileSync(real, "utf8");
+    const { content } = parseStored(raw);
+    return { relPath: path.relative(this.root, real).replace(/\\/g, "/"), content };
+  }
+
+  async writeReport(markdown: string): Promise<string> {
+    this.replace(REPORT_REL, markdown);
+    return this.file(REPORT_REL);
+  }
+
+  async readReport(): Promise<string> {
+    const target = this.file(REPORT_REL);
+    if (!fs.existsSync(target)) return "";
+    return fs.readFileSync(target, "utf8");
+  }
+
+  async saveRunMeta(meta: RunMeta): Promise<void> {
+    const existing = (await this.loadRunMeta()) ?? {};
+    const merged: RunMeta = { ...existing, ...meta, updatedAt: nowIso() };
+    this.replace(RUN_META_REL, JSON.stringify(merged, null, 2) + "\n");
+  }
+
+  async loadRunMeta(): Promise<RunMeta | null> {
+    const target = this.file(RUN_META_REL);
+    if (!fs.existsSync(target)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(target, "utf8")) as RunMeta;
+    } catch {
+      return null;
+    }
+  }
+
+  async scanForResume(): Promise<ResumeScanResult> {
+    await this.init();
+    const existingFacts = await this.listFacts(false);
+    const existingClaims = await this.listClaims(false);
+    const existingNotes = await this.listNotes(false);
+
+    const pendingReviewClaims = existingClaims.filter(
+      (c) => c.status === "pending" || c.status === "in_review",
+    );
+    const passedUnverifiedClaims = existingClaims.filter(
+      (c) => c.status === "passed" || c.status === "verifying",
+    );
+
+    let spentCostUsd = 0;
+    let lastEventSeq = 0;
+    const eventsPath = path.join(this.root, "events.jsonl");
+    if (fs.existsSync(eventsPath)) {
+      for (const ev of persistedEvents(eventsPath)) {
+        lastEventSeq = Math.max(lastEventSeq, ev.seq);
+        if (ev.type === "telemetry_updated") {
+          spentCostUsd = Math.max(spentCostUsd, ev.telemetry.totalCostUsd);
+        } else if (ev.type === "run_completed") {
+          spentCostUsd = Math.max(spentCostUsd, ev.totalCostUsd);
+        }
+      }
+    }
+
+    const lines: string[] = [
+      "## Audit Resume State (Reconstructed from Disk Blackboard)",
+      `- Existing Facts: ${existingFacts.length}`,
+      `- Existing Claims: ${existingClaims.length} (pending review: ${pendingReviewClaims.length}, passed awaiting dynamic verification: ${passedUnverifiedClaims.length})`,
+      `- Prior Spent Cost: $${spentCostUsd.toFixed(3)}`,
+    ];
+
+    if (existingFacts.length > 0) {
+      lines.push(
+        "### Existing Facts",
+        ...existingFacts.map((f) => `- ${f.id} (${f.relPath}): ${f.title}`),
+      );
+    }
+    if (pendingReviewClaims.length > 0) {
+      lines.push(
+        "### Claims Pending Adversary Review",
+        ...pendingReviewClaims.map((c) => `- ${c.id} (v${c.version}) [${c.severity}]: ${c.title}`),
+      );
+    }
+    if (passedUnverifiedClaims.length > 0) {
+      lines.push(
+        "### Passed Claims Awaiting Dynamic Verification",
+        ...passedUnverifiedClaims.map((c) => `- ${c.id} [${c.severity}]: ${c.title}`),
+      );
+    }
+    if (existingNotes.length > 0) {
+      lines.push(
+        `### Prior Round Notes (${existingNotes.length} files)`,
+        existingNotes.map((n) => n.relPath).join(", "),
+      );
+    }
+
+    return {
+      auditDir: this.root,
+      existingFacts,
+      existingClaims,
+      pendingReviewClaims,
+      passedUnverifiedClaims,
+      existingNotes,
+      spentCostUsd,
+      lastEventSeq,
+      resumeBrief: lines.join("\n"),
+    };
+  }
+}

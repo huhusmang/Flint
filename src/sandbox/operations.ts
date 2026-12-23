@@ -1,0 +1,569 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import type {
+  BashOperations,
+  EditOperations,
+  FindOperations,
+  GrepOperations,
+  ReadOperations,
+  WriteOperations,
+} from "@mariozechner/pi-coding-agent";
+import type { RoleName } from "../types.js";
+import { StaticSandboxRunner } from "./static.js";
+import { DockerVerifierRuntime, sanitizePathSegment } from "./docker.js";
+
+const execFileAsync = promisify(execFile);
+
+export interface FlintOperationsOptions {
+  agentId: string;
+  role: RoleName;
+  repoPath: string;
+  auditDir: string;
+  skillDirs: string[];
+  hideNotesDir: boolean;
+  allowedNoteAgentId?: string;
+  targetClaimId?: string;
+  targetClaimRelPath?: string;
+  allowFactWrite: boolean;
+  allowClaimWrite: boolean;
+  allowVerifiedWrite: boolean;
+  sandboxMode: "static" | "docker";
+  staticSandbox?: StaticSandboxRunner;
+  dockerRuntime?: DockerVerifierRuntime;
+  claimId?: string;
+  verifierWorkDir?: string;
+  onFileTouched?: (absPath: string) => void;
+  onBlackboardWrite?: (kind: "fact" | "claim" | "note" | "verified", relPath: string) => void;
+}
+
+export interface FlintToolOperationsBundle {
+  read: ReadOperations;
+  grep: GrepOperations;
+  find: FindOperations;
+  write: WriteOperations;
+  edit: EditOperations;
+  bash: BashOperations;
+  resolveVirtualPath: (inputPath: string) => string;
+  assertSearchRootSafe: (rawPath: string) => Promise<string>;
+}
+
+function isWithin(childReal: string, parentReal: string): boolean {
+  return childReal === parentReal || childReal.startsWith(parentReal + path.sep);
+}
+
+/**
+ * Resolves the realpath of an existing target or its nearest existing ancestor
+ * (to guard write targets that do not exist yet against parent symlink escapes).
+ */
+async function resolveCanonicalPath(targetPath: string): Promise<string> {
+  const normalized = path.resolve(targetPath);
+  try {
+    return await fs.realpath(normalized);
+  } catch {
+    const missingSegments: string[] = [];
+    let current = normalized;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return normalized;
+      }
+      missingSegments.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realParent = await fs.realpath(current);
+        return path.join(realParent, ...missingSegments);
+      } catch {
+        // Keep walking up
+      }
+    }
+  }
+}
+
+export async function createFlintOperations(
+  opts: FlintOperationsOptions,
+): Promise<FlintToolOperationsBundle> {
+  const repoReal = await fs.realpath(opts.repoPath);
+  const auditReal = await fs.realpath(opts.auditDir);
+  const skillReals: string[] = [];
+  for (const sdir of opts.skillDirs) {
+    try {
+      skillReals.push(await fs.realpath(sdir));
+    } catch {
+      // ignore missing skill dir
+    }
+  }
+  const verifierWorkReal = opts.verifierWorkDir
+    ? await fs.realpath(opts.verifierWorkDir)
+    : undefined;
+
+  const factsReal = path.join(auditReal, "facts");
+  const claimsReal = path.join(auditReal, "claims");
+  const notesReal = path.join(auditReal, "notes");
+  const verifiedReal = path.join(auditReal, "verified");
+  const logsReal = path.join(auditReal, "logs");
+
+  await Promise.all([
+    fs.mkdir(factsReal, { recursive: true }),
+    fs.mkdir(claimsReal, { recursive: true }),
+    fs.mkdir(notesReal, { recursive: true }),
+    fs.mkdir(verifiedReal, { recursive: true }),
+    fs.mkdir(logsReal, { recursive: true }),
+  ]);
+
+  const effectiveClaimId = opts.targetClaimId ?? opts.claimId;
+  const safeClaimDir = effectiveClaimId
+    ? path.join(verifiedReal, sanitizePathSegment(effectiveClaimId))
+    : undefined;
+  let targetClaimReal: string | undefined;
+  if (opts.targetClaimRelPath) {
+    try {
+      targetClaimReal = await fs.realpath(path.resolve(auditReal, opts.targetClaimRelPath));
+    } catch {
+      targetClaimReal = path.resolve(auditReal, opts.targetClaimRelPath);
+    }
+  }
+
+  const resolveVirtualPath = (inputPath: string): string => {
+    const p = inputPath.trim();
+    if (p === "/repo" || p.startsWith("/repo/")) {
+      return path.join(repoReal, p.slice("/repo".length));
+    }
+    if (p === "/audit" || p.startsWith("/audit/")) {
+      return path.join(auditReal, p.slice("/audit".length));
+    }
+    if (verifierWorkReal && (p === "/work" || p.startsWith("/work/"))) {
+      return path.join(verifierWorkReal, p.slice("/work".length));
+    }
+    return path.resolve(p);
+  };
+
+  /**
+   * P0-6 Per-Role Allowlist inside /audit:
+   * NEVER expose audit root (`events.jsonl`, `logs/`, `run-meta.json`, `claims/.index.json`)!
+   * Enforce strict per-role visibility on `facts/`, `claims/`, `notes/`, `verified/`.
+   */
+  const assertAuditReadable = (real: string, rawPath: string, isSearchRoot: boolean): void => {
+    // Block audit root itself and control metadata files (events.jsonl, run-meta.json, logs/, .index.json)
+    if (real === auditReal) {
+      throw new Error(
+        `Access denied: cannot access raw /audit root directly; specify an allowed zone such as /audit/facts/ or /repo.`,
+      );
+    }
+
+    // Never allow reading internal claims index or audit-wide events/meta/logs
+    if (real === path.join(claimsReal, ".index.json")) {
+      throw new Error(`Access denied: internal claims index is not directly readable.`);
+    }
+    if (isWithin(real, logsReal)) {
+      if (opts.role !== "lead" && opts.role !== "verifier") {
+        throw new Error(`Access denied: /audit/logs/ is isolated from ${opts.role}.`);
+      }
+      return;
+    }
+
+    // facts/ is readable by all roles
+    if (isWithin(real, factsReal)) return;
+
+    // claims/
+    if (isWithin(real, claimsReal)) {
+      if (opts.role === "adversary" || opts.role === "verifier") {
+        if (targetClaimReal && real !== targetClaimReal) {
+          throw new Error(
+            `Access denied: ${opts.role} may only read its assigned target claim (${opts.targetClaimRelPath}).`,
+          );
+        }
+        if (isSearchRoot && real === claimsReal) {
+          throw new Error(`Access denied: ${opts.role} cannot search across all claims/.`);
+        }
+      }
+      return;
+    }
+
+    // notes/
+    if (isWithin(real, notesReal)) {
+      if (opts.hideNotesDir) {
+        throw new Error(
+          `Access denied: /audit/notes/ is physically hidden from ${opts.role} (zero-bias isolation).`,
+        );
+      }
+      if (opts.allowedNoteAgentId) {
+        const safeAgent = sanitizePathSegment(opts.allowedNoteAgentId);
+        const ownNote = path.join(notesReal, `${safeAgent}.md`);
+        // For search roots (grep/find), block searching notes/ directory so rg never scans other agents' notes!
+        if (real !== ownNote) {
+          throw new Error(
+            `Access denied: investigator ${opts.agentId} may only access its own private note notes/${safeAgent}.md.`,
+          );
+        }
+      }
+      return;
+    }
+
+    // verified/
+    if (isWithin(real, verifiedReal)) {
+      if (opts.role === "lead") return;
+      if ((opts.role === "adversary" || opts.role === "verifier") && safeClaimDir) {
+        if (isWithin(real, safeClaimDir)) return;
+      }
+      throw new Error(`Access denied: ${opts.role} cannot read outside its assigned verified/ directory.`);
+    }
+
+    // Everything else inside /audit (events.jsonl, run-meta.json, REPORT.md) is blocked for child agents
+    if (opts.role !== "lead") {
+      throw new Error(
+        `Access denied: "${rawPath}" is outside allowed blackboard zones for ${opts.role} (events.jsonl/logs/run-meta are isolated).`,
+      );
+    }
+  };
+
+  const assertReadable = async (rawPath: string, isSearchRoot = false): Promise<string> => {
+    const mapped = resolveVirtualPath(rawPath);
+    const real = await fs.realpath(mapped);
+
+    if (isWithin(real, auditReal)) {
+      assertAuditReadable(real, rawPath, isSearchRoot);
+      return real;
+    }
+
+    const allowed =
+      isWithin(real, repoReal) ||
+      skillReals.some((sr) => isWithin(real, sr)) ||
+      (verifierWorkReal ? isWithin(real, verifierWorkReal) : false);
+
+    if (!allowed) {
+      throw new Error(
+        `Security boundary violation: path "${rawPath}" resolves outside allowed sandbox roots (${real}).`,
+      );
+    }
+
+    if (isWithin(real, repoReal)) {
+      opts.onFileTouched?.(real);
+    }
+    return real;
+  };
+
+  const assertSearchRootSafe = async (rawPath: string): Promise<string> => {
+    return assertReadable(rawPath, true);
+  };
+
+  const assertWritable = async (
+    rawPath: string,
+    isEdit: boolean,
+  ): Promise<{ real: string; zone: "fact" | "claim" | "note" | "verified" | "work" }> => {
+    const mapped = resolveVirtualPath(rawPath);
+    const canonical = await resolveCanonicalPath(mapped);
+
+    if (isWithin(canonical, repoReal)) {
+      throw new Error(`Security boundary violation: target repository /repo is strictly read-only (${rawPath}).`);
+    }
+
+    if (verifierWorkReal && isWithin(canonical, verifierWorkReal)) {
+      return { real: canonical, zone: "work" };
+    }
+
+    if (!isWithin(canonical, auditReal)) {
+      throw new Error(
+        `Security boundary violation: write target "${rawPath}" resolves outside /audit (${canonical}).`,
+      );
+    }
+
+    if (isWithin(canonical, factsReal) && canonical !== factsReal) {
+      if (!opts.allowFactWrite) {
+        throw new Error(`Access denied: role "${opts.role}" cannot write to /audit/facts/.`);
+      }
+      if (isEdit) {
+        throw new Error("Blackboard invariant: /audit/facts/ is append-only; write a new fact file instead of editing.");
+      }
+      try {
+        await fs.access(canonical);
+        throw new Error(
+          `Blackboard invariant: /audit/facts/ is append-only and "${path.basename(canonical)}" already exists.`,
+        );
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Blackboard invariant:")) throw err;
+      }
+      return { real: canonical, zone: "fact" };
+    }
+
+    if (isWithin(canonical, claimsReal) && canonical !== claimsReal) {
+      if (!opts.allowClaimWrite) {
+        throw new Error(`Access denied: role "${opts.role}" cannot write to /audit/claims/.`);
+      }
+      if (path.basename(canonical) === ".index.json") {
+        throw new Error("Blackboard invariant: cannot write directly to claims/.index.json.");
+      }
+      if (isEdit) {
+        throw new Error("Blackboard invariant: /audit/claims/ is immutable once written.");
+      }
+      try {
+        await fs.access(canonical);
+        throw new Error(
+          `Blackboard invariant: /audit/claims/ is immutable and "${path.basename(canonical)}" already exists.`,
+        );
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Blackboard invariant:")) throw err;
+      }
+      const base = path.basename(canonical);
+      const verMatch = base.match(/\.v(\d+)\.md$/i);
+      if (verMatch && Number(verMatch[1]) > 2) {
+        throw new Error(`Blackboard invariant: claim resubmission capped at v2 (${base}).`);
+      }
+      return { real: canonical, zone: "claim" };
+    }
+
+    if (isWithin(canonical, notesReal) && canonical !== notesReal) {
+      if (opts.hideNotesDir) {
+        throw new Error(`Access denied: /audit/notes/ is physically hidden from ${opts.role}.`);
+      }
+      const allowedFile = opts.allowedNoteAgentId
+        ? path.join(notesReal, `${sanitizePathSegment(opts.allowedNoteAgentId)}.md`)
+        : path.join(notesReal, "lead.md");
+      if (canonical !== allowedFile) {
+        throw new Error(
+          `Blackboard invariant: ${opts.agentId} may only write to its own private note (${path.relative(auditReal, allowedFile)}).`,
+        );
+      }
+      return { real: canonical, zone: "note" };
+    }
+
+    if (isWithin(canonical, verifiedReal) && canonical !== verifiedReal) {
+      if (!opts.allowVerifiedWrite) {
+        throw new Error(`Access denied: role "${opts.role}" cannot write to /audit/verified/.`);
+      }
+      if (safeClaimDir && !isWithin(canonical, safeClaimDir)) {
+        throw new Error(
+          `Access denied: ${opts.role} may only write inside verified/${sanitizePathSegment(effectiveClaimId!)}/.`,
+        );
+      }
+      return { real: canonical, zone: "verified" };
+    }
+
+    throw new Error(
+      `Blackboard invariant: writes are only permitted inside allowed /audit zones (facts/, claims/, notes/<self>.md, verified/). Rejected: ${rawPath}`,
+    );
+  };
+
+  const readOps: ReadOperations = {
+    async access(absolutePath: string): Promise<void> {
+      const real = await assertReadable(absolutePath, false);
+      await fs.access(real);
+    },
+    async readFile(absolutePath: string): Promise<Buffer> {
+      const real = await assertReadable(absolutePath, false);
+      return fs.readFile(real);
+    },
+  };
+
+  const grepOps: GrepOperations = {
+    async isDirectory(absolutePath: string): Promise<boolean> {
+      const real = await assertReadable(absolutePath, true);
+      const stat = await fs.stat(real);
+      return stat.isDirectory();
+    },
+    async readFile(absolutePath: string): Promise<string> {
+      const real = await assertReadable(absolutePath, false);
+      return fs.readFile(real, "utf8");
+    },
+  };
+
+  const findOps: FindOperations = {
+    async exists(absolutePath: string): Promise<boolean> {
+      try {
+        const real = await assertReadable(absolutePath, true);
+        await fs.access(real);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async glob(pattern: string, cwd: string, options: { ignore: string[]; limit: number }): Promise<string[]> {
+      const realCwd = await assertReadable(cwd, true);
+      // P1-9 FIX: Pi's `createFindToolDefinition` expects ABSOLUTE paths from `FindOperations.glob`!
+      try {
+        const args = ["--glob", pattern, "--max-results", String(options.limit)];
+        for (const ign of options.ignore) {
+          args.push("--exclude", ign);
+        }
+        const { stdout } = await execFileAsync("fd", args, { cwd: realCwd, timeout: 60000 });
+        const rawLines = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const safeResults: string[] = [];
+        for (const rel of rawLines) {
+          const absMatch = path.isAbsolute(rel) ? rel : path.join(realCwd, rel);
+          try {
+            const realMatch = await assertReadable(absMatch, false);
+            safeResults.push(realMatch);
+          } catch {
+            // Filter out blocked notes/ or escaping symlinks
+          }
+        }
+        return safeResults;
+      } catch {
+        return walkMatchFiles(realCwd, pattern, options.ignore, options.limit, (p) =>
+          assertReadable(p, false),
+        );
+      }
+    },
+  };
+
+  const writeOps: WriteOperations = {
+    async mkdir(dir: string): Promise<void> {
+      const mapped = resolveVirtualPath(dir);
+      const canonical = await resolveCanonicalPath(mapped);
+      const allowedParent =
+        (opts.allowFactWrite && isWithin(canonical, factsReal)) ||
+        (opts.allowClaimWrite && isWithin(canonical, claimsReal)) ||
+        (!opts.hideNotesDir && isWithin(canonical, notesReal)) ||
+        (opts.allowVerifiedWrite &&
+          (safeClaimDir ? isWithin(canonical, safeClaimDir) : isWithin(canonical, verifiedReal))) ||
+        (verifierWorkReal ? isWithin(canonical, verifierWorkReal) : false);
+      if (!allowedParent) {
+        throw new Error(`Security boundary violation: cannot mkdir outside permitted write zones (${dir}).`);
+      }
+      await fs.mkdir(canonical, { recursive: true });
+    },
+    async writeFile(absolutePath: string, content: string): Promise<void> {
+      const { real, zone } = await assertWritable(absolutePath, false);
+      await fs.mkdir(path.dirname(real), { recursive: true });
+      await fs.writeFile(real, content, "utf8");
+      if (zone !== "work") {
+        opts.onBlackboardWrite?.(zone, path.relative(auditReal, real));
+      }
+    },
+  };
+
+  const editOps: EditOperations = {
+    async access(absolutePath: string): Promise<void> {
+      const { real } = await assertWritable(absolutePath, true);
+      await fs.access(real);
+    },
+    async readFile(absolutePath: string): Promise<Buffer> {
+      const { real } = await assertWritable(absolutePath, true);
+      return fs.readFile(real);
+    },
+    async writeFile(absolutePath: string, content: string): Promise<void> {
+      const { real, zone } = await assertWritable(absolutePath, true);
+      await fs.writeFile(real, content, "utf8");
+      if (zone !== "work") {
+        opts.onBlackboardWrite?.(zone, path.relative(auditReal, real));
+      }
+    },
+  };
+
+  let bashSeq = 0;
+  const bashOps: BashOperations = {
+    async exec(command, cwd, execOpts) {
+      bashSeq += 1;
+      const logFile = path.join(logsReal, `bash-${opts.agentId}-${String(bashSeq).padStart(3, "0")}.log`);
+      const chunks: Buffer[] = [];
+      const teeOnData = (chunk: Buffer) => {
+        chunks.push(chunk);
+        execOpts.onData(chunk);
+      };
+
+      try {
+        if (opts.sandboxMode === "docker") {
+          if (!opts.dockerRuntime) {
+            throw new Error("DockerVerifierRuntime not configured for Verifier bash execution.");
+          }
+          return await opts.dockerRuntime.execVerifierCommand({
+            claimId: effectiveClaimId ?? opts.agentId,
+            command,
+            timeoutSec: execOpts.timeout,
+            signal: execOpts.signal,
+            onData: teeOnData,
+          });
+        }
+
+        if (!opts.staticSandbox) {
+          throw new Error("StaticSandboxRunner not configured for static role bash execution.");
+        }
+        return await opts.staticSandbox.exec({
+          command,
+          cwd: resolveVirtualPath(cwd),
+          timeoutSec: execOpts.timeout,
+          signal: execOpts.signal,
+          onData: teeOnData,
+        });
+      } finally {
+        const combined = Buffer.concat(chunks).toString("utf8");
+        if (combined.length > 0) {
+          await fs
+            .writeFile(logFile, `$ ${command}\n\n${combined}`, "utf8")
+            .catch(() => {});
+        }
+      }
+    },
+  };
+
+  return {
+    read: readOps,
+    grep: grepOps,
+    find: findOps,
+    write: writeOps,
+    edit: editOps,
+    bash: bashOps,
+    resolveVirtualPath,
+    assertSearchRootSafe,
+  };
+}
+
+function globToRegExp(glob: string): RegExp {
+  const escaped = glob
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*/g, "::DOUBLE_STAR::")
+    .replace(/\*/g, "[^/]*")
+    .replace(/::DOUBLE_STAR::/g, ".*")
+    .replace(/\?/g, ".");
+  return new RegExp(`(^|/)${escaped}$`);
+}
+
+async function walkMatchFiles(
+  root: string,
+  pattern: string,
+  ignore: string[],
+  limit: number,
+  assertReadable: (p: string) => Promise<string>,
+): Promise<string[]> {
+  const regex = globToRegExp(pattern);
+  const ignoredSet = new Set([".git", "node_modules", ...ignore]);
+  const results: string[] = [];
+
+  async function walk(dir: string): Promise<void> {
+    if (results.length >= limit) return;
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (results.length >= limit) return;
+      if (ignoredSet.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      const rel = path.relative(root, full);
+      if (entry.isDirectory()) {
+        try {
+          await assertReadable(full);
+          await walk(full);
+        } catch {
+          // skip blocked dirs
+        }
+      } else if (regex.test(rel) || regex.test(entry.name)) {
+        try {
+          const realMatch = await assertReadable(full);
+          results.push(realMatch);
+        } catch {
+          // skip blocked files
+        }
+      }
+    }
+  }
+
+  await walk(root);
+  return results;
+}

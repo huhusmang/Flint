@@ -1,0 +1,297 @@
+import { Type } from "typebox";
+import type { DeliveryBehavior, RoleName } from "../types.js";
+import type { SessionToolDefinition } from "../session/types.js";
+import type { VerifierSandboxRuntime } from "../core-interfaces.js";
+
+export interface SpawnAgentParams {
+  role: Exclude<RoleName, "lead">;
+  title?: string;
+  brief: string;
+  factPaths?: string[];
+  claimId?: string;
+  mode?: "async" | "wait";
+}
+
+export interface LeadToolsContext {
+  spawnAgent: (params: SpawnAgentParams) => Promise<{
+    agentId: string;
+    status: "queued" | "running" | "completed" | "failed" | "cancelled";
+    role: Exclude<RoleName, "lead">;
+    model: string;
+    family: string;
+    summary?: string;
+    error?: string;
+  }>;
+  sendAgentPrompt: (params: {
+    agentId: string;
+    message: string;
+    behavior?: DeliveryBehavior;
+  }) => Promise<{
+    ok: boolean;
+    agentId: string;
+    behavior: DeliveryBehavior;
+    delivered: string;
+    note?: string;
+  }>;
+  inspectAgent: (params: {
+    agentId: string;
+    includeRecentEvents?: boolean;
+  }) => Promise<Record<string, unknown>>;
+  cancelAgent: (params: { agentId: string; reason: string }) => Promise<{
+    ok: boolean;
+    agentId: string;
+    reason: string;
+  }>;
+  getClaimsIndex: () => Promise<string>;
+}
+
+/**
+ * Seam #3 (V1 -> V2):
+ * Pure-logic Lead orchestration tool handlers with zero Pi/MCP framework lock-in.
+ * V1 binds these into Pi `customTools`; V2 exposes the exact same handlers via Flint MCP Server.
+ */
+export function createLeadToolHandlers(ctx: LeadToolsContext): SessionToolDefinition[] {
+  const spawnTool: SessionToolDefinition = {
+    name: "spawn_agent",
+    label: "Spawn Child Agent",
+    description:
+      "Spawn a specialized child agent (`investigator`, `adversary`, or `verifier`). " +
+      "Defaults to `mode: \"async\"` (`notifyOnFinish: true`): enqueue multiple concurrent children, " +
+      "then END YOUR TURN cleanly to enter `waiting_for_children` and receive automatic completion notifications. " +
+      "NEVER poll running children.",
+    parameters: Type.Object({
+      role: Type.Union([
+        Type.Literal("investigator"),
+        Type.Literal("adversary"),
+        Type.Literal("verifier"),
+      ]),
+      title: Type.Optional(Type.String({ description: "Short 2-6 word label for this child task." })),
+      brief: Type.String({
+        description:
+          "Focused mission brief specifying exact trust boundary, security invariant, or claim to examine.",
+      }),
+      factPaths: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "Optional relevant `/audit/facts/...` paths for the child to read first.",
+        }),
+      ),
+      claimId: Type.Optional(
+        Type.String({
+          description: "Required when spawning `adversary` or `verifier` (e.g. `C-001`).",
+        }),
+      ),
+      mode: Type.Optional(
+        Type.Union([Type.Literal("async"), Type.Literal("wait")], {
+          description: "Default `async` (recommended). Use `wait` only for single quick synchronous checks.",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const p = params as unknown as SpawnAgentParams;
+      if ((p.role === "adversary" || p.role === "verifier") && !p.claimId) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error: \`claimId\` is required when spawning \`${p.role}\` (e.g. "C-001").`,
+            },
+          ],
+          details: { error: "missing_claim_id" },
+        };
+      }
+      const res = await ctx.spawnAgent(p);
+      const claimsIndex = await ctx.getClaimsIndex();
+      const lines = [
+        `Spawned ${res.agentId} [role=${res.role}, status=${res.status}, model=${res.model}, family=${res.family}].`,
+      ];
+      if (res.summary) lines.push(`Summary: ${res.summary}`);
+      if (res.error) lines.push(`Error: ${res.error}`);
+      if (p.mode !== "wait") {
+        lines.push(
+          "Next: dispatch any additional parallel agents now, then finish your turn to wait reactively for completion notifications.",
+        );
+      }
+      if (claimsIndex && claimsIndex !== "(no claims submitted yet)") {
+        lines.push(`\nCurrent Claims Index:\n${claimsIndex}`);
+      }
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
+        details: res as unknown as Record<string, unknown>,
+      };
+    },
+  };
+
+  const sendPromptTool: SessionToolDefinition = {
+    name: "send_agent_prompt",
+    label: "Send Prompt to Child Agent",
+    description:
+      "Send a runtime prompt to an active child agent (`investigator` or `verifier`). " +
+      "`behavior`: `queue` (wait for current turn), `steer` (mid-turn course correction at next step), or `interrupt` (stop turn and restart). " +
+      "Invariant: ALL prompt delivery (`queue`, `steer`, `interrupt`) is strictly FORBIDDEN on `adversary` to preserve independent falsification (use `cancel_agent` instead).",
+    parameters: Type.Object({
+      agentId: Type.String({ description: "Target child agent ID." }),
+      message: Type.String({ description: "Concise guidance or course correction." }),
+      behavior: Type.Optional(
+        Type.Union([Type.Literal("queue"), Type.Literal("steer"), Type.Literal("interrupt")]),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const res = await ctx.sendAgentPrompt({
+        agentId: String(params.agentId),
+        message: String(params.message),
+        behavior: (params.behavior as DeliveryBehavior | undefined) ?? "steer",
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: res.ok
+              ? `Delivered [${res.behavior} -> ${res.delivered}] to ${res.agentId}.${res.note ? ` ${res.note}` : ""}`
+              : `Rejected: ${res.note ?? "Unable to deliver prompt."}`,
+          },
+        ],
+        details: res as unknown as Record<string, unknown>,
+      };
+    },
+  };
+
+  const inspectTool: SessionToolDefinition = {
+    name: "inspect_agent",
+    label: "Inspect Child Agent",
+    description:
+      "Inspect a child agent's live status, cost, turns, recent actions, and final summary. " +
+      "Do NOT poll healthy running agents in a loop — wait for automatic reactive completion notifications instead.",
+    parameters: Type.Object({
+      agentId: Type.String({ description: "Child agent ID to inspect." }),
+      includeRecentEvents: Type.Optional(
+        Type.Boolean({ description: "Include recent tool/action breadcrumbs (default true)." }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const info = await ctx.inspectAgent({
+        agentId: String(params.agentId),
+        includeRecentEvents: params.includeRecentEvents !== false,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(info, null, 2) }],
+        details: info,
+      };
+    },
+  };
+
+  const cancelTool: SessionToolDefinition = {
+    name: "cancel_agent",
+    label: "Cancel Child Agent",
+    description:
+      "Cancel a queued or running child agent immediately (frees its concurrency slot and terminates sandbox subprocesses).",
+    parameters: Type.Object({
+      agentId: Type.String({ description: "Child agent ID to cancel." }),
+      reason: Type.String({ description: "Clear reason for cancelling (e.g. out of scope per human Steer)." }),
+    }),
+    async execute(_toolCallId, params) {
+      const res = await ctx.cancelAgent({
+        agentId: String(params.agentId),
+        reason: String(params.reason || "Cancelled by Lead"),
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: res.ok
+              ? `Cancelled ${res.agentId} (${res.reason}).`
+              : `Agent ${res.agentId} could not be cancelled (not found or already terminal).`,
+          },
+        ],
+        details: res as unknown as Record<string, unknown>,
+      };
+    },
+  };
+
+  return [spawnTool, sendPromptTool, inspectTool, cancelTool];
+}
+
+/**
+ * Investigator 1-level read-only context-folding probe (strictly depth <= 1; no recursive probes!).
+ */
+export function createInvestigatorProbeHandler(
+  runProbe: (input: { question: string; scopePaths?: string[] }) => Promise<string>,
+): SessionToolDefinition {
+  return {
+    name: "probe",
+    label: "Read-Only Code Probe",
+    description:
+      "Spawn a single one-shot read-only sub-probe (depth 1 max) to answer a narrow helper/call-chain question " +
+      "without bloating your main context window. Returns a concise factual answer with `file:line` citations.",
+    parameters: Type.Object({
+      question: Type.String({ description: "Specific factual code-flow question to answer." }),
+      scopePaths: Type.Optional(
+        Type.Array(Type.String(), { description: "Optional file/directory hints inside /repo." }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const answer = await runProbe({
+        question: String(params.question),
+        scopePaths: Array.isArray(params.scopePaths)
+          ? params.scopePaths.map((p) => String(p))
+          : undefined,
+      });
+      return {
+        content: [{ type: "text", text: answer }],
+        details: { ok: true },
+      };
+    },
+  };
+}
+
+/**
+ * Verifier on-demand L2 snapshot builder (only invoked when dependencies/service boot are truly needed).
+ */
+export function createVerifierPrepareHandler(
+  sandboxRuntime: VerifierSandboxRuntime,
+  claimId?: string,
+): SessionToolDefinition {
+  return {
+    name: "sandbox_prepare",
+    label: "Prepare Offline Verification Snapshot",
+    description:
+      "L2 on-demand build step (call ONLY when L1 offline code execution is insufficient and dependencies/service build are required). " +
+      "Runs `setupScript` once inside `baseImage` under `/opt/flint` with controlled network access, commits a reusable read-only snapshot image, " +
+      "and switches subsequent `bash` PoC executions strictly back to offline (`--network none` or `--internal`). Built artifacts persist in `/opt/flint` (NOT `/work`).",
+    parameters: Type.Object({
+      baseImage: Type.String({
+        description: "Official base Docker image (e.g. `node:22-slim`, `python:3.12-slim`, `golang:1.23`).",
+      }),
+      setupScript: Type.String({
+        description: "Shell commands to install/build dependencies under `/opt/flint` from read-only `/repo`.",
+      }),
+      useInternalNetwork: Type.Optional(
+        Type.Boolean({
+          description: "Set true only if target requires container-to-container `--internal` (no-internet) networking.",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const res = await sandboxRuntime.prepareSnapshot({
+        baseImage: String(params.baseImage),
+        setupScript: String(params.setupScript),
+        useInternalNetwork: Boolean(params.useInternalNetwork),
+        claimId,
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: [
+              `Snapshot ready: ${res.snapshotImage} (${res.cached ? "reused cached snapshot" : "newly built"})`,
+              `Base image: ${res.baseImage}`,
+              `Persisted build directory inside container: /opt/flint (use /work for scratch files and /audit/verified/${claimId ?? "<claimId>"}/ for PoC scripts)`,
+              `Network mode for subsequent bash/PoC runs: ${res.useInternalNetwork ? "--internal (no internet)" : "--network none"}`,
+              `Full build log: ${res.logPath}`,
+            ].join("\n"),
+          },
+        ],
+        details: res as unknown as Record<string, unknown>,
+      };
+    },
+  };
+}
