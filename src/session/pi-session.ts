@@ -225,7 +225,9 @@ export function createPiAgentSessionFactory(deps: {
       hostDir: m.hostDir,
     }));
 
-    if (opts.sandboxMode === "docker") {
+    if (opts.disableNativeTools) {
+      // Pure single-turn advisory session (e.g. one-time Fresh-Eyes coverage review): no sandbox or file tools needed.
+    } else if (opts.sandboxMode === "docker") {
       // P0-3 FIX: Use `effectiveClaimId` (matching Docker bash mount) instead of `opts.agentId`!
       if (deps.dockerRuntime) {
         verifierWorkDir = await deps.dockerRuntime.getWorkDir(effectiveClaimId ?? opts.agentId);
@@ -352,15 +354,18 @@ export function createPiAgentSessionFactory(deps: {
       },
     };
 
-    const piNativeTools: ToolDefinition<any, any>[] = [safeRead, safeGrep, safeFind, safeBash];
+    const piNativeTools: ToolDefinition<any, any>[] = opts.disableNativeTools
+      ? []
+      : [safeRead, safeGrep, safeFind, safeBash];
 
     const canWriteAnywhere =
-      opts.allowFactWrite ||
-      opts.allowClaimWrite ||
-      opts.allowVerifiedWrite ||
-      opts.allowEnvNotesWrite ||
-      !opts.hideNotesDir ||
-      Boolean(verifierWorkDir);
+      !opts.disableNativeTools &&
+      (opts.allowFactWrite ||
+        opts.allowClaimWrite ||
+        opts.allowVerifiedWrite ||
+        opts.allowEnvNotesWrite ||
+        !opts.hideNotesDir ||
+        Boolean(verifierWorkDir));
 
     if (canWriteAnywhere) {
       const baseWrite = createWriteToolDefinition(workingCwd, { operations: flintOps.write });

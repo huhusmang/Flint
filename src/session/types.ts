@@ -77,6 +77,8 @@ export interface AgentSessionCreateOptions {
   allowClaimWrite: boolean;
   allowVerifiedWrite: boolean;
   allowEnvNotesWrite?: boolean;
+  /** When true, omits Pi native file/bash tools (used for pure single-turn advisory reviews). */
+  disableNativeTools?: boolean;
   onBlackboardWrite?: (
     kind: "fact" | "claim" | "note" | "verified" | "env_note",
     relPath: string,

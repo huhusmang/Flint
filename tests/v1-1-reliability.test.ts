@@ -836,6 +836,25 @@ describe("Flint V1.1 Reliability, Sandbox, Supervision & Blackboard Tests", () =
         };
       }
 
+      if (opts.disableNativeTools) {
+        return {
+          agentId: opts.agentId,
+          role: opts.role,
+          modelSpec: opts.model,
+          isStreaming: () => false,
+          async prompt() {
+            return "NO_MATERIAL_GAPS";
+          },
+          async deliverPrompt() {
+            return "queued";
+          },
+          async abort() {},
+          async compact() {},
+          subscribe: () => () => {},
+          async dispose() {},
+        };
+      }
+
       // Adversary sits completely silent (triggers idle_stall)
       return {
         agentId: opts.agentId,

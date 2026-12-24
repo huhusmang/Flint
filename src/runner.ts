@@ -250,7 +250,7 @@ export class FlintRunner implements IFlintRunner {
     return this.launchOrchestrator(config);
   }
 
-  async resumeAudit(auditDirInput: string) {
+  async resumeAudit(auditDirInput: string, opts?: { instruction?: string }) {
     const auditDir = path.resolve(auditDirInput);
     const probeStore = new BlackboardStore(auditDir);
     const scan = await probeStore.scanForResume();
@@ -287,11 +287,29 @@ export class FlintRunner implements IFlintRunner {
         `Treat prior facts as \`reference_only\` hints (does_not_create_fact): re-verify critical \`file:line\` anchors against current source before relying on them, and use \`supersede_fact\` if any prior fact is now outdated.`;
     }
 
-    return this.launchOrchestrator(config, {
+    const followUpInstruction = opts?.instruction?.trim();
+    if (followUpInstruction) {
+      resumeBrief +=
+        `\n\n## [Human Follow-up Direction — HIGHEST PRIORITY]\n` +
+        `${followUpInstruction}\n` +
+        `(Reuse existing \`facts/\`, \`claims/\`, and attack surface map from prior waves; focus this follow-up wave directly on the human's additional direction before finalizing.)`;
+    }
+
+    const launched = await this.launchOrchestrator(config, {
       isResume: true,
       resumeBrief,
       initialCostUsd: scan.spentCostUsd,
     });
+    if (followUpInstruction) {
+      launched.eventBus.emit({
+        type: "prompt_delivered",
+        targetAgentId: "lead",
+        behavior: "steer",
+        source: "human",
+        message: `[Follow-up Resume] ${followUpInstruction}`,
+      });
+    }
+    return launched;
   }
 
   async startFreshRound(auditDirInput: string, overrides: Partial<StartRunRequest> = {}) {

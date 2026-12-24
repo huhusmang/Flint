@@ -2,6 +2,8 @@ import type { AgentTaskRecord, ChildTaskStatus } from "../types.js";
 
 export interface QueuedTaskExecution {
   record: AgentTaskRecord;
+  /** Lower number = dequeued earlier when a concurrency slot frees (stable FIFO within same priority; never preempts running tasks). Default: 50. */
+  priority?: number;
   run: (signal: AbortSignal) => Promise<string>;
   cancelActive?: () => Promise<void>;
 }
@@ -16,6 +18,8 @@ export interface TaskQueueCallbacks {
 
 interface InternalSlot {
   exec: QueuedTaskExecution;
+  priority: number;
+  seq: number;
   abortController: AbortController;
   resolveDone: (record: AgentTaskRecord) => void;
   donePromise: Promise<AgentTaskRecord>;
@@ -72,6 +76,7 @@ export class TaskQueue {
   private readonly slots = new Map<string, InternalSlot>();
   private readonly pendingQueue: InternalSlot[] = [];
   private readonly runningSet = new Set<string>();
+  private enqueueSeq = 0;
 
   constructor(maxConcurrent: number, callbacks: TaskQueueCallbacks = {}) {
     this.maxConcurrent = Math.max(1, maxConcurrent);
@@ -85,15 +90,26 @@ export class TaskQueue {
     });
 
     exec.record.status = "queued";
+    const priority = typeof exec.priority === "number" && Number.isFinite(exec.priority) ? exec.priority : 50;
     const slot: InternalSlot = {
       exec,
+      priority,
+      seq: ++this.enqueueSeq,
       abortController: new AbortController(),
       resolveDone,
       donePromise,
     };
 
     this.slots.set(exec.record.agentId, slot);
-    this.pendingQueue.push(slot);
+    // Stable priority insertion: smaller priority runs first; ties stay strict FIFO.
+    let insertAt = this.pendingQueue.length;
+    for (let i = 0; i < this.pendingQueue.length; i += 1) {
+      if (slot.priority < this.pendingQueue[i].priority) {
+        insertAt = i;
+        break;
+      }
+    }
+    this.pendingQueue.splice(insertAt, 0, slot);
     this.callbacks.onQueued?.(exec.record);
 
     this.drain();

@@ -143,7 +143,7 @@ export interface IFlintRunner {
     blackboard: IBlackboardStore;
     done: Promise<{ summary: string; reportPath: string }>;
   }>;
-  resumeAudit(auditDir: string): Promise<{
+  resumeAudit(auditDir: string, opts?: { instruction?: string }): Promise<{
     runId: string;
     auditDir: string;
     orchestrator: IAuditOrchestrator;

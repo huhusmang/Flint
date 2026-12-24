@@ -5,6 +5,7 @@ import type {
   AuditConfig,
   ClaimRecord,
   DeliveryBehavior,
+  FactRecord,
   LeadWorkState,
   RoleName,
   SkillInfo,
@@ -179,6 +180,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
 
   private leadWorkState: LeadWorkState = "idle";
   private leadSession: AgentSession | null = null;
+  private activeCoverageReviewSession: AgentSession | null = null;
   private leadRecord: AgentTaskRecord;
   private readonly activeChildren = new Map<string, ActiveChildState>();
   private readonly inspectedInCurrentLeadTurn = new Set<string>();
@@ -729,8 +731,18 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     };
     this.activeChildren.set(agentId, childState);
 
+    const rolePriority =
+      params.role === "verifier"
+        ? 10
+        : params.role === "adversary"
+          ? 20
+          : params.challengeMode
+            ? 40
+            : 50;
+
     const donePromise = this.queue.enqueue({
       record,
+      priority: rolePriority,
       cancelActive: async () => {
         if (childState.session) {
           await childState.session.abort().catch(() => {});
@@ -1786,6 +1798,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     this.aborted = true;
     this.abortReason = reason;
     await this.queue.cancelAll(reason);
+    if (this.activeCoverageReviewSession) {
+      await this.activeCoverageReviewSession.abort().catch(() => {});
+    }
     if (this.leadSession) {
       await this.leadSession.abort().catch(() => {});
     }
@@ -2246,6 +2261,122 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     }
   }
 
+  private async runFreshEyesCoverageReview(input: {
+    activeFacts: FactRecord[];
+    investigators: Array<{ record: AgentTaskRecord; claimCount: number }>;
+    claims: ClaimRecord[];
+    lowCovDirs: Array<{ dir: string; touched: number; total: number }>;
+    untouchedDirs: string[];
+    telemetryLine: string;
+  }): Promise<{ model: string; family: string; opinion: string } | null> {
+    if (this.aborted) return null;
+    if (input.lowCovDirs.length === 0 && input.claims.length === 0) return null;
+    const completedInvestigators = input.investigators.filter((i) => i.record.status === "completed").length;
+    if (completedInvestigators === 0 && input.claims.length === 0) return null;
+
+    const advModel = this.deps.config.roles.adversary.model;
+    const advFamily = inferModelFamily(advModel);
+
+    // Load any attack surface map fact body on demand (full content, no arbitrary truncation)
+    const mapFacts = input.activeFacts.filter((f) =>
+      /attack.?surface|surface.?map|architecture.?map/i.test(`${f.slug} ${f.title}`),
+    );
+    const mapBodies: string[] = [];
+    for (const mf of mapFacts) {
+      try {
+        const read = await this.deps.blackboard.readSafeFile(mf.relPath);
+        if (read.content.trim()) {
+          mapBodies.push(`#### ${mf.id} (${mf.relPath})\n${read.content.trim()}`);
+        }
+      } catch {
+        // fallback to title-only index
+      }
+    }
+
+    const systemPrompt = [
+      "You are a **Flint Fresh-Eyes Coverage Reviewer** performing a single, zero-tool, advisory blindspot check before an audit concludes.",
+      "You have ZERO shared history with the Lead and NO access to investigator notes.",
+      "Review ONLY the objective snapshot below (attack surface map, active facts, completed investigators, claims, and honest directory coverage) and identify material security gaps if any exist:",
+      "1. High-value attack surfaces from the Attack Surface Map or unread directories that have not been meaningfully audited (ignore pure docs/tests/assets noise).",
+      "2. Sibling modules sharing the same pattern as an already-discovered vulnerability (e.g. other adapters, routes, or handlers).",
+      "3. Already-discovered low/medium primitives or facts that could be chained across modules into higher-impact vulnerabilities.",
+      "4. High-risk surfaces that yielded 0 claims and merit 1 `challengeMode: true` blindspot challenger.",
+      "Be concise, concrete, and honest. If coverage is already thorough and remaining unread directories are non-security noise, reply starting with `NO_MATERIAL_GAPS` and a 1-sentence reason.",
+    ].join("\n");
+
+    const promptLines = [
+      "## Objective Audit Snapshot (Zero-History Review)",
+      ...(mapBodies.length > 0 ? ["### Attack Surface Map", ...mapBodies, ""] : []),
+      `### Active Facts (${input.activeFacts.length})`,
+      ...(input.activeFacts.length > 0
+        ? input.activeFacts.map((f) => `- ${f.id} (${f.relPath}): ${f.title}`)
+        : ["- (none)"]),
+      "",
+      `### Completed Investigators (${input.investigators.length})`,
+      ...(input.investigators.length > 0
+        ? input.investigators.map(
+            ({ record: r, claimCount }) =>
+              `- ${r.agentId}${r.challengeMode ? " [challenger]" : ""} (${r.status}): ${r.title} — ${claimCount} claim(s)`,
+          )
+        : ["- (none)"]),
+      "",
+      `### Claims (${input.claims.length})`,
+      ...(input.claims.length > 0
+        ? input.claims.map(
+            (c) =>
+              `- ${c.id} [${c.severity}|${c.status}${c.duplicateOf ? `->${c.duplicateOf}` : ""}]: ${c.title}`,
+          )
+        : ["- (none)"]),
+      "",
+      "### Full Directory Read Coverage (bash reads not included; judge semantically)",
+      ...(input.lowCovDirs.length > 0
+        ? input.lowCovDirs.map((d) => `- \`${d.dir}\`: ${d.touched}/${d.total} files read`)
+        : input.untouchedDirs.length > 0
+          ? input.untouchedDirs.map((d) => `- \`${d}\`: untouched`)
+          : ["- All scanned directories touched."]),
+      "",
+      input.telemetryLine,
+    ];
+
+    let reviewSession: AgentSession | null = null;
+    let unsub: (() => void) | null = null;
+    try {
+      reviewSession = await this.deps.sessionFactory({
+        agentId: "coverage-review",
+        role: "adversary",
+        repoPath: this.deps.config.repoPath,
+        auditDir: this.deps.config.auditDir,
+        model: advModel,
+        systemPrompt,
+        skills: [],
+        customTools: [],
+        sandboxMode: "static",
+        hideNotesDir: true,
+        allowFactWrite: false,
+        allowClaimWrite: false,
+        allowVerifiedWrite: false,
+        disableNativeTools: true,
+      });
+      this.activeCoverageReviewSession = reviewSession;
+      unsub = reviewSession.subscribe((ev) => {
+        if (ev.type === "usage") {
+          this.deps.telemetry.recordUsage("coverage-review", ev.usage);
+          this.emitTelemetry();
+        }
+      });
+      const opinion = (await reviewSession.prompt(promptLines.join("\n"))).trim();
+      if (!opinion || this.aborted) return null;
+      return { model: advModel.model, family: advFamily, opinion };
+    } catch {
+      // Advisory only: never fail or block audit finalization if fresh-eyes review errors.
+      return null;
+    } finally {
+      this.activeCoverageReviewSession = null;
+      unsub?.();
+      await reviewSession?.dispose().catch(() => {});
+    }
+  }
+
   private async buildCoverageSelfCheckPrompt(): Promise<string> {
     await this.refreshBoardCache();
     const [facts, claims] = await Promise.all([
@@ -2265,6 +2396,18 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       .map((c) => c.record)
       .filter((r) => r.role === "investigator");
     const challengerCount = investigators.filter((r) => r.challengeMode).length;
+
+    const freshEyes = await this.runFreshEyesCoverageReview({
+      activeFacts,
+      investigators: investigators.map((record) => ({
+        record,
+        claimCount: claimCountByAuthor.get(record.agentId) ?? 0,
+      })),
+      claims,
+      lowCovDirs,
+      untouchedDirs: snap.untouchedDirs,
+      telemetryLine: snap.formatted,
+    });
 
     const lines: string[] = [
       "## [Final Coverage & Blindspot Self-Check (One-Time)]",
@@ -2298,14 +2441,21 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           ? snap.untouchedDirs.map((d) => `- \`${d}\`: untouched`)
           : ["- All scanned directories have been read."]),
       "",
+      ...(freshEyes
+        ? [
+            `### Independent Fresh-Eyes Blindspot Review (Advisory Only — model=${freshEyes.model}, zero shared history, notes/ hidden)`,
+            freshEyes.opinion,
+            "",
+          ]
+        : []),
       snap.formatted,
       "",
       "### Decision",
-      "1. Compare against your Attack Surface Map (in `facts/` / `notes/lead.md`): are there high-value subsystems still unexamined, or **sibling modules** of a surface that already yielded vulnerabilities (e.g. remaining adapters/handlers sharing the same pattern)?",
+      "1. Weigh the snapshot and independent fresh-eyes review (if present) against your Attack Surface Map (in `facts/` / `notes/lead.md`): are there high-value subsystems still unexamined, **sibling modules** sharing a vulnerable pattern, or verified primitives ready for cross-module chaining?",
       "2. Did any high-risk surface yield 0 claims that merits 1 `challengeMode: true` blindspot challenger?",
       "3. Are any non-duplicate strong claims still `pending` review?",
       "- If additional targeted coverage is worthwhile, dispatch your follow-up wave now and end your turn naturally.",
-      "- If remaining unread directories are non-security docs/tests/assets and all material attack surfaces are satisfactorily covered, simply output your concise final audit summary now to conclude immediately.",
+      "- You hold final authority: if remaining unread directories are non-security docs/tests/assets and all material attack surfaces are satisfactorily covered, simply output your concise final audit summary now to conclude immediately.",
     ];
     return lines.join("\n");
   }

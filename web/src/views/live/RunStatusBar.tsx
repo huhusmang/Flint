@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { FolderGit, MessageSquare, RefreshCw, RotateCcw, ShieldAlert, Square } from "lucide-react";
 import { FreshRoundDrawer } from "../../components/FreshRoundDrawer";
+import { ResumeFollowUpDrawer } from "../../components/ResumeFollowUpDrawer";
 import { PageHeader } from "../../components/ui/PageHeader";
 import { PopoverMenu, PopoverPill, type PopoverGroup } from "../../components/ui/PopoverMenu";
 import {
@@ -25,7 +26,6 @@ import {
 import { runProjectName, runProjectSubtitle } from "../../lib/projectDisplay";
 import { useApp } from "../../lib/store";
 import type { RunDetail, RunSummary } from "../../types/contract";
-import { useResumeRun } from "./useResumeRun";
 
 function Cluster({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -49,7 +49,7 @@ export function RunStatusBar({
   const [confirmAbort, setConfirmAbort] = useState(false);
   const [aborting, setAborting] = useState(false);
   const [freshOpen, setFreshOpen] = useState(false);
-  const { resuming, resume } = useResumeRun(detail.summary.runId);
+  const [resumeOpen, setResumeOpen] = useState(false);
 
   const { summary, telemetry } = detail;
   const live = isRunLive(summary);
@@ -149,9 +149,8 @@ export function RunStatusBar({
               size="sm"
               variant="ghost"
               icon={<RotateCcw className="size-3.5" />}
-              loading={resuming}
               disabled={live}
-              onClick={() => void resume()}
+              onClick={() => setResumeOpen(true)}
             >
               继续运行
             </Button>
@@ -288,6 +287,11 @@ export function RunStatusBar({
         projectLabel={currentProjectName}
         open={freshOpen}
         onClose={() => setFreshOpen(false)}
+      />
+      <ResumeFollowUpDrawer
+        runId={summary.runId}
+        open={resumeOpen}
+        onClose={() => setResumeOpen(false)}
       />
     </>
   );

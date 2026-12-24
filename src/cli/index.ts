@@ -98,7 +98,7 @@ ${ANSI.bold}${ANSI.amber}Flint${ANSI.reset} ${ANSI.dim}v0.1.0 — AI-Native Whit
 ${ANSI.bold}USAGE${ANSI.reset}
   flint doctor                                     Check bwrap/Docker sandboxes, tools & model credentials
   flint audit <repo> [options]                     Start a zero-prep white-box security audit
-  flint resume <audit-dir> [--json]                Resume an interrupted audit from disk blackboard
+  flint resume <audit-dir> [--instruction "<focus>"] [--json]   Resume or run a follow-up wave on disk blackboard
   flint ask <audit-dir> <claim-id> "<question>"    Ask Adversary/Verifier a contextual follow-up on a claim
   flint serve [--host 127.0.0.1] [--port 3737]     Launch local HTTP/WS Control Plane & Web Workbench UI
 
@@ -242,7 +242,8 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
       console.error(`${ANSI.red}Error:${ANSI.reset} missing <audit-dir>.`);
       return 1;
     }
-    const session = await runner.resumeAudit(auditDir);
+    const instruction = strFlag(parsed.flags, "instruction");
+    const session = await runner.resumeAudit(auditDir, instruction ? { instruction } : undefined);
     const ui = new FlintTerminalUI({
       orchestrator: session.orchestrator,
       eventBus: session.eventBus,

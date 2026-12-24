@@ -238,7 +238,9 @@ export function createApiHandler(opts: ApiHandlerOptions) {
         return true;
       }
       if (segments.length === 4 && segments[3] === "resume" && method === "POST") {
-        sendJson(res, 200, await runManager.resumeRun(runId));
+        const body = await readOptionalJsonObject(req);
+        const instruction = optionalString(body.instruction, "instruction");
+        sendJson(res, 200, await runManager.resumeRun(runId, instruction ? { instruction } : undefined));
         return true;
       }
       if (segments.length === 4 && segments[3] === "fresh-round" && method === "POST") {

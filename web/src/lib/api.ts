@@ -33,6 +33,7 @@ import type {
   ProvidersResponse,
   ProviderTestRequest,
   ProviderTestResponse,
+  ResumeRunRequest,
   RunDetail,
   RunSummary,
   SaveProviderProfileInput,
@@ -410,9 +411,10 @@ export const api = {
     return normalizeTrace(await request(path, { signal }), path);
   },
 
-  async resumeRun(runId: string): Promise<StartRunResponse> {
+  async resumeRun(runId: string, body: ResumeRunRequest = {}): Promise<StartRunResponse> {
     const path = `/runs/${encodeURIComponent(runId)}/resume`;
-    return normalizeStartRun(await request(path, { method: "POST", body: {} }), path);
+    const payload = body.instruction?.trim() ? { instruction: body.instruction.trim() } : {};
+    return normalizeStartRun(await request(path, { method: "POST", body: payload }), path);
   },
 
   async startFreshRound(runId: string, overrides: Partial<StartRunRequest> = {}): Promise<StartRunResponse> {

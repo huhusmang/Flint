@@ -288,6 +288,10 @@ export interface StartRunResponse {
   status: LeadWorkState;
 }
 
+export interface ResumeRunRequest {
+  instruction?: string;
+}
+
 export interface RunSummary {
   runId: string;
   repoPath: string;

@@ -196,14 +196,16 @@ export class RunManager {
     return this.registerRun(run, req);
   }
 
-  async resumeRun(runId: string): Promise<StartRunResponse> {
+  async resumeRun(runId: string, opts?: { instruction?: string }): Promise<StartRunResponse> {
     // P1-4 FIX: Reject resuming an already-active live run (prevents duplicate orchestrators & seq collisions!)
     const existingLive = this.liveRuns.get(runId);
     if (existingLive && isActiveState(existingLive.orchestrator.getLeadWorkState())) {
       throw new RunManagerError("Run is already active; abort or wait for completion before resuming.", 409);
     }
     const auditDir = await this.requireAuditDir(runId);
-    const run = await this.runner.resumeAudit(auditDir);
+    const run = opts
+      ? await this.runner.resumeAudit(auditDir, opts)
+      : await this.runner.resumeAudit(auditDir);
     return this.registerRun(run);
   }
 

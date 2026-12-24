@@ -1,4 +1,5 @@
 import { spawn, execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -366,7 +367,13 @@ export class StaticSandboxRunner {
     const auditReal = await fs.realpath(this.policy.auditDir);
     const maskDir = await this.ensureMaskDir();
     const emptyNotesDir = path.join(maskDir, "empty-notes");
-    await fs.mkdir(emptyNotesDir, { recursive: true });
+    await Promise.all([
+      fs.mkdir(emptyNotesDir, { recursive: true }),
+      fs.mkdir(path.join(auditReal, "facts"), { recursive: true }),
+      fs.mkdir(path.join(auditReal, "claims"), { recursive: true }),
+      fs.mkdir(path.join(auditReal, "notes"), { recursive: true }),
+      fs.mkdir(path.join(auditReal, "verified"), { recursive: true }),
+    ]);
 
     const uid = process.getuid?.() ?? 1000;
     const gid = process.getgid?.() ?? 1000;
@@ -475,13 +482,28 @@ export class StaticSandboxRunner {
 
     if (backend === "docker") {
       const containerId = await this.ensureDockerStaticContainer();
+      const execToken = crypto.randomUUID();
       return this.spawnControlled(
         "docker",
-        ["exec", "-i", "-w", "/repo", containerId, "/bin/sh", "-c", opts.command],
+        [
+          "exec",
+          "-i",
+          "-w",
+          "/repo",
+          "-e",
+          `FLINT_EXEC_TOKEN=${execToken}`,
+          containerId,
+          "/bin/sh",
+          "-c",
+          opts.command,
+        ],
         {
           timeoutSec: opts.timeoutSec,
           signal: opts.signal,
           onData: opts.onData,
+          onAbortCleanup: () => {
+            void this.terminateDockerExec(containerId, execToken);
+          },
         },
       );
     }
@@ -495,6 +517,23 @@ export class StaticSandboxRunner {
     });
   }
 
+  /**
+   * Precisely kill any orphaned processes spawned inside the long-lived static Docker container
+   * by a cancelled/timed-out `docker exec` invocation, preserving the container itself.
+   */
+  private async terminateDockerExec(containerId: string, execToken: string): Promise<void> {
+    if (!containerId || !execToken) return;
+    const script =
+      'for p in /proc/[0-9]*; do [ -r "$p/environ" ] || continue; ' +
+      'if tr "\\0" "\\n" < "$p/environ" 2>/dev/null | grep -qxF "FLINT_EXEC_TOKEN=$1"; then ' +
+      'pid="${p#/proc/}"; [ "$pid" != "$$" ] && kill -KILL "$pid" 2>/dev/null || true; fi; done';
+    await execFileAsync(
+      "docker",
+      ["exec", containerId, "/bin/sh", "-c", script, "_", execToken],
+      { timeout: 5000 },
+    ).catch(() => {});
+  }
+
   private spawnControlled(
     bin: string,
     args: string[],
@@ -504,6 +543,7 @@ export class StaticSandboxRunner {
       timeoutSec?: number;
       signal?: AbortSignal;
       onData?: (chunk: Buffer) => void;
+      onAbortCleanup?: () => void;
     },
   ): Promise<{ exitCode: number | null }> {
     return new Promise((resolve, reject) => {
@@ -520,7 +560,11 @@ export class StaticSandboxRunner {
       });
 
       let timedOut = false;
-      const onAbort = () => killProcessTree(child.pid);
+      const stopExecution = () => {
+        killProcessTree(child.pid);
+        opts.onAbortCleanup?.();
+      };
+      const onAbort = () => stopExecution();
       if (opts.signal) {
         opts.signal.addEventListener("abort", onAbort, { once: true });
       }
@@ -528,7 +572,7 @@ export class StaticSandboxRunner {
       const timeoutMs = Math.max(5, opts.timeoutSec ?? 300) * 1000;
       const timer = setTimeout(() => {
         timedOut = true;
-        killProcessTree(child.pid);
+        stopExecution();
       }, timeoutMs);
 
       child.stdout?.on("data", (chunk: Buffer) => opts.onData?.(chunk));

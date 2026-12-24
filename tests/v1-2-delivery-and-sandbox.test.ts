@@ -429,6 +429,23 @@ describe("Flint V1.2 Sandbox, Subagent Delivery, Race & Supervision Tests", () =
         };
       }
 
+      if (opts.disableNativeTools) {
+        return {
+          agentId: opts.agentId,
+          role: opts.role,
+          modelSpec: opts.model,
+          isStreaming: () => false,
+          async prompt() {
+            return "NO_MATERIAL_GAPS";
+          },
+          deliverPrompt: async () => "queued" as const,
+          abort: async () => {},
+          compact: async () => {},
+          subscribe: () => () => {},
+          dispose: async () => {},
+        };
+      }
+
       // Verifier ver-2: stalls inside sandbox_prepare during post_setup phase until cancelled
       let abortedFlag = false;
       return {
