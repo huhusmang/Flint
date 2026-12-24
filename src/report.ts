@@ -17,6 +17,7 @@ const STATUS_ORDER: Record<string, number> = {
   in_review: 6,
   refuted: 7,
   rejected: 8,
+  duplicate: 9,
 };
 
 export interface GenerateReportInput {
@@ -47,6 +48,7 @@ export function generateAuditReport(input: GenerateReportInput): string {
   const envBlocked = sorted.filter((c) => c.status === "env_blocked");
   const staticPassed = sorted.filter((c) => c.status === "passed" || c.status === "verifying");
   const excluded = sorted.filter((c) => c.status === "rejected" || c.status === "refuted");
+  const duplicates = sorted.filter((c) => c.status === "duplicate");
   const actionable = [...confirmed, ...envBlocked, ...staticPassed];
 
   const postureHeadline =
@@ -206,8 +208,8 @@ export function generateAuditReport(input: GenerateReportInput): string {
   }
 
   lines.push(`## 5. 排除与证伪记录（供人工抽检防误杀）`, ``);
-  if (excluded.length === 0) {
-    lines.push(`*无被排除条目。*`, ``);
+  if (excluded.length === 0 && duplicates.length === 0) {
+    lines.push(`*无被排除或合并条目。*`, ``);
   } else {
     for (const c of excluded) {
       const reason =
@@ -217,6 +219,11 @@ export function generateAuditReport(input: GenerateReportInput): string {
       const counter =
         c.adversaryVerdict?.counterEvidenceAnchors?.map((a) => `\`${a}\``).join(", ") || "—";
       lines.push(`- **${c.id}** [${c.severity}] ${c.title} — ${reason} | 反证锚点：${counter}`);
+    }
+    for (const c of duplicates) {
+      lines.push(
+        `- ~~**${c.id}**~~ [${c.severity}] ${c.title} — 已并入 **${c.duplicateOf ?? "主条目"}**（${c.duplicateReason ?? "同根因重复提交"}，原文 \`${c.relPath}\`）`,
+      );
     }
     lines.push(``);
   }

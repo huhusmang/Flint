@@ -485,6 +485,17 @@ function reduceDetailEvent(detail: RunDetail, event: FlintEvent): RunDetail {
       };
     case "claim_submitted":
       return { ...detail, claims: upsertClaim(detail.claims, event.claim) };
+    case "claim_duplicated":
+      return {
+        ...detail,
+        claims: patchClaim(detail.claims, event.claimId, undefined, (claim) => ({
+          ...claim,
+          status: "duplicate",
+          duplicateOf: event.duplicateOf,
+          duplicateReason: event.reason,
+          updatedAt: ts,
+        })),
+      };
     case "note_written":
       return { ...detail, notes: upsertNote(detail.notes, event.agentId, event.relPath, ts) };
     case "adversary_verdict":

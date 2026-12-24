@@ -1908,6 +1908,28 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           };
         }
       },
+      markClaimDuplicate: async ({ claimId, duplicateOf, reason }) => {
+        try {
+          const updated = await this.deps.blackboard.markClaimDuplicate({
+            claimId,
+            duplicateOf,
+            reason,
+          });
+          await this.refreshBoardCache();
+          return {
+            ok: true,
+            claimId: updated.id,
+            duplicateOf: updated.duplicateOf,
+            reason: updated.duplicateReason,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            claimId,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      },
       getClaimsIndex: () => this.deps.blackboard.getClaimsTitleIndex(),
     });
 

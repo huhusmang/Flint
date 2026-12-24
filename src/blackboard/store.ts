@@ -653,11 +653,60 @@ export class BlackboardStore implements IBlackboardStore {
     const claims = this.loadIndex();
     if (claims.length === 0) return "(no claims submitted yet)";
     return claims
-      .map(
-        (c) =>
-          `${c.id} (v${c.version}) [${c.severity}|${c.status}] ${oneLine(c.title)} — ${c.anchors.join(", ") || "no anchors"}`,
-      )
+      .map((c) => {
+        const statusLabel =
+          c.status === "duplicate" && c.duplicateOf ? `duplicate->${c.duplicateOf}` : c.status;
+        return `${c.id} (v${c.version}) [${c.severity}|${statusLabel}] ${oneLine(c.title)} — ${c.anchors.join(", ") || "no anchors"}`;
+      })
       .join("\n");
+  }
+
+  /**
+   * Marks a concurrently filed duplicate claim as merged into a canonical claim.
+   * Guardrails:
+   * - Original claim `.md` file remains strictly immutable on disk for human auditability.
+   * - `duplicateOf` must point to another existing claim that is NOT rejected/refuted/duplicate.
+   * - A deterministically confirmed claim cannot be silently overwritten as duplicate.
+   */
+  async markClaimDuplicate(input: {
+    claimId: string;
+    duplicateOf: string;
+    reason: string;
+  }): Promise<ClaimRecord> {
+    const claims = this.loadIndex();
+    const target = claims.find((c) => c.id.toUpperCase() === input.claimId.trim().toUpperCase());
+    if (!target) {
+      throw new Error(`Unknown claim ${input.claimId}`);
+    }
+    const canonical = claims.find((c) => c.id.toUpperCase() === input.duplicateOf.trim().toUpperCase());
+    if (!canonical) {
+      throw new Error(`Unknown canonical claim ${input.duplicateOf}`);
+    }
+    if (target.id === canonical.id) {
+      throw new Error(`Cannot mark ${target.id} as a duplicate of itself`);
+    }
+    if (target.status === "confirmed") {
+      throw new Error(`Cannot mark confirmed claim ${target.id} as duplicate`);
+    }
+    if (canonical.status === "duplicate" || canonical.status === "rejected" || canonical.status === "refuted") {
+      throw new Error(
+        `Cannot merge ${target.id} into ${canonical.id} whose status is ${canonical.status}; point to an active canonical claim instead`,
+      );
+    }
+
+    const reason = oneLine(input.reason || `Same root cause and entrypoint as ${canonical.id}`);
+    target.status = "duplicate";
+    target.duplicateOf = canonical.id;
+    target.duplicateReason = reason;
+    target.updatedAt = nowIso();
+    this.saveIndex(claims);
+    this.eventBus?.emit({
+      type: "claim_duplicated",
+      claimId: target.id,
+      duplicateOf: canonical.id,
+      reason,
+    });
+    return { ...target };
   }
 
   async recordAdversaryResult(
@@ -913,6 +962,16 @@ export class BlackboardStore implements IBlackboardStore {
       lines.push(
         "### Passed Claims Awaiting Dynamic Verification",
         ...passedUnverifiedClaims.map((c) => `- ${c.id} [${c.severity}]: ${c.title}`),
+      );
+    }
+    const duplicateClaims = existingClaims.filter((c) => c.status === "duplicate");
+    if (duplicateClaims.length > 0) {
+      lines.push(
+        `### Merged / Duplicate Claims (${duplicateClaims.length} — already deduplicated, do NOT re-verify)`,
+        ...duplicateClaims.map(
+          (c) =>
+            `- ~~${c.id}~~ -> ${c.duplicateOf ?? "canonical"}: ${c.title}${c.duplicateReason ? ` (${c.duplicateReason})` : ""}`,
+        ),
       );
     }
     if (existingNotes.length > 0) {

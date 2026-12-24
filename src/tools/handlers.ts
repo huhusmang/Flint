@@ -64,6 +64,17 @@ export interface LeadToolsContext {
     reason?: string;
     error?: string;
   }>;
+  markClaimDuplicate?: (params: {
+    claimId: string;
+    duplicateOf: string;
+    reason: string;
+  }) => Promise<{
+    ok: boolean;
+    claimId: string;
+    duplicateOf?: string;
+    reason?: string;
+    error?: string;
+  }>;
   getClaimsIndex: () => Promise<string>;
 }
 
@@ -310,6 +321,40 @@ export function createLeadToolHandlers(ctx: LeadToolsContext): SessionToolDefini
               text: res.ok
                 ? `Superseded ${res.factId} (by ${res.supersededBy ?? "lead"}): ${res.reason ?? ""}`
                 : `Failed to supersede ${res.factId}: ${res.error ?? "unknown error"}`,
+            },
+          ],
+          details: res as unknown as Record<string, unknown>,
+        };
+      },
+    });
+  }
+
+  if (ctx.markClaimDuplicate) {
+    const markDuplicateFn = ctx.markClaimDuplicate;
+    tools.push({
+      name: "mark_claim_duplicate",
+      label: "Mark Duplicate Claim",
+      description:
+        "Merge a concurrently filed duplicate claim into its canonical claim when both share the same root cause and entrypoint. " +
+        "The original claim file stays immutable on disk; the canonical claim must exist and not be rejected/refuted/duplicate.",
+      parameters: Type.Object({
+        claimId: Type.String({ description: "Duplicate Claim ID to close (e.g. `C-005`)." }),
+        duplicateOf: Type.String({ description: "Canonical Claim ID that subsumes it (e.g. `C-001`)." }),
+        reason: Type.String({ description: "Concise reason explaining why both share the exact same root cause." }),
+      }),
+      async execute(_toolCallId, params) {
+        const res = await markDuplicateFn({
+          claimId: String(params.claimId),
+          duplicateOf: String(params.duplicateOf),
+          reason: String(params.reason || "Duplicate root cause"),
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: res.ok
+                ? `Merged ${res.claimId} as duplicate of ${res.duplicateOf}: ${res.reason ?? ""}`
+                : `Failed to mark ${res.claimId} as duplicate: ${res.error ?? "unknown error"}`,
             },
           ],
           details: res as unknown as Record<string, unknown>,

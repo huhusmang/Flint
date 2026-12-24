@@ -50,15 +50,16 @@ export const CHILD_STATUS_LABELS: Record<ChildTaskStatus, string> = {
 };
 
 export const CLAIM_STATUS_LABELS: Record<ClaimStatus, string> = {
-  pending: "分析中",
+  pending: "未复核",
   in_review: "复核中",
-  passed: "待验证",
+  passed: "静态通过",
   rejected: "已驳回",
   need_evidence: "证据不足",
   verifying: "验证中",
   confirmed: "已确认",
   refuted: "已推翻",
   env_blocked: "环境受限",
+  duplicate: "已合并",
 };
 
 export const ADVERSARY_VERDICT_LABELS: Record<AdversaryVerdict, string> = {
@@ -110,8 +111,8 @@ export type EvidenceTier = "confirmed" | "env_blocked" | "static_pass" | "pendin
 export const EVIDENCE_TIER_LABELS: Record<EvidenceTier, string> = {
   confirmed: "已确认",
   env_blocked: "环境受限",
-  static_pass: "待验证",
-  pending: "分析中",
+  static_pass: "静态通过",
+  pending: "未复核",
   excluded: "已排除",
 };
 
@@ -131,6 +132,7 @@ export function evidenceTier(claim: ClaimRecord): EvidenceTier {
       return "env_blocked";
     case "rejected":
     case "refuted":
+    case "duplicate":
       return "excluded";
     case "passed":
     case "verifying":
@@ -138,6 +140,23 @@ export function evidenceTier(claim: ClaimRecord): EvidenceTier {
     default:
       return claim.adversaryVerdict?.verdict === "PASS" ? "static_pass" : "pending";
   }
+}
+
+/**
+ * Honest human-readable badge for a claim, aware of whether the run is still live:
+ * - Merged duplicates explicitly point to their canonical claim (`并入 C-001`).
+ * - Unreviewed claims never claim to be "分析中" after the run has already ended.
+ */
+export function claimStatusLabel(claim: ClaimRecord, runLive: boolean): string {
+  if (claim.status === "duplicate") {
+    return claim.duplicateOf ? `并入 ${claim.duplicateOf}` : "已合并";
+  }
+  const tier = evidenceTier(claim);
+  if (tier === "pending") {
+    if (claim.status === "in_review" && runLive) return "复核中";
+    return runLive ? "待复核" : "未复核";
+  }
+  return EVIDENCE_TIER_LABELS[tier];
 }
 
 export type InboxTab =
@@ -149,12 +168,12 @@ export type InboxTab =
   | "excluded";
 
 export const INBOX_TABS: Array<{ id: InboxTab; label: string; hint: string }> = [
-  { id: "high", label: "高确定性", hint: "已确认 + 环境受限 + 待验证" },
+  { id: "high", label: "高确定性", hint: "已确认 + 环境受限 + 静态通过" },
   { id: "confirmed", label: "已确认", hint: "独立复跑通过" },
   { id: "env_blocked", label: "环境受限", hint: "静态成立但环境跑不通" },
-  { id: "static_pass", label: "待验证", hint: "已通过复核，尚未动态验证" },
-  { id: "pending", label: "分析中", hint: "尚未完成复核" },
-  { id: "excluded", label: "已排除", hint: "已驳回或复跑推翻" },
+  { id: "static_pass", label: "静态通过", hint: "已通过独立复核，尚未动态验证" },
+  { id: "pending", label: "未复核", hint: "尚未完成独立复核" },
+  { id: "excluded", label: "已排除", hint: "已驳回、复跑推翻或已合并去重" },
 ];
 
 export function matchesInboxTab(claim: ClaimRecord, tab: InboxTab): boolean {

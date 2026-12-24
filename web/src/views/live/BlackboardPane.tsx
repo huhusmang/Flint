@@ -67,9 +67,15 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
       return detail.claims.map((claim) => ({
         key: `claim:${claim.id}:${claim.version}`,
         title: claim.title,
-        subtitle: claim.relPath,
+        subtitle:
+          claim.status === "duplicate" && claim.duplicateOf
+            ? `${claim.relPath} · 已并入 ${claim.duplicateOf}`
+            : claim.relPath,
         relPath: claim.relPath,
-        badge: `${SEVERITY_LABELS[claim.severity]} · ${CLAIM_STATUS_LABELS[claim.status]}`,
+        badge:
+          claim.status === "duplicate" && claim.duplicateOf
+            ? `${SEVERITY_LABELS[claim.severity]} · 并入 ${claim.duplicateOf}`
+            : `${SEVERITY_LABELS[claim.severity]} · ${CLAIM_STATUS_LABELS[claim.status]}`,
         tone:
           claim.status === "confirmed"
             ? ("ok" as Tone)
@@ -78,6 +84,16 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
               : claim.status === "rejected" || claim.status === "refuted"
                 ? ("danger" as Tone)
                 : ("neutral" as Tone),
+        retired: claim.status === "duplicate",
+        retiredNotice:
+          claim.status === "duplicate"
+            ? [
+                claim.duplicateOf ? `已并入 ${claim.duplicateOf}` : "已标记为重复漏洞",
+                claim.duplicateReason || null,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : undefined,
       }));
 
     case "notes":

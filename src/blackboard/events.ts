@@ -260,6 +260,13 @@ export function buildAgentTrace(events: Iterable<FlintEvent>, agentId: string): 
           });
         }
         break;
+      case "claim_duplicated":
+        if (agentId === "lead") {
+          pushMilestone(ev.ts, `合并重复漏洞 · ${ev.claimId} → ${ev.duplicateOf}`, {
+            detail: ev.reason,
+          });
+        }
+        break;
       case "note_written":
         if (ev.agentId === agentId) {
           pushMilestone(ev.ts, "更新分析笔记", { relPath: ev.relPath });

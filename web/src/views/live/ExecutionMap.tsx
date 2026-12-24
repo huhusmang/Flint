@@ -3,12 +3,13 @@ import { Compass, FlaskConical, Maximize2, Minus, Plus, Scale, Search, type Luci
 import { LiveDot, Pill, SeverityDot, cx, type Tone } from "../../components/ui/primitives";
 import {
   ADVERSARY_VERDICT_LABELS,
-  EVIDENCE_TIER_LABELS,
   LEAD_STATE_LABELS,
   ROLE_LABELS,
   VERIFICATION_LABELS,
   agentDisplayTitle,
+  claimStatusLabel,
   evidenceTier,
+  isRunLive,
   leadNode,
   type EvidenceTier,
 } from "../../lib/derive";
@@ -249,6 +250,13 @@ function AgentOutcomePill({
       </Pill>
     );
   }
+  if (agent.status === "failed") {
+    return (
+      <Pill tone="danger" className="shrink-0">
+        失败
+      </Pill>
+    );
+  }
   if (outcome?.verdict) {
     return (
       <Pill tone={VERDICT_TONE[outcome.verdict]} className="shrink-0">
@@ -263,11 +271,25 @@ function AgentOutcomePill({
       </Pill>
     );
   }
-  if (isAgentActive(agent)) {
+  if (agent.status === "running") {
     return (
       <Pill tone="info" className="shrink-0">
         <LiveDot tone="info" />
         运行中
+      </Pill>
+    );
+  }
+  if (agent.status === "queued") {
+    return (
+      <Pill tone="neutral" className="shrink-0">
+        排队中
+      </Pill>
+    );
+  }
+  if (agent.status === "completed") {
+    return (
+      <Pill tone="ok" className="shrink-0">
+        已完成
       </Pill>
     );
   }
@@ -598,11 +620,21 @@ export function ExecutionMap({
                     <div className="flex items-center gap-1.5">
                       <SeverityDot severity={node.claim.severity} />
                       <span className="font-mono text-[11.5px] text-muted">{node.claim.id}</span>
-                      <Pill tone={TIER_TONE[evidenceTier(node.claim)]} className="ml-auto shrink-0">
-                        {EVIDENCE_TIER_LABELS[evidenceTier(node.claim)]}
+                      <Pill
+                        tone={node.claim.status === "duplicate" ? "neutral" : TIER_TONE[evidenceTier(node.claim)]}
+                        className="ml-auto shrink-0"
+                      >
+                        {claimStatusLabel(node.claim, isRunLive(detail.summary))}
                       </Pill>
                     </div>
-                    <p className="mt-1 truncate text-[12px] text-ink">{compactHostPaths(node.claim.title)}</p>
+                    <p
+                      className={cx(
+                        "mt-1 truncate text-[12px]",
+                        node.claim.status === "duplicate" ? "text-muted line-through" : "text-ink",
+                      )}
+                    >
+                      {compactHostPaths(node.claim.title)}
+                    </p>
                   </>
                 ) : node.agent ? (
                   <div className="flex items-center gap-1.5">

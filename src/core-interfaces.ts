@@ -63,6 +63,7 @@ export interface IBlackboardStore {
     anchors?: string[];
     resubmitOfClaimId?: string;
   }): Promise<ClaimRecord>;
+  markClaimDuplicate(input: { claimId: string; duplicateOf: string; reason: string }): Promise<ClaimRecord>;
   getClaim(claimId: string, includeContent?: boolean): Promise<ClaimRecord | undefined>;
   listClaims(includeContent?: boolean): Promise<ClaimRecord[]>;
   getClaimsTitleIndex(): Promise<string>;

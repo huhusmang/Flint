@@ -502,4 +502,124 @@ describe("Flint V1.3 Challenger, Fact Supersede, Cancel Guard, Salvage & Evidenc
     expect(capturedPrompts[0]).toContain(head1.slice(0, 12));
     expect(capturedPrompts[0]).toContain(head2.slice(0, 12));
   }, 15_000);
+
+  it("5. markClaimDuplicate merges concurrent duplicate claims with strict guardrails, immutable file preservation, resume exclusion & report visibility", async () => {
+    const eventBus = new AuditEventBus(auditDir, "v13-dup");
+    const store = new BlackboardStore(auditDir, eventBus);
+    await store.init();
+
+    const c1 = await store.submitClaim({
+      authorId: "inv-1",
+      title: "Config-scope key leaks jwt_secret",
+      severity: "critical",
+      content: "# [SEVERITY: critical] Config-scope key leaks jwt_secret\n`src/auth.ts:1`\n",
+    });
+    const c2 = await store.submitClaim({
+      authorId: "inv-2",
+      title: "Concurrent duplicate jwt_secret leak via plugin path",
+      severity: "high",
+      content: "# [SEVERITY: high] Concurrent duplicate jwt_secret leak\n`src/auth.ts:1`\n",
+    });
+    const cRejected = await store.submitClaim({
+      authorId: "inv-3",
+      title: "False positive claim",
+      severity: "low",
+      content: "# [SEVERITY: low] False positive\n`src/auth.ts:1`\n",
+    });
+    await store.recordAdversaryResult({
+      claimId: cRejected.id,
+      claimVersion: 1,
+      verdict: "REJECT",
+      agentId: "adv-1",
+      model: "other-model",
+      family: "other",
+      heterogeneous: true,
+      sameFamilyWarning: false,
+      summary: "Unreachable.",
+      counterEvidenceAnchors: ["src/auth.ts:1"],
+      reportMarkdown: "VERDICT: REJECT\nSUMMARY: Unreachable.\n",
+    });
+
+    // Guardrail 1: cannot self-merge
+    await expect(
+      store.markClaimDuplicate({ claimId: c2.id, duplicateOf: c2.id, reason: "self" }),
+    ).rejects.toThrow("duplicate of itself");
+
+    // Guardrail 2: cannot merge into a rejected claim
+    await expect(
+      store.markClaimDuplicate({ claimId: c2.id, duplicateOf: cRejected.id, reason: "bad target" }),
+    ).rejects.toThrow("rejected");
+
+    // Happy path: merge c2 into c1
+    const merged = await store.markClaimDuplicate({
+      claimId: c2.id,
+      duplicateOf: c1.id,
+      reason: "Same root cause and system-config entrypoint as C-001",
+    });
+    expect(merged.status).toBe("duplicate");
+    expect(merged.duplicateOf).toBe(c1.id);
+
+    // Original immutable .md file MUST still exist untouched on disk
+    const rawDisk = await fs.readFile(c2.filePath, "utf8");
+    expect(rawDisk).toContain("Concurrent duplicate jwt_secret leak");
+
+    // Guardrail 3: cannot chain another duplicate into an already-duplicate claim
+    const c4 = await store.submitClaim({
+      authorId: "inv-4",
+      title: "Third duplicate",
+      severity: "medium",
+      content: "# [SEVERITY: medium] Third duplicate\n`src/auth.ts:1`\n",
+    });
+    await expect(
+      store.markClaimDuplicate({ claimId: c4.id, duplicateOf: c2.id, reason: "chain" }),
+    ).rejects.toThrow("duplicate");
+
+    // Guardrail 4: cannot mark a deterministically CONFIRMED claim as duplicate
+    await store.recordVerificationResult({
+      claimId: c1.id,
+      verdict: "CONFIRMED",
+      agentId: "ver-1",
+      model: "test-model",
+      tier: "L1",
+      pocPath: "verified/C-001/poc.sh",
+      pocCommand: "sh /audit/verified/C-001/poc.sh",
+      replayPassed: true,
+      replayExitCode: 0,
+      summary: "Confirmed.",
+      reportMarkdown: "VERDICT: CONFIRMED\n",
+    });
+    await expect(
+      store.markClaimDuplicate({ claimId: c1.id, duplicateOf: c4.id, reason: "overwrite confirmed" }),
+    ).rejects.toThrow("confirmed");
+
+    // Resume scan excludes merged duplicate from pendingReviewClaims and lists it cleanly
+    const scan = await store.scanForResume();
+    expect(scan.pendingReviewClaims.map((c) => c.id)).toEqual([c4.id]);
+    expect(scan.resumeBrief).toContain(`Merged / Duplicate Claims (1`);
+    expect(scan.resumeBrief).toContain(`~~${c2.id}~~ -> ${c1.id}`);
+
+    // Title index & telemetry reflect duplicate cleanly (not counted as pending)
+    const idx = await store.getClaimsTitleIndex();
+    expect(idx).toContain(`[high|duplicate->${c1.id}]`);
+    const claims = await store.listClaims(false);
+    const snap = new TelemetryTracker({ repoPath: repoDir, budgetUsd: 0, wallClockMinutes: 0 }).getSnapshot({
+      activeAgents: 0,
+      queuedAgents: 0,
+      factsCount: 0,
+      claims,
+      sameFamilyWarning: false,
+    });
+    expect(snap.claims.pending).toBe(1); // only c4
+
+    // REPORT.md includes merged entry in section 5 transparently
+    const report = generateAuditReport({
+      config: makeTestConfig(repoDir, auditDir, "v13-dup"),
+      telemetry: snap,
+      facts: [],
+      claims,
+      leadSummary: "Done.",
+    });
+    expect(report).toContain(`已并入 **${c1.id}**`);
+    expect(report).toContain(c2.relPath);
+  });
 });

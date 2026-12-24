@@ -198,6 +198,15 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         detail: event.claim.relPath,
         anchors: event.claim.anchors,
       };
+    case "claim_duplicated":
+      return {
+        category: "blackboard",
+        icon: Gavel,
+        tone: "neutral",
+        title: `合并重复漏洞 · ${event.claimId}`,
+        badge: `并入 ${event.duplicateOf}`,
+        detail: event.reason,
+      };
     case "note_written":
       return {
         category: "blackboard",

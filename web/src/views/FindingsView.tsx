@@ -40,7 +40,6 @@ import {
 import { api } from "../lib/api";
 import { parseAnchor } from "../lib/anchors";
 import {
-  EVIDENCE_TIER_LABELS,
   INBOX_TABS,
   ROLE_LABELS,
   SEVERITY_LABELS,
@@ -48,8 +47,10 @@ import {
   VERIFICATION_LABELS,
   VERIFICATION_TIER_LABELS,
   claimKey,
+  claimStatusLabel,
   evidenceTier,
   findClaim,
+  isRunLive,
   matchesInboxTab,
   relativeToAudit,
   sortClaims,
@@ -83,11 +84,14 @@ const TIER_DOT: Record<EvidenceTier, string> = {
 
 const ANCHOR_PREVIEW = 5;
 
-function TierStatusPill({ tier }: { tier: EvidenceTier }) {
+function TierStatusPill({ claim, runLive }: { claim: ClaimRecord; runLive: boolean }) {
+  const tier = evidenceTier(claim);
+  const tone: Tone = claim.status === "duplicate" ? "neutral" : TIER_TONE[tier];
+  const dot = claim.status === "duplicate" ? "bg-faint" : TIER_DOT[tier];
   return (
-    <Pill tone={TIER_TONE[tier]}>
-      <span aria-hidden="true" className={cx("size-1.5 shrink-0 rounded-full", TIER_DOT[tier])} />
-      {EVIDENCE_TIER_LABELS[tier]}
+    <Pill tone={tone}>
+      <span aria-hidden="true" className={cx("size-1.5 shrink-0 rounded-full", dot)} />
+      {claimStatusLabel(claim, runLive)}
     </Pill>
   );
 }
@@ -441,7 +445,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
   const runId = detail.summary.runId;
   const auditDir = detail.summary.auditDir;
   const author = detail.agents.find((agent) => agent.agentId === claim.authorId);
-  const tier = evidenceTier(claim);
+  const runLive = isRunLive(detail.summary);
   const dynamicEnabled = detail.config?.enableDynamicVerification !== false;
   const verification = claim.verification;
   const adversary = claim.adversaryVerdict;
@@ -580,11 +584,27 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
 
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <SeverityPill severity={claim.severity} />
-              <TierStatusPill tier={tier} />
+              <TierStatusPill claim={claim} runLive={runLive} />
               <span className="font-mono text-[11.5px] text-faint">
                 {claim.id} · v{claim.version}
               </span>
             </div>
+
+            {claim.status === "duplicate" && claim.duplicateOf ? (
+              <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-line bg-subtle px-3 py-2 text-[12px] text-muted">
+                <span>
+                  已并入 <span className="font-mono text-ink">{claim.duplicateOf}</span>
+                  {claim.duplicateReason ? `：${claim.duplicateReason}` : ""}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => actions.setInbox({ tab: "high", claimId: claim.duplicateOf ?? null })}
+                  className="flint-focus ml-auto shrink-0 font-mono text-[12px] text-ink underline-offset-2 hover:underline"
+                >
+                  查看 {claim.duplicateOf}
+                </button>
+              </div>
+            ) : null}
 
             {!dynamicEnabled ? (
               <p className="mt-3 text-[12px] leading-relaxed text-warn">本次运行未开启动态验证。</p>
@@ -758,7 +778,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
             </div>
             <div className="flex items-baseline justify-between gap-3">
               <dt className="shrink-0 text-faint">证据等级</dt>
-              <dd className="min-w-0 truncate text-muted">{EVIDENCE_TIER_LABELS[tier]}</dd>
+              <dd className="min-w-0 truncate text-muted">{claimStatusLabel(claim, runLive)}</dd>
             </div>
             <div className="flex items-baseline justify-between gap-3">
               <dt className="shrink-0 text-faint">作者角色</dt>
@@ -905,7 +925,9 @@ export function FindingsView() {
                       </span>
                     </div>
                     <div className="mt-1.5 flex items-center gap-2 pl-3.5">
-                      <Pill tone={TIER_TONE[tier]}>{EVIDENCE_TIER_LABELS[tier]}</Pill>
+                      <Pill tone={claim.status === "duplicate" ? "neutral" : TIER_TONE[tier]}>
+                        {claimStatusLabel(claim, detail ? isRunLive(detail.summary) : false)}
+                      </Pill>
                       <span className="font-mono text-[11px] text-faint">
                         {claim.id} · v{claim.version}
                       </span>

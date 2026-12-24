@@ -38,7 +38,8 @@ export type ClaimStatus =
   | "verifying"
   | "confirmed"
   | "refuted"
-  | "env_blocked";
+  | "env_blocked"
+  | "duplicate";
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
@@ -162,6 +163,8 @@ export interface ClaimRecord {
   severity: Severity;
   anchors: string[];
   status: ClaimStatus;
+  duplicateOf?: string;
+  duplicateReason?: string;
   adversaryVerdict?: AdversaryResult;
   verification?: VerificationRecord;
   askHistory: AskEntry[];
@@ -358,6 +361,7 @@ export type FlintEvent =
   | (BaseEvent & { type: "fact_written"; fact: FactRecord })
   | (BaseEvent & { type: "fact_superseded"; factId: string; supersededBy: string; reason: string })
   | (BaseEvent & { type: "claim_submitted"; claim: ClaimRecord })
+  | (BaseEvent & { type: "claim_duplicated"; claimId: string; duplicateOf: string; reason: string })
   | (BaseEvent & { type: "note_written"; agentId: string; relPath: string })
   | (BaseEvent & { type: "adversary_verdict"; result: AdversaryResult })
   | (BaseEvent & { type: "verification_result"; result: VerificationRecord })
