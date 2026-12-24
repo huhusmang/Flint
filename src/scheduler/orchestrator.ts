@@ -63,6 +63,7 @@ export interface AuditOrchestratorDeps {
   getSkillsForRole: (role: RoleName) => SkillInfo[];
   isResume?: boolean;
   resumeBrief?: string;
+  promptRepoPath?: string;
   watchdog?: WatchdogConfig;
 }
 
@@ -319,11 +320,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           wakeLines.push(`Salvaged artifacts written before failure: ${child.artifactsWritten.join(", ")}`);
         }
         if (child?.lastAssistantSnippet) {
-          wakeLines.push(`Last progress note: ${child.lastAssistantSnippet.slice(0, 500)}`);
+          wakeLines.push(`Last progress note:\n${child.lastAssistantSnippet}`);
         }
         if (record.recentActions.length > 0) {
-          const last3 = record.recentActions.slice(-3).map((a) => `${a.kind}: ${a.detail.slice(0, 120)}`);
-          wakeLines.push(`Last actions: ${last3.join(" | ")}`);
+          const last3 = record.recentActions.slice(-3).map((a) => `${a.kind}: ${a.detail}`);
+          wakeLines.push(`Last actions:\n${last3.map((line) => `  - ${line}`).join("\n")}`);
         }
         this.pushWake({
           priority: "child",
@@ -353,7 +354,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           wakeLines.push(`Salvaged artifacts written before cancellation: ${child.artifactsWritten.join(", ")}`);
         }
         if (child?.lastAssistantSnippet) {
-          wakeLines.push(`Last progress note: ${child.lastAssistantSnippet.slice(0, 500)}`);
+          wakeLines.push(`Last progress note:\n${child.lastAssistantSnippet}`);
         }
         this.pushWake({
           priority: "child",
@@ -1235,14 +1236,14 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     }
   }
 
-  private appendTailLines(lines: string[], chunk: string, maxLines = 20): void {
+  private appendTailLines(lines: string[], chunk: string, maxLines = 50): void {
     const incoming = chunk
       .replace(/\r\n/g, "\n")
       .split("\n")
       .map((l) => l.trimEnd())
       .filter((l) => l.length > 0);
     for (const line of incoming) {
-      lines.push(line.length > 300 ? `${line.slice(0, 300)}...` : line);
+      lines.push(line);
     }
     if (lines.length > maxLines) {
       lines.splice(0, lines.length - maxLines);
@@ -1265,7 +1266,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           child.currentTurnText += ev.delta;
           child.terminalTurnText += ev.delta;
           if (child.currentTurnText.trim().length > 0) {
-            child.lastAssistantSnippet = child.currentTurnText.trim().slice(-2000);
+            child.lastAssistantSnippet = child.currentTurnText.trim();
           }
         }
         this.deps.eventBus.emit({ type: "agent_text_delta", agentId: record.agentId, delta: ev.delta });
@@ -1310,7 +1311,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           }
           if (target) {
             target.lastOutputAtMs = now;
-            this.appendTailLines(target.liveTailLines, ev.chunk, 20);
+            this.appendTailLines(target.liveTailLines, ev.chunk, 50);
           }
         }
         break;
@@ -1329,7 +1330,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           }
 
           if (ev.isError) {
-            const errDetail = (ev.resultPreview || "(empty error)").replace(/\s+/g, " ").trim().slice(0, 600);
+            const errDetail = (ev.resultPreview || "(empty error)").trim();
             child.recentErrors.push({ ts: new Date().toISOString(), toolName: ev.toolName, detail: errDetail });
             if (child.recentErrors.length > 5) child.recentErrors.shift();
 
@@ -1350,7 +1351,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           }
         }
         const actionDetail = ev.isError
-          ? `${ev.toolName} -> ERR: ${(ev.resultPreview || "").replace(/\s+/g, " ").trim().slice(0, 240)}`
+          ? `${ev.toolName} -> ERR: ${(ev.resultPreview || "").trim()}`
           : `${ev.toolName} -> OK`;
         this.recordAction(record, "tool_end", actionDetail);
         this.deps.eventBus.emit({
@@ -1366,7 +1367,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       case "turn_end":
         if (child) {
           if (ev.text.trim()) {
-            child.lastAssistantSnippet = ev.text.trim().slice(-2000);
+            child.lastAssistantSnippet = ev.text.trim();
           }
           child.currentTurnText = "";
         }
@@ -1863,12 +1864,12 @@ export class AuditOrchestrator implements IAuditOrchestrator {
               argsPreview: t.argsPreview,
               runningForSec: Math.max(0, Math.round((now - t.startedAtMs) / 1000)),
               silentForSec: Math.max(0, Math.round((now - t.lastOutputAtMs) / 1000)),
-              liveTail: t.liveTailLines.slice(-10),
+              liveTail: [...t.liveTailLines],
             }))
           : undefined,
         consecutiveToolErrors: child?.consecutiveToolErrors,
         consecutivePrepareErrors: child?.consecutivePrepareErrors,
-        recentErrors: child?.recentErrors.slice(-3),
+        recentErrors: child?.recentErrors ? [...child.recentErrors] : undefined,
         artifactsWritten: child?.artifactsWritten,
         lastAssistantSnippet: child?.lastAssistantSnippet || undefined,
         summary: rec.summary,
@@ -2013,13 +2014,14 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     let finalSummary = "";
 
     try {
+      const displayRepo = this.deps.promptRepoPath ?? this.deps.config.repoPath;
       let nextPrompt =
         initialPrompt ||
         (this.deps.isResume && this.deps.resumeBrief
           ? `Resume this security audit cleanly from disk state.\n\n${this.deps.resumeBrief}`
           : this.deps.resumeBrief
-            ? `Begin white-box security audit of repository \`${this.deps.config.repoPath}\`. Map top-level architecture quickly, dispatch concurrent investigators, and follow reactive wakeup discipline.\n\n${this.deps.resumeBrief}`
-            : `Begin white-box security audit of repository \`${this.deps.config.repoPath}\`. Map top-level architecture quickly, dispatch concurrent investigators, and follow reactive wakeup discipline.`);
+            ? `Begin white-box security audit of repository \`${displayRepo}\`. Map top-level architecture quickly, dispatch concurrent investigators, and follow reactive wakeup discipline.\n\n${this.deps.resumeBrief}`
+            : `Begin white-box security audit of repository \`${displayRepo}\`. Map top-level architecture quickly, dispatch concurrent investigators, and follow reactive wakeup discipline.`);
 
       while (!this.aborted) {
         this.setLeadState("working");
@@ -2252,7 +2254,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     ]);
     const activeFacts = facts.filter((f) => f.status !== "superseded");
     const snap = this.getTelemetry();
-    const lowCovDirs = this.deps.telemetry.getLowCoverageDirs?.(12) ?? [];
+    const lowCovDirs = this.deps.telemetry.getLowCoverageDirs?.(0) ?? [];
 
     const claimCountByAuthor = new Map<string, number>();
     for (const c of claims) {
@@ -2289,11 +2291,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           )
         : ["- (none)"]),
       "",
-      "### Honest Read-Tool Directory Coverage Snapshot (note: `bash` reads are not included; judge semantically)",
+      "### Honest Read-Tool Directory Coverage Snapshot (full folded tree; note: `bash` reads are not included — judge semantically)",
       ...(lowCovDirs.length > 0
         ? lowCovDirs.map((d) => `- \`${d.dir}\`: ${d.touched}/${d.total} files read`)
         : snap.untouchedDirs.length > 0
-          ? snap.untouchedDirs.slice(0, 12).map((d) => `- \`${d}\`: untouched`)
+          ? snap.untouchedDirs.map((d) => `- \`${d}\`: untouched`)
           : ["- All scanned directories have been read."]),
       "",
       snap.formatted,

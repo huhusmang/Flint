@@ -22,6 +22,7 @@ export interface FlintOperationsOptions {
   repoPath: string;
   auditDir: string;
   skillDirs: string[];
+  skillMounts?: Array<{ slug: string; hostDir: string }>;
   hideNotesDir: boolean;
   allowedNoteAgentId?: string;
   targetClaimId?: string;
@@ -51,6 +52,7 @@ export interface FlintToolOperationsBundle {
   bash: BashOperations;
   resolveVirtualPath: (inputPath: string) => string;
   assertSearchRootSafe: (rawPath: string) => Promise<string>;
+  toVirtualDisplay: (text: string) => string;
 }
 
 function isWithin(childReal: string, parentReal: string): boolean {
@@ -91,16 +93,42 @@ export async function createFlintOperations(
   const repoReal = await fs.realpath(opts.repoPath);
   const auditReal = await fs.realpath(opts.auditDir);
   const skillReals: string[] = [];
-  for (const sdir of opts.skillDirs) {
-    try {
-      skillReals.push(await fs.realpath(sdir));
-    } catch {
-      // ignore missing skill dir
+  const skillMountMap = new Map<string, string>();
+  const skillDisplayEntries: Array<{ realDir: string; virtualDir: string }> = [];
+
+  if (opts.skillMounts && opts.skillMounts.length > 0) {
+    for (const sm of opts.skillMounts) {
+      try {
+        const real = await fs.realpath(sm.hostDir);
+        const slug = sanitizePathSegment(sm.slug);
+        skillReals.push(real);
+        skillMountMap.set(slug, real);
+        skillDisplayEntries.push({ realDir: real, virtualDir: `/skills/${slug}` });
+      } catch {
+        // ignore missing skill dir
+      }
+    }
+  } else {
+    for (const sdir of opts.skillDirs) {
+      try {
+        const real = await fs.realpath(sdir);
+        const slug = sanitizePathSegment(path.basename(real));
+        skillReals.push(real);
+        if (!skillMountMap.has(slug)) {
+          skillMountMap.set(slug, real);
+          skillDisplayEntries.push({ realDir: real, virtualDir: `/skills/${slug}` });
+        }
+      } catch {
+        // ignore missing skill dir
+      }
     }
   }
   const verifierWorkReal = opts.verifierWorkDir
     ? await fs.realpath(opts.verifierWorkDir)
     : undefined;
+  const defaultBase =
+    opts.sandboxMode === "docker" && verifierWorkReal ? verifierWorkReal : repoReal;
+  const hostCwdReal = await fs.realpath(process.cwd()).catch(() => path.resolve(process.cwd()));
 
   const factsReal = path.join(auditReal, "facts");
   const claimsReal = path.join(auditReal, "claims");
@@ -131,8 +159,42 @@ export async function createFlintOperations(
     }
   }
 
+  // Longest-prefix-first reverse mapping so host absolute paths NEVER leak into tool outputs or errors.
+  const displayReplacements: Array<[string, string]> = [];
+  const addDisplayMap = (hostPrefix: string | undefined, virtualPrefix: string) => {
+    if (!hostPrefix || hostPrefix === virtualPrefix || hostPrefix === "/") return;
+    if (!displayReplacements.some(([h]) => h === hostPrefix)) {
+      displayReplacements.push([hostPrefix, virtualPrefix]);
+    }
+  };
+  addDisplayMap(verifierWorkReal, "/work");
+  addDisplayMap(opts.verifierWorkDir ? path.resolve(opts.verifierWorkDir) : undefined, "/work");
+  addDisplayMap(auditReal, "/audit");
+  addDisplayMap(path.resolve(opts.auditDir), "/audit");
+  addDisplayMap(repoReal, "/repo");
+  addDisplayMap(path.resolve(opts.repoPath), "/repo");
+  for (const entry of skillDisplayEntries) {
+    addDisplayMap(entry.realDir, entry.virtualDir);
+  }
+  if (!isWithin(hostCwdReal, repoReal) && !isWithin(hostCwdReal, auditReal)) {
+    addDisplayMap(hostCwdReal, "<host-cwd>");
+  }
+  displayReplacements.sort((a, b) => b[0].length - a[0].length);
+
+  const toVirtualDisplay = (text: string): string => {
+    if (!text) return text;
+    let out = text;
+    for (const [hostPrefix, virtualPrefix] of displayReplacements) {
+      if (out.includes(hostPrefix)) {
+        out = out.split(hostPrefix).join(virtualPrefix);
+      }
+    }
+    return out;
+  };
+
   const resolveVirtualPath = (inputPath: string): string => {
     const p = inputPath.trim();
+    if (!p) return defaultBase;
     if (p === "/repo" || p.startsWith("/repo/")) {
       return path.join(repoReal, p.slice("/repo".length));
     }
@@ -141,6 +203,21 @@ export async function createFlintOperations(
     }
     if (verifierWorkReal && (p === "/work" || p.startsWith("/work/"))) {
       return path.join(verifierWorkReal, p.slice("/work".length));
+    }
+    if (p.startsWith("/skills/")) {
+      const rest = p.slice("/skills/".length);
+      const slash = rest.indexOf("/");
+      const slug = slash >= 0 ? rest.slice(0, slash) : rest;
+      const sub = slash >= 0 ? rest.slice(slash + 1) : "";
+      const targetDir = skillMountMap.get(slug);
+      if (targetDir) {
+        return sub ? path.join(targetDir, sub) : targetDir;
+      }
+    }
+    // Relative paths MUST resolve inside the agent's virtual workspace root (repoReal for static
+    // roles, verifierWorkReal for Docker Verifier) — NEVER against host process.cwd()!
+    if (!path.isAbsolute(p)) {
+      return path.resolve(defaultBase, p);
     }
     return path.resolve(p);
   };
@@ -246,7 +323,7 @@ export async function createFlintOperations(
 
     if (!allowed) {
       throw new Error(
-        `Security boundary violation: path "${rawPath}" resolves outside allowed sandbox roots (${real}).`,
+        `Security boundary violation: path "${toVirtualDisplay(rawPath)}" resolves outside allowed sandbox roots (${toVirtualDisplay(real)}).`,
       );
     }
 
@@ -268,7 +345,9 @@ export async function createFlintOperations(
     const canonical = await resolveCanonicalPath(mapped);
 
     if (isWithin(canonical, repoReal)) {
-      throw new Error(`Security boundary violation: target repository /repo is strictly read-only (${rawPath}).`);
+      throw new Error(
+        `Security boundary violation: target repository /repo is strictly read-only (${toVirtualDisplay(rawPath)}).`,
+      );
     }
 
     if (verifierWorkReal && isWithin(canonical, verifierWorkReal)) {
@@ -277,7 +356,7 @@ export async function createFlintOperations(
 
     if (!isWithin(canonical, auditReal)) {
       throw new Error(
-        `Security boundary violation: write target "${rawPath}" resolves outside /audit (${canonical}).`,
+        `Security boundary violation: write target "${toVirtualDisplay(rawPath)}" resolves outside /audit (${toVirtualDisplay(canonical)}).`,
       );
     }
 
@@ -471,7 +550,9 @@ export async function createFlintOperations(
           (safeClaimDir ? isWithin(canonical, safeClaimDir) : isWithin(canonical, verifiedReal))) ||
         (verifierWorkReal ? isWithin(canonical, verifierWorkReal) : false);
       if (!allowedParent) {
-        throw new Error(`Security boundary violation: cannot mkdir outside permitted write zones (${dir}).`);
+        throw new Error(
+          `Security boundary violation: cannot mkdir outside permitted write zones (${toVirtualDisplay(dir)}).`,
+        );
       }
       await fs.mkdir(canonical, { recursive: true });
     },
@@ -558,6 +639,7 @@ export async function createFlintOperations(
     bash: bashOps,
     resolveVirtualPath,
     assertSearchRootSafe,
+    toVirtualDisplay,
   };
 }
 

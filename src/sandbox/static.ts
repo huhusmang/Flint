@@ -21,6 +21,7 @@ export interface StaticSandboxPolicy {
   allowClaimWrite: boolean;
   allowVerifiedWrite: boolean;
   extraReadOnlyPaths?: string[];
+  skillMounts?: Array<{ slug: string; hostDir: string }>;
   preferredMode?: "auto" | "bwrap" | "docker";
   unsafeHostBash?: boolean;
 }
@@ -214,18 +215,27 @@ export class StaticSandboxRunner {
       }
     }
 
-    // Target repository: STRICTLY READ-ONLY
-    args.push("--ro-bind", repoReal, "/repo");
-    if (repoReal !== "/repo") {
-      args.push("--ro-bind", repoReal, repoReal);
+    if (this.policy.skillMounts && this.policy.skillMounts.length > 0) {
+      args.push("--tmpfs", "/skills");
+      for (const sm of this.policy.skillMounts) {
+        try {
+          const realSkill = await fs.realpath(sm.hostDir);
+          args.push("--ro-bind", realSkill, `/skills/${sanitizeCasePreservingSegment(sm.slug)}`);
+        } catch {
+          // Ignore missing optional skill dir
+        }
+      }
     }
 
+    // Unified Virtual Mount Namespace:
+    // Mount ONLY virtual `/repo` (read-only) and `/audit` (per-role allowlisted zones).
+    // NEVER mount host absolute repo/audit paths into bwrap so the agent perceives only the virtual workspace!
+    args.push("--ro-bind", repoReal, "/repo");
+
     // P0-6 & P0-7: NEVER mount host `/audit` root (blocks events.jsonl, logs/, run-meta.json, .index.json).
-    // Instead create clean empty tmpfs shells at `/audit` (and `auditReal`) and mount ONLY allowlisted ro zones!
-    const auditRoots = auditReal === "/audit" ? ["/audit"] : ["/audit", auditReal];
-    for (const root of auditRoots) {
-      args.push("--tmpfs", root);
-    }
+    // Instead create a clean empty tmpfs shell at `/audit` and mount ONLY allowlisted ro zones!
+    const auditRoots = ["/audit"];
+    args.push("--tmpfs", "/audit");
 
     const mountRoZone = (hostPath: string, relZone: string) => {
       for (const root of auditRoots) {
@@ -322,16 +332,27 @@ export class StaticSandboxRunner {
       }
     }
 
-    // Safe working directory inside sandbox
+    // Safe virtual working directory strictly inside `/repo`
     let targetCwd = "/repo";
     if (requestedCwd) {
-      try {
-        const realReq = await fs.realpath(requestedCwd);
-        if (realReq === repoReal || realReq.startsWith(repoReal + path.sep)) {
-          targetCwd = realReq;
+      const trimmed = requestedCwd.trim();
+      if (trimmed === "/repo" || trimmed.startsWith("/repo/")) {
+        const norm = path.posix.normalize(trimmed);
+        if (norm === "/repo" || norm.startsWith("/repo/")) {
+          targetCwd = norm;
         }
-      } catch {
-        targetCwd = "/repo";
+      } else {
+        try {
+          const realReq = await fs.realpath(trimmed);
+          if (realReq === repoReal) {
+            targetCwd = "/repo";
+          } else if (realReq.startsWith(repoReal + path.sep)) {
+            const rel = path.relative(repoReal, realReq).replace(/\\/g, "/");
+            targetCwd = path.posix.join("/repo", rel);
+          }
+        } catch {
+          targetCwd = "/repo";
+        }
       }
     }
 
@@ -370,6 +391,17 @@ export class StaticSandboxRunner {
       "-v",
       `${path.join(auditReal, "facts")}:/audit/facts:ro`,
     ];
+
+    if (this.policy.skillMounts && this.policy.skillMounts.length > 0) {
+      for (const sm of this.policy.skillMounts) {
+        try {
+          const realSkill = await fs.realpath(sm.hostDir);
+          args.push("-v", `${realSkill}:/skills/${sanitizeCasePreservingSegment(sm.slug)}:ro`);
+        } catch {
+          // Ignore missing optional skill dir
+        }
+      }
+    }
 
     const emptyIdx = path.join(maskDir, ".empty-index");
     await fs.writeFile(emptyIdx, "", "utf8");

@@ -23,7 +23,10 @@ const IGNORED_DIRS = new Set([
   ".vscode",
 ]);
 
-/** Max directory nesting depth reported when drilling into partially-touched subtrees (e.g. a/b/c/). */
+/**
+ * Max effective branching depth when drilling into partially-touched subtrees.
+ * Single-child pass-through chains (e.g. `src/main/java/com/acme/`) do NOT consume depth.
+ */
 const MAX_REPORT_DEPTH = 3;
 
 export interface TelemetryTrackerOptions {
@@ -176,7 +179,7 @@ export class TelemetryTracker implements ITelemetryTracker {
 
   private collectUntouchedDirs(): string[] {
     const out: string[] = [];
-    const visit = (node: DirCoverageNode): void => {
+    const visit = (node: DirCoverageNode, effDepth: number): void => {
       if (node.totalFiles === 0) return;
       if (node.depth === 0) {
         if (node.children.size === 0) {
@@ -184,7 +187,7 @@ export class TelemetryTracker implements ITelemetryTracker {
           return;
         }
         const sortedChildren = [...node.children.values()].sort((a, b) => a.relDir.localeCompare(b.relDir));
-        for (const child of sortedChildren) visit(child);
+        for (const child of sortedChildren) visit(child, 1);
         return;
       }
 
@@ -192,19 +195,21 @@ export class TelemetryTracker implements ITelemetryTracker {
         out.push(node.relDir);
         return;
       }
-      if (node.touchedFiles < node.totalFiles && node.depth < MAX_REPORT_DEPTH) {
+      const isPassThrough = node.directFiles === 0 && node.children.size === 1;
+      if (node.touchedFiles < node.totalFiles && (isPassThrough || effDepth < MAX_REPORT_DEPTH)) {
+        const nextDepth = isPassThrough ? effDepth : effDepth + 1;
         const sortedChildren = [...node.children.values()].sort((a, b) => a.relDir.localeCompare(b.relDir));
-        for (const child of sortedChildren) visit(child);
+        for (const child of sortedChildren) visit(child, nextDepth);
       }
     };
-    visit(this.rootDirNode);
+    visit(this.rootDirNode, 0);
     return out;
   }
 
-  getLowCoverageDirs(limit = 12): Array<{ dir: string; touched: number; total: number }> {
+  getLowCoverageDirs(limit = 0): Array<{ dir: string; touched: number; total: number }> {
     const entries: Array<{ dir: string; touched: number; total: number }> = [];
 
-    const visit = (node: DirCoverageNode): void => {
+    const visit = (node: DirCoverageNode, effDepth: number): void => {
       if (node.totalFiles === 0 || node.touchedFiles >= node.totalFiles) return;
 
       if (node.depth === 0) {
@@ -215,7 +220,7 @@ export class TelemetryTracker implements ITelemetryTracker {
         let childrenTouched = 0;
         for (const child of node.children.values()) {
           childrenTouched += child.touchedFiles;
-          visit(child);
+          visit(child, 1);
         }
         const directTouched = Math.max(0, node.touchedFiles - childrenTouched);
         if (node.directFiles > 0 && directTouched < node.directFiles) {
@@ -229,15 +234,17 @@ export class TelemetryTracker implements ITelemetryTracker {
         return;
       }
 
-      if (node.children.size === 0 || node.depth >= MAX_REPORT_DEPTH) {
+      const isPassThrough = node.directFiles === 0 && node.children.size === 1;
+      if (node.children.size === 0 || (!isPassThrough && effDepth >= MAX_REPORT_DEPTH)) {
         entries.push({ dir: node.relDir, touched: node.touchedFiles, total: node.totalFiles });
         return;
       }
 
+      const nextDepth = isPassThrough ? effDepth : effDepth + 1;
       let childrenTouched = 0;
       for (const child of node.children.values()) {
         childrenTouched += child.touchedFiles;
-        visit(child);
+        visit(child, nextDepth);
       }
       const directTouched = Math.max(0, node.touchedFiles - childrenTouched);
       if (node.directFiles > 0 && directTouched < node.directFiles) {
@@ -245,7 +252,7 @@ export class TelemetryTracker implements ITelemetryTracker {
       }
     };
 
-    visit(this.rootDirNode);
+    visit(this.rootDirNode, 0);
     entries.sort((a, b) => b.total - b.touched - (a.total - a.touched) || a.dir.localeCompare(b.dir));
     return limit > 0 ? entries.slice(0, limit) : entries;
   }
@@ -311,7 +318,6 @@ export class TelemetryTracker implements ITelemetryTracker {
     const cacheHitRate = totalInput + totalCacheRead > 0 ? totalCacheRead / (totalInput + totalCacheRead) : 0;
 
     const untouchedDirs = this.collectUntouchedDirs();
-    const lowCoverage = this.getLowCoverageDirs(12);
 
     const claimsSummary = {
       total: input.claims.length,
@@ -342,12 +348,11 @@ export class TelemetryTracker implements ITelemetryTracker {
       this.wallClockSec > 0
         ? `${mins}m${String(secs).padStart(2, "0")}s/${Math.round(this.wallClockSec / 60)}m`
         : `${mins}m${String(secs).padStart(2, "0")}s`;
-    const lowCovPreview = lowCoverage.map((d) => `${d.dir}(${d.touched}/${d.total})`).join(", ");
 
     const warnSuffix = input.sameFamilyWarning ? " | WARN: same-family review" : "";
     const formatted = [
       `[Telemetry] cost=${costStr} | elapsed=${elapsedStr} | cache=${Math.round(cacheHitRate * 100)}% | active=${input.activeAgents} queued=${input.queuedAgents}${warnSuffix}`,
-      `[Coverage] read_touched=${this.touchedFiles.size}/${this.totalSourceFiles} files | top_low_coverage=[${lowCovPreview}]`,
+      `[Coverage] read_touched=${this.touchedFiles.size}/${this.totalSourceFiles} files | untouched_dirs=${untouchedDirs.length}`,
       `[Board] facts=${input.factsCount} | claims=${claimsSummary.total}(pass=${claimsSummary.passed}, reject=${claimsSummary.rejected}, need_ev=${claimsSummary.needEvidence}, pending=${claimsSummary.pending}) | verified=${verifiedSummary.confirmed + verifiedSummary.refuted + verifiedSummary.envBlocked}(confirmed=${verifiedSummary.confirmed}, refuted=${verifiedSummary.refuted}, env_blocked=${verifiedSummary.envBlocked})`,
     ].join("\n");
 

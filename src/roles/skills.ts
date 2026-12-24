@@ -103,16 +103,55 @@ export async function discoverSkillsFromDirs(
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+export interface VirtualSkillMount {
+  slug: string;
+  name: string;
+  description: string;
+  hostDir: string;
+  virtualDir: string;
+  virtualEntryFile: string;
+}
+
+/**
+ * Deterministic collision-free `/skills/<slug>` virtual mount mapping for trusted external skills.
+ */
+export function buildVirtualSkillMounts(skills: SkillInfo[]): VirtualSkillMount[] {
+  const used = new Set<string>();
+  const mounts: VirtualSkillMount[] = [];
+  for (const s of skills) {
+    const rawBase = path.basename(s.dirPath) || s.name || "skill";
+    const cleanBase = rawBase.replace(/[^A-Za-z0-9._-]/g, "-").replace(/^-+|-+$/g, "") || "skill";
+    let slug = cleanBase;
+    let seq = 2;
+    while (used.has(slug)) {
+      slug = `${cleanBase}-${seq++}`;
+    }
+    used.add(slug);
+    const virtualDir = `/skills/${slug}`;
+    mounts.push({
+      slug,
+      name: s.name,
+      description: s.description,
+      hostDir: s.dirPath,
+      virtualDir,
+      virtualEntryFile: `${virtualDir}/SKILL.md`,
+    });
+  }
+  return mounts;
+}
+
 /**
  * Progressive Disclosure Index:
  * Never dumps full skill documents into the system prompt.
  * Injects only a compact directory index so the model reads full SKILL.md on demand.
  */
-export function formatProgressiveSkillsIndex(skills: SkillInfo[]): string {
+export function formatProgressiveSkillsIndex(skills: SkillInfo[], useVirtualPaths = true): string {
   if (skills.length === 0) return "";
-  const lines = skills.map(
-    (s) => `- **${s.name}**: ${s.description} (read-only path: \`${s.entryFile}\`)`,
-  );
+  const mounts = buildVirtualSkillMounts(skills);
+  const lines = mounts.map((m, idx) => {
+    const entryPath = useVirtualPaths ? m.virtualEntryFile : skills[idx].entryFile;
+    return `- **${m.name}**: ${m.description} (read-only path: \`${entryPath}\`)`;
+  });
   return [
     "## Optional Read-Only Skills (Progressive Disclosure)",
     "These external skills are optional reference playbooks. Do NOT read them unless directly relevant to what you encounter; read the `SKILL.md` file on demand when needed:",

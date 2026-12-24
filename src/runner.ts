@@ -54,6 +54,7 @@ import { BlackboardStore, parseVerificationReport } from "./blackboard/store.js"
 import { TelemetryTracker } from "./telemetry.js";
 import { AuditOrchestrator } from "./scheduler/orchestrator.js";
 import { DockerVerifierRuntime } from "./sandbox/docker.js";
+import { detectStaticSandboxBackend } from "./sandbox/static.js";
 import { createPiAgentSessionFactory } from "./session/pi-session.js";
 import { buildRoleSystemPrompt, loadTrustedBusinessContext } from "./roles/contracts.js";
 import { discoverSkillsFromDirs } from "./roles/skills.js";
@@ -184,6 +185,13 @@ export class FlintRunner implements IFlintRunner {
         unsafeHostBash: config.unsafeHostBash,
       });
 
+    const detectedStatic = await detectStaticSandboxBackend(config.staticSandboxMode).catch(
+      () => "none" as const,
+    );
+    const useVirtualWorkspace = !(config.unsafeHostBash && detectedStatic === "none");
+    const promptRepoPath = useVirtualWorkspace ? "/repo" : config.repoPath;
+    const promptAuditDir = useVirtualWorkspace ? "/audit" : config.auditDir;
+
     const orchestrator = new AuditOrchestrator({
       config,
       blackboard,
@@ -193,21 +201,25 @@ export class FlintRunner implements IFlintRunner {
       sandboxRuntime: dockerRuntime,
       isResume: opts.isResume,
       resumeBrief: opts.resumeBrief,
-      buildSystemPrompt: ({ role, agentId, claimId, isProbe, isChallenger }) =>
-        buildRoleSystemPrompt({
+      promptRepoPath,
+      buildSystemPrompt: ({ role, agentId, claimId, isProbe, isChallenger }) => {
+        const roleVirtual = role === "verifier" || useVirtualWorkspace;
+        return buildRoleSystemPrompt({
           role,
-          repoPath: config.repoPath,
-          auditDir: config.auditDir,
+          repoPath: roleVirtual ? "/repo" : config.repoPath,
+          auditDir: roleVirtual ? "/audit" : config.auditDir,
           agentId,
           claimId,
           isProbe,
           isChallenger,
+          useVirtualPaths: roleVirtual,
           businessContext,
           customPrompt: config.roles[role].customPrompt,
           skills: isProbe ? [] : roleSkills[role],
           enableDynamicVerification: config.enableDynamicVerification,
           freshRound: config.freshRound,
-        }),
+        });
+      },
       getSkillsForRole: (role) => roleSkills[role],
     });
 
@@ -380,6 +392,10 @@ export class FlintRunner implements IFlintRunner {
         unsafeHostBash: config.unsafeHostBash,
       });
 
+    const detectedStatic = await detectStaticSandboxBackend(config.staticSandboxMode).catch(
+      () => "none" as const,
+    );
+    const useVirtualWorkspace = role === "verifier" || !(config.unsafeHostBash && detectedStatic === "none");
     const facts = await blackboard.listFacts(false);
     const roleSkills = await this.resolveRoleSkills(config);
     const session = await sessionFactory({
@@ -390,10 +406,11 @@ export class FlintRunner implements IFlintRunner {
       model: roleCfg.model,
       systemPrompt: buildRoleSystemPrompt({
         role,
-        repoPath,
-        auditDir,
+        repoPath: useVirtualWorkspace ? "/repo" : repoPath,
+        auditDir: useVirtualWorkspace ? "/audit" : auditDir,
         agentId,
         claimId,
+        useVirtualPaths: useVirtualWorkspace,
         skills: roleSkills[role],
         enableDynamicVerification: role === "verifier",
       }),
@@ -490,10 +507,11 @@ export class FlintRunner implements IFlintRunner {
       model: roleCfg.model,
       systemPrompt: buildRoleSystemPrompt({
         role: "verifier",
-        repoPath,
-        auditDir,
+        repoPath: "/repo",
+        auditDir: "/audit",
         agentId,
         claimId,
+        useVirtualPaths: true,
         skills: roleSkills.verifier,
         enableDynamicVerification: true,
       }),

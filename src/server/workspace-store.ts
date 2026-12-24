@@ -33,6 +33,7 @@ import {
   resolveProviderProfiles,
 } from "../config.js";
 import { buildRoleSystemPrompt } from "../roles/contracts.js";
+import { resolveModelPricing } from "../pricing.js";
 import { readAgentTraceFromFile } from "../blackboard/events.js";
 import { discoverSkillsFromDirs } from "../roles/skills.js";
 import { extractAnchors } from "../blackboard/store.js";
@@ -821,23 +822,29 @@ export class WorkspaceStore {
             try {
               const eventsFile = path.join(boundRun.summary.auditDir, "events.jsonl");
               const trace = readAgentTraceFromFile(eventsFile, focusedAgent.agentId);
-              const recent = trace.slice(-14);
-              if (recent.length > 0) {
-                const traceLines = recent.map((item) => {
+              // Keep complete high-signal execution trail (all milestones, full error tracebacks,
+              // all tool invocations with full args, and all assistant text outputs) without arbitrary
+              // count/character slicing; skip verbose raw intermediate `thinking` monologues.
+              const signalItems = trace.filter((item) => item.kind !== "thinking");
+              if (signalItems.length > 0) {
+                const traceLines = signalItems.map((item) => {
                   if (item.kind === "tool") {
-                    const args = (item.argsPreview || "").replace(/\s+/g, " ").slice(0, 180);
-                    const out = (item.resultPreview || "").replace(/\s+/g, " ").slice(0, 260);
-                    return `- [工具 ${item.toolName}${item.isError ? " ERR" : ""}] args=${args}${out ? ` -> ${out}` : ""}`;
+                    const args = item.argsPreview || "";
+                    if (item.isError) {
+                      return `- [工具报错 ${item.toolName}] args=${args}\n  错误详情: ${item.resultPreview || "(empty error)"}`;
+                    }
+                    const out = item.resultPreview || "";
+                    if (item.toolName === "read" && out.length > 600) {
+                      return `- [工具 ${item.toolName}] args=${args} -> (已读文件内容 ${out.length} 字符，需要时请直接用 read 查阅原文件)`;
+                    }
+                    return `- [工具 ${item.toolName}] args=${args}${out ? ` -> ${out}` : ""}`;
                   }
                   if (item.kind === "milestone") {
-                    return `- [里程碑] ${item.title}${item.detail ? `: ${item.detail.slice(0, 220)}` : ""}`;
+                    return `- [里程碑] ${item.title}${item.detail ? `: ${item.detail}` : ""}`;
                   }
-                  if (item.kind === "text") {
-                    return `- [输出] ${(item.text || "").replace(/\s+/g, " ").slice(0, 280)}`;
-                  }
-                  return `- [思考] ${(item.text || "").replace(/\s+/g, " ").slice(0, 160)}`;
+                  return `- [输出] ${item.text || ""}`;
                 });
-                agentLines.push(`\n### 该节点近期真实轨迹（共 ${trace.length} 条，展示末 ${recent.length} 条）\n${traceLines.join("\n")}`);
+                agentLines.push(`\n### 该节点完整执行轨迹（共 ${signalItems.length} 条关键事件）\n${traceLines.join("\n")}`);
               }
             } catch {
               // ignore trace read errors
@@ -922,9 +929,10 @@ export class WorkspaceStore {
 
         const roleSystemPrompt = buildRoleSystemPrompt({
           role: activeRole,
-          repoPath,
-          auditDir: effectiveAuditDir,
+          repoPath: "/repo",
+          auditDir: "/audit",
           agentId: `chat-${session.id}`,
+          useVirtualPaths: true,
           businessContext: boundProject?.businessContextText,
           customPrompt: roleCfg.customPrompt,
           skills: enabledSkills,
@@ -980,9 +988,10 @@ export class WorkspaceStore {
     if (!replyText) {
       const roleSystemPrompt = buildRoleSystemPrompt({
         role: activeRole,
-        repoPath: repoPath ?? "(未绑定仓库)",
-        auditDir: boundRun?.summary.auditDir ?? "(无黑板目录)",
+        repoPath: repoPath ? "/repo" : "(未绑定仓库)",
+        auditDir: boundRun ? "/audit" : "(无黑板目录)",
         agentId: `chat-${session.id}`,
+        useVirtualPaths: true,
         businessContext: boundProject?.businessContextText,
         customPrompt: roleCfg.customPrompt,
         skills: [],
@@ -1075,7 +1084,7 @@ async function callDirectChatCompletion(opts: {
         isAnthropic
           ? {
               model: opts.spec.model,
-              max_tokens: 32768,
+              max_tokens: opts.spec.maxTokens ?? resolveModelPricing(opts.spec)?.maxOutput ?? 16384,
               system: opts.systemPrompt,
               messages: opts.messages,
             }

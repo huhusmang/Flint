@@ -663,12 +663,14 @@ describe("Flint V1.3 Challenger, Fact Supersede, Cancel Guard, Salvage & Evidenc
     expect(snap.untouchedDirs).toContain("docs/");
     expect(snap.untouchedDirs).not.toContain("astrbot/core/config/");
 
-    const lowCov = telemetry.getLowCoverageDirs(10);
+    const lowCov = telemetry.getLowCoverageDirs();
     expect(lowCov.some((d) => d.dir === "astrbot/core/provider/" && d.touched === 0 && d.total === 2)).toBe(true);
     expect(lowCov.some((d) => d.dir === "astrbot/core/platform/" && d.touched === 1 && d.total === 3)).toBe(true);
     expect(lowCov.some((d) => d.dir === "astrbot/core/config/")).toBe(false);
-    expect(snap.formatted).toContain("read_touched=2/8 files");
-    expect(snap.formatted).toContain("astrbot/core/provider/(0/2)");
+    // Everyday [Coverage] line stays clean & single-line without arbitrary top-N clipping;
+    // full untruncated breakdown is delivered on-demand in Coverage Self-Check.
+    expect(snap.formatted).toContain("read_touched=2/8 files | untouched_dirs=3");
+    expect(snap.formatted).not.toContain("top_low_coverage=");
 
     // Now test progressive role-scoped Active Facts index + one-time self-check in AuditOrchestrator
     const runId = "v13-map-selfcheck";
@@ -848,4 +850,42 @@ describe("Flint V1.3 Challenger, Fact Supersede, Cancel Guard, Salvage & Evidenc
     expect(seenChildPrompts["inv-4"]).toContain("Active Facts to Challenge Against Raw Source");
     expect(result.summary).toBe("Final comprehensive audit summary.");
   }, 15_000);
+
+  it("7. Telemetry compresses single-child Java-style pass-through chains and returns full untruncated low-coverage dirs (>12)", async () => {
+    const deepRepo = path.join(tmpRoot, "deep-java-repo");
+    const files: string[] = [
+      "src/main/java/com/acme/auth/LoginController.java",
+      "src/main/java/com/acme/billing/PaymentService.java",
+    ];
+    for (let i = 1; i <= 15; i += 1) {
+      files.push(`mod-${String(i).padStart(2, "0")}/handler.ts`);
+    }
+    for (const rel of files) {
+      const abs = path.join(deepRepo, rel);
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, "// stub\n", "utf8");
+    }
+
+    const telemetry = new TelemetryTracker({ repoPath: deepRepo, budgetUsd: 0, wallClockMinutes: 0 });
+    telemetry.recordFileTouched(path.join(deepRepo, "src/main/java/com/acme/auth/LoginController.java"));
+
+    const snap = telemetry.getSnapshot({
+      activeAgents: 0,
+      queuedAgents: 0,
+      factsCount: 0,
+      claims: [],
+      sameFamilyWarning: false,
+    });
+
+    // Pass-through chain `src/main/java/com/acme/` has 0 direct files & 1 child per hop,
+    // so it does NOT burn MAX_REPORT_DEPTH=3 and still exposes untouched `billing/` at physical depth 6!
+    expect(snap.untouchedDirs).toContain("src/main/java/com/acme/billing/");
+    expect(snap.untouchedDirs).not.toContain("src/main/java/com/acme/auth/");
+
+    // Default getLowCoverageDirs() MUST return all 16 untouched modules without any 12-item cap!
+    const allLow = telemetry.getLowCoverageDirs();
+    expect(allLow.length).toBe(16);
+    expect(allLow.some((d) => d.dir === "src/main/java/com/acme/billing/")).toBe(true);
+    expect(allLow.some((d) => d.dir === "mod-15/")).toBe(true);
+  });
 });

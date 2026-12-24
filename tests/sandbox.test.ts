@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createFlintOperations } from "../src/sandbox/operations.js";
 import { detectStaticSandboxBackend, StaticSandboxRunner } from "../src/sandbox/static.js";
 import { DockerVerifierRuntime } from "../src/sandbox/docker.js";
-import { discoverSkillsFromDirs } from "../src/roles/skills.js";
+import { buildVirtualSkillMounts, discoverSkillsFromDirs } from "../src/roles/skills.js";
 import { buildRoleSystemPrompt } from "../src/roles/contracts.js";
 import { createPiAgentSessionFactory } from "../src/session/pi-session.js";
 
@@ -256,4 +256,111 @@ describe("Flint Security Boundaries, Sandboxes & Pi SDK Integration", () => {
       await runtime.cleanup();
     }
   }, 60000);
+
+  it("enforces unified virtual workspace (/repo, /audit, /skills/<slug>), resolves relative paths inside repo instead of host cwd, scrubs host paths, and omits host repo mount in bwrap", async () => {
+    const skillsRoot = path.join(tmpRoot, "external-skills");
+    await fs.mkdir(path.join(skillsRoot, "jwt-audit"), { recursive: true });
+    await fs.writeFile(
+      path.join(skillsRoot, "jwt-audit", "SKILL.md"),
+      "---\nname: jwt-audit\ndescription: Check JWT pitfalls\n---\n# JWT Audit Steps\n",
+      "utf8",
+    );
+
+    const skills = await discoverSkillsFromDirs([skillsRoot]);
+    const skillMounts = buildVirtualSkillMounts(skills);
+    expect(skillMounts).toHaveLength(1);
+    expect(skillMounts[0].virtualEntryFile).toBe("/skills/jwt-audit/SKILL.md");
+
+    // Prompt with virtual paths emits /skills/<slug>/SKILL.md and never leaks host skillsRoot
+    const prompt = buildRoleSystemPrompt({
+      role: "investigator",
+      repoPath: "/repo",
+      auditDir: "/audit",
+      agentId: "inv-virt",
+      skills,
+      useVirtualPaths: true,
+    });
+    expect(prompt).toContain("/skills/jwt-audit/SKILL.md");
+    expect(prompt).not.toContain(skillsRoot);
+
+    const invOps = await createFlintOperations({
+      agentId: "inv-virt",
+      role: "investigator",
+      repoPath: repoDir,
+      auditDir,
+      skillDirs: skills.map((s) => s.dirPath),
+      skillMounts: skillMounts.map((m) => ({ slug: m.slug, hostDir: m.hostDir })),
+      hideNotesDir: false,
+      allowedNoteAgentId: "inv-virt",
+      allowFactWrite: true,
+      allowClaimWrite: true,
+      allowVerifiedWrite: false,
+      sandboxMode: "static",
+    });
+
+    const repoReal = await fs.realpath(repoDir);
+    const auditReal = await fs.realpath(auditDir);
+
+    // Relative paths MUST resolve inside repoReal (NEVER host process.cwd()!)
+    expect(invOps.resolveVirtualPath("src/app.js")).toBe(path.join(repoReal, "src", "app.js"));
+    const relContent = await invOps.read.readFile("src/app.js");
+    expect(relContent.toString("utf8")).toContain("vuln");
+
+    // Virtual /skills/<slug>/SKILL.md reads cleanly
+    const skillContent = await invOps.read.readFile("/skills/jwt-audit/SKILL.md");
+    expect(skillContent.toString("utf8")).toContain("JWT Audit Steps");
+
+    // toVirtualDisplay scrubs repoReal, auditReal, skill dir, and host process.cwd()
+    const scrubbed = invOps.toVirtualDisplay(
+      `repo=${repoReal}/src/app.js audit=${auditReal}/facts/F-1.md skill=${skillMounts[0].hostDir}/SKILL.md host=${process.cwd()}/package.json`,
+    );
+    expect(scrubbed).toContain("repo=/repo/src/app.js");
+    expect(scrubbed).toContain("audit=/audit/facts/F-1.md");
+    expect(scrubbed).toContain("skill=/skills/jwt-audit/SKILL.md");
+    expect(scrubbed).toContain("host=<host-cwd>/package.json");
+    expect(scrubbed).not.toContain(repoReal);
+    expect(scrubbed).not.toContain(auditReal);
+    expect(scrubbed).not.toContain(process.cwd());
+
+    // Real bwrap sandbox: pwd is /repo, /skills/<slug> is RO, and host repoDir path is NOT mounted!
+    const backend = await detectStaticSandboxBackend("bwrap");
+    if (backend === "bwrap") {
+      const runner = new StaticSandboxRunner({
+        role: "investigator",
+        repoPath: repoDir,
+        auditDir,
+        hideNotesDir: false,
+        allowedNoteAgentId: "inv-virt",
+        allowFactWrite: true,
+        allowClaimWrite: true,
+        allowVerifiedWrite: false,
+        skillMounts: skillMounts.map((m) => ({ slug: m.slug, hostDir: m.hostDir })),
+        preferredMode: "bwrap",
+      });
+
+      const out: Buffer[] = [];
+      try {
+        const { exitCode } = await runner.exec({
+          command: [
+            'echo "PWD=$(pwd)"',
+            'grep -q "vuln" /repo/src/app.js && echo "REPO_READ=OK"',
+            'grep -q "JWT Audit Steps" /skills/jwt-audit/SKILL.md && echo "SKILL_READ=OK"',
+            '(touch /skills/jwt-audit/pwn 2>/dev/null && echo "SKILL_RO=BAD" || echo "SKILL_RO=OK")',
+            `(ls "${repoReal}" 2>/dev/null && echo "HOST_REPO=LEAKED" || echo "HOST_REPO=HIDDEN")`,
+          ].join(" && "),
+          cwd: repoDir,
+          onData: (c) => out.push(c),
+        });
+        expect(exitCode).toBe(0);
+        const text = Buffer.concat(out).toString("utf8");
+        expect(text).toContain("PWD=/repo");
+        expect(text).toContain("REPO_READ=OK");
+        expect(text).toContain("SKILL_READ=OK");
+        expect(text).toContain("SKILL_RO=OK");
+        expect(text).toContain("HOST_REPO=HIDDEN");
+      } finally {
+        await runner.cleanup();
+      }
+    }
+  });
 });

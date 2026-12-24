@@ -22,6 +22,7 @@ import {
 import type { DeliveryBehavior, ModelSpec } from "../types.js";
 import { resolveApiKeyForModel } from "../config.js";
 import { calculateUsageCostUsd, resolveModelPricing } from "../pricing.js";
+import { buildVirtualSkillMounts } from "../roles/skills.js";
 import { StaticSandboxRunner } from "../sandbox/static.js";
 import { DockerVerifierRuntime } from "../sandbox/docker.js";
 import { createFlintOperations } from "../sandbox/operations.js";
@@ -219,6 +220,11 @@ export function createPiAgentSessionFactory(deps: {
     let staticSandbox: StaticSandboxRunner | undefined;
     let verifierWorkDir: string | undefined;
 
+    const skillMounts = buildVirtualSkillMounts(opts.skills).map((m) => ({
+      slug: m.slug,
+      hostDir: m.hostDir,
+    }));
+
     if (opts.sandboxMode === "docker") {
       // P0-3 FIX: Use `effectiveClaimId` (matching Docker bash mount) instead of `opts.agentId`!
       if (deps.dockerRuntime) {
@@ -236,7 +242,7 @@ export function createPiAgentSessionFactory(deps: {
         allowFactWrite: opts.allowFactWrite,
         allowClaimWrite: opts.allowClaimWrite,
         allowVerifiedWrite: opts.allowVerifiedWrite,
-        extraReadOnlyPaths: opts.skills.map((s) => s.dirPath),
+        skillMounts,
         preferredMode: deps.staticSandboxMode ?? "auto",
         unsafeHostBash: deps.unsafeHostBash ?? false,
       });
@@ -248,6 +254,7 @@ export function createPiAgentSessionFactory(deps: {
       repoPath: opts.repoPath,
       auditDir: opts.auditDir,
       skillDirs: opts.skills.map((s) => s.dirPath),
+      skillMounts,
       hideNotesDir: opts.hideNotesDir,
       allowedNoteAgentId: opts.allowedNoteAgentId,
       targetClaimId: effectiveClaimId,
@@ -275,33 +282,77 @@ export function createPiAgentSessionFactory(deps: {
     const baseFind = createFindToolDefinition(workingCwd, { operations: flintOps.find });
     const baseBash = createBashToolDefinition(workingCwd, { operations: flintOps.bash });
 
+    const useVirtualDisplay =
+      opts.sandboxMode === "docker" ||
+      !staticSandbox ||
+      (await staticSandbox.resolveBackend().catch(() => "bwrap" as const)) !== "unsafe-host";
+
+    const sanitizeToolOutput = <T extends { content?: Array<{ type: string; text?: string }> }>(res: T): T => {
+      if (!useVirtualDisplay || !res || !Array.isArray(res.content)) return res;
+      return {
+        ...res,
+        content: res.content.map((block) =>
+          block && typeof block.text === "string"
+            ? { ...block, text: flintOps.toVirtualDisplay(block.text) }
+            : block,
+        ),
+      };
+    };
+
+    const runWithVirtualErrors = async <T extends { content?: Array<{ type: string; text?: string }> }>(
+      fn: () => Promise<T>,
+    ): Promise<T> => {
+      try {
+        return sanitizeToolOutput(await fn());
+      } catch (err) {
+        if (!useVirtualDisplay) throw err;
+        if (err instanceof Error) {
+          throw new Error(flintOps.toVirtualDisplay(err.message));
+        }
+        throw new Error(flintOps.toVirtualDisplay(String(err)));
+      }
+    };
+
     const safeRead: typeof baseRead = {
       ...baseRead,
       async execute(toolCallId, params, signal, onUpdate, ctx) {
-        const mapped = params.path ? { ...params, path: flintOps.resolveVirtualPath(params.path) } : params;
-        return baseRead.execute(toolCallId, mapped, signal, onUpdate, ctx);
+        return runWithVirtualErrors(() => {
+          const mapped = params.path ? { ...params, path: flintOps.resolveVirtualPath(params.path) } : params;
+          return baseRead.execute(toolCallId, mapped, signal, onUpdate, ctx);
+        });
       },
     };
 
     const safeGrep: typeof baseGrep = {
       ...baseGrep,
       async execute(toolCallId, params, signal, onUpdate, ctx) {
-        const requested = params.path ? params.path : workingCwd;
-        const resolved = await flintOps.assertSearchRootSafe(requested);
-        return baseGrep.execute(toolCallId, { ...params, path: resolved }, signal, onUpdate, ctx);
+        return runWithVirtualErrors(async () => {
+          const requested = params.path ? params.path : workingCwd;
+          const resolved = await flintOps.assertSearchRootSafe(requested);
+          return baseGrep.execute(toolCallId, { ...params, path: resolved }, signal, onUpdate, ctx);
+        });
       },
     };
 
     const safeFind: typeof baseFind = {
       ...baseFind,
       async execute(toolCallId, params, signal, onUpdate, ctx) {
-        const requested = params.path ? params.path : workingCwd;
-        const resolved = await flintOps.assertSearchRootSafe(requested);
-        return baseFind.execute(toolCallId, { ...params, path: resolved }, signal, onUpdate, ctx);
+        return runWithVirtualErrors(async () => {
+          const requested = params.path ? params.path : workingCwd;
+          const resolved = await flintOps.assertSearchRootSafe(requested);
+          return baseFind.execute(toolCallId, { ...params, path: resolved }, signal, onUpdate, ctx);
+        });
       },
     };
 
-    const piNativeTools: ToolDefinition<any, any>[] = [safeRead, safeGrep, safeFind, baseBash];
+    const safeBash: typeof baseBash = {
+      ...baseBash,
+      async execute(toolCallId, params, signal, onUpdate, ctx) {
+        return runWithVirtualErrors(() => baseBash.execute(toolCallId, params, signal, onUpdate, ctx));
+      },
+    };
+
+    const piNativeTools: ToolDefinition<any, any>[] = [safeRead, safeGrep, safeFind, safeBash];
 
     const canWriteAnywhere =
       opts.allowFactWrite ||
@@ -317,15 +368,19 @@ export function createPiAgentSessionFactory(deps: {
       const safeWrite: typeof baseWrite = {
         ...baseWrite,
         async execute(toolCallId, params, signal, onUpdate, ctx) {
-          const mapped = params.path ? { ...params, path: flintOps.resolveVirtualPath(params.path) } : params;
-          return baseWrite.execute(toolCallId, mapped, signal, onUpdate, ctx);
+          return runWithVirtualErrors(() => {
+            const mapped = params.path ? { ...params, path: flintOps.resolveVirtualPath(params.path) } : params;
+            return baseWrite.execute(toolCallId, mapped, signal, onUpdate, ctx);
+          });
         },
       };
       const safeEdit: typeof baseEdit = {
         ...baseEdit,
         async execute(toolCallId, params, signal, onUpdate, ctx) {
-          const mapped = params.path ? { ...params, path: flintOps.resolveVirtualPath(params.path) } : params;
-          return baseEdit.execute(toolCallId, mapped, signal, onUpdate, ctx);
+          return runWithVirtualErrors(() => {
+            const mapped = params.path ? { ...params, path: flintOps.resolveVirtualPath(params.path) } : params;
+            return baseEdit.execute(toolCallId, mapped, signal, onUpdate, ctx);
+          });
         },
       };
       piNativeTools.push(safeWrite, safeEdit);
