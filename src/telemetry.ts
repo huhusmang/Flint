@@ -23,6 +23,9 @@ const IGNORED_DIRS = new Set([
   ".vscode",
 ]);
 
+/** Max directory nesting depth reported when drilling into partially-touched subtrees (e.g. a/b/c/). */
+const MAX_REPORT_DEPTH = 3;
+
 export interface TelemetryTrackerOptions {
   repoPath: string;
   budgetUsd: number;
@@ -40,10 +43,20 @@ interface AgentUsageTotals {
   hasUnpriced: boolean;
 }
 
+interface DirCoverageNode {
+  relDir: string;
+  depth: number;
+  directFiles: number;
+  totalFiles: number;
+  touchedFiles: number;
+  children: Map<string, DirCoverageNode>;
+}
+
 /**
  * Lightweight, zero-AST-scaffolding telemetry tracker:
  * - Tracks touched files via a simple Set<string> fed by FlintReadOperations.
- * - Computes untouched top/second-level source directories so Lead spots coverage blind spots.
+ * - Maintains an honest recursive directory coverage tree (never hides partially-touched deep subtrees
+ *   behind a depth<2 cutoff, never applies hardcoded business/docs blacklists, never regex-parses bash).
  * - Produces the compact 3-line [Telemetry]/[Coverage]/[Board] block injected at message tail.
  */
 export class TelemetryTracker implements ITelemetryTracker {
@@ -53,10 +66,17 @@ export class TelemetryTracker implements ITelemetryTracker {
   private readonly startedAtMs: number;
   private readonly initialCostUsd: number;
 
-  private readonly candidateDirs = new Set<string>();
+  private readonly rootDirNode: DirCoverageNode = {
+    relDir: "",
+    depth: 0,
+    directFiles: 0,
+    totalFiles: 0,
+    touchedFiles: 0,
+    children: new Map(),
+  };
+  private readonly scannedFiles = new Set<string>();
   private totalSourceFiles = 0;
   private readonly touchedFiles = new Set<string>();
-  private readonly touchedDirs = new Set<string>();
   private readonly perAgent = new Map<string, AgentUsageTotals>();
 
   constructor(opts: TelemetryTrackerOptions) {
@@ -73,37 +93,49 @@ export class TelemetryTracker implements ITelemetryTracker {
   private scanRepoStructure(): void {
     if (!fs.existsSync(this.repoReal)) return;
 
-    const walk = (dir: string, depth: number): void => {
+    const walk = (absDir: string, node: DirCoverageNode): number => {
       let entries: fs.Dirent[];
       try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
+        entries = fs.readdirSync(absDir, { withFileTypes: true });
       } catch {
-        return;
+        return 0;
       }
 
-      let hasDirectFiles = false;
+      let direct = 0;
+      let subtreeTotal = 0;
+
       for (const entry of entries) {
         if (entry.name.startsWith(".") && entry.name !== ".github") continue;
         if (entry.isDirectory()) {
           if (IGNORED_DIRS.has(entry.name)) continue;
-          const childAbs = path.join(dir, entry.name);
-          const relDir = path.relative(this.repoReal, childAbs).replace(/\\/g, "/");
-          if (depth < 2) {
-            this.candidateDirs.add(`${relDir}/`);
+          const childAbs = path.join(absDir, entry.name);
+          const relDir = `${path.relative(this.repoReal, childAbs).replace(/\\/g, "/")}/`;
+          const childNode: DirCoverageNode = {
+            relDir,
+            depth: node.depth + 1,
+            directFiles: 0,
+            totalFiles: 0,
+            touchedFiles: 0,
+            children: new Map(),
+          };
+          const childTotal = walk(childAbs, childNode);
+          if (childTotal > 0) {
+            node.children.set(entry.name, childNode);
+            subtreeTotal += childTotal;
           }
-          walk(childAbs, depth + 1);
         } else if (entry.isFile()) {
-          hasDirectFiles = true;
-          this.totalSourceFiles += 1;
+          const relFile = path.relative(this.repoReal, path.join(absDir, entry.name)).replace(/\\/g, "/");
+          this.scannedFiles.add(relFile);
+          direct += 1;
         }
       }
 
-      if (depth === 0 && hasDirectFiles && this.candidateDirs.size === 0) {
-        this.candidateDirs.add("./");
-      }
+      node.directFiles = direct;
+      node.totalFiles = direct + subtreeTotal;
+      return node.totalFiles;
     };
 
-    walk(this.repoReal, 0);
+    this.totalSourceFiles = walk(this.repoReal, this.rootDirNode);
   }
 
   recordFileTouched(absPath: string): void {
@@ -118,24 +150,104 @@ export class TelemetryTracker implements ITelemetryTracker {
 
     const rel = path.relative(this.repoReal, real).replace(/\\/g, "/");
     if (!rel || rel.startsWith("..")) return;
+    if (this.touchedFiles.has(rel)) return;
 
     try {
-      if (fs.statSync(real).isFile()) {
-        this.touchedFiles.add(rel);
-      }
+      if (!fs.statSync(real).isFile()) return;
     } catch {
-      this.touchedFiles.add(rel);
+      // Allow recording synthetic paths in unit tests if scanned
     }
 
+    this.touchedFiles.add(rel);
+
+    // Only increment tree counters for files in the scanned tree so touchedFiles <= totalFiles always holds.
+    if (!this.scannedFiles.has(rel)) return;
+
     const parts = rel.split("/");
-    if (parts.length === 1) {
-      this.touchedDirs.add("./");
-    } else {
-      this.touchedDirs.add(`${parts[0]}/`);
-      if (parts.length >= 3) {
-        this.touchedDirs.add(`${parts[0]}/${parts[1]}/`);
-      }
+    let cur = this.rootDirNode;
+    cur.touchedFiles += 1;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const next = cur.children.get(parts[i]);
+      if (!next) break;
+      next.touchedFiles += 1;
+      cur = next;
     }
+  }
+
+  private collectUntouchedDirs(): string[] {
+    const out: string[] = [];
+    const visit = (node: DirCoverageNode): void => {
+      if (node.totalFiles === 0) return;
+      if (node.depth === 0) {
+        if (node.children.size === 0) {
+          if (node.touchedFiles === 0) out.push("./");
+          return;
+        }
+        const sortedChildren = [...node.children.values()].sort((a, b) => a.relDir.localeCompare(b.relDir));
+        for (const child of sortedChildren) visit(child);
+        return;
+      }
+
+      if (node.touchedFiles === 0) {
+        out.push(node.relDir);
+        return;
+      }
+      if (node.touchedFiles < node.totalFiles && node.depth < MAX_REPORT_DEPTH) {
+        const sortedChildren = [...node.children.values()].sort((a, b) => a.relDir.localeCompare(b.relDir));
+        for (const child of sortedChildren) visit(child);
+      }
+    };
+    visit(this.rootDirNode);
+    return out;
+  }
+
+  getLowCoverageDirs(limit = 12): Array<{ dir: string; touched: number; total: number }> {
+    const entries: Array<{ dir: string; touched: number; total: number }> = [];
+
+    const visit = (node: DirCoverageNode): void => {
+      if (node.totalFiles === 0 || node.touchedFiles >= node.totalFiles) return;
+
+      if (node.depth === 0) {
+        if (node.children.size === 0) {
+          entries.push({ dir: "./", touched: node.touchedFiles, total: node.totalFiles });
+          return;
+        }
+        let childrenTouched = 0;
+        for (const child of node.children.values()) {
+          childrenTouched += child.touchedFiles;
+          visit(child);
+        }
+        const directTouched = Math.max(0, node.touchedFiles - childrenTouched);
+        if (node.directFiles > 0 && directTouched < node.directFiles) {
+          entries.push({ dir: "./", touched: directTouched, total: node.directFiles });
+        }
+        return;
+      }
+
+      if (node.touchedFiles === 0) {
+        entries.push({ dir: node.relDir, touched: 0, total: node.totalFiles });
+        return;
+      }
+
+      if (node.children.size === 0 || node.depth >= MAX_REPORT_DEPTH) {
+        entries.push({ dir: node.relDir, touched: node.touchedFiles, total: node.totalFiles });
+        return;
+      }
+
+      let childrenTouched = 0;
+      for (const child of node.children.values()) {
+        childrenTouched += child.touchedFiles;
+        visit(child);
+      }
+      const directTouched = Math.max(0, node.touchedFiles - childrenTouched);
+      if (node.directFiles > 0 && directTouched < node.directFiles) {
+        entries.push({ dir: node.relDir, touched: directTouched, total: node.directFiles });
+      }
+    };
+
+    visit(this.rootDirNode);
+    entries.sort((a, b) => b.total - b.touched - (a.total - a.touched) || a.dir.localeCompare(b.dir));
+    return limit > 0 ? entries.slice(0, limit) : entries;
   }
 
   recordUsage(agentId: string, usage: TokenUsageDelta): void {
@@ -198,14 +310,8 @@ export class TelemetryTracker implements ITelemetryTracker {
     const elapsedSec = Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000));
     const cacheHitRate = totalInput + totalCacheRead > 0 ? totalCacheRead / (totalInput + totalCacheRead) : 0;
 
-    // Prefer leaf-most untouched directories (if top-level dir is completely untouched, show it without listing every subdir)
-    const allUntouched = [...this.candidateDirs].filter((d) => !this.touchedDirs.has(d)).sort();
-    const untouchedDirs = allUntouched.filter((dir) => {
-      const parts = dir.replace(/\/$/, "").split("/");
-      if (parts.length <= 1) return true;
-      const parent = `${parts[0]}/`;
-      return !allUntouched.includes(parent);
-    });
+    const untouchedDirs = this.collectUntouchedDirs();
+    const lowCoverage = this.getLowCoverageDirs(12);
 
     const claimsSummary = {
       total: input.claims.length,
@@ -236,12 +342,12 @@ export class TelemetryTracker implements ITelemetryTracker {
       this.wallClockSec > 0
         ? `${mins}m${String(secs).padStart(2, "0")}s/${Math.round(this.wallClockSec / 60)}m`
         : `${mins}m${String(secs).padStart(2, "0")}s`;
-    const dirPreview = untouchedDirs.join(", ");
+    const lowCovPreview = lowCoverage.map((d) => `${d.dir}(${d.touched}/${d.total})`).join(", ");
 
     const warnSuffix = input.sameFamilyWarning ? " | WARN: same-family review" : "";
     const formatted = [
       `[Telemetry] cost=${costStr} | elapsed=${elapsedStr} | cache=${Math.round(cacheHitRate * 100)}% | active=${input.activeAgents} queued=${input.queuedAgents}${warnSuffix}`,
-      `[Coverage] touched=${this.touchedFiles.size}/${this.totalSourceFiles} files | untouched_dirs=[${dirPreview}]`,
+      `[Coverage] read_touched=${this.touchedFiles.size}/${this.totalSourceFiles} files | top_low_coverage=[${lowCovPreview}]`,
       `[Board] facts=${input.factsCount} | claims=${claimsSummary.total}(pass=${claimsSummary.passed}, reject=${claimsSummary.rejected}, need_ev=${claimsSummary.needEvidence}, pending=${claimsSummary.pending}) | verified=${verifiedSummary.confirmed + verifiedSummary.refuted + verifiedSummary.envBlocked}(confirmed=${verifiedSummary.confirmed}, refuted=${verifiedSummary.refuted}, env_blocked=${verifiedSummary.envBlocked})`,
     ].join("\n");
 

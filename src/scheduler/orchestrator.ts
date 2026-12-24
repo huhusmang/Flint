@@ -192,6 +192,8 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   private globalBudgetSoftWarned = false;
   private globalBudgetHardHit = false;
   private leadHardBudgetWrapUpDone = false;
+  private coverageSelfCheckDone = false;
+  private hasSpawnedInvestigatorThisRun = false;
   private aborted = false;
   private abortReason = "";
   private cachedClaims: ClaimRecord[] = [];
@@ -655,6 +657,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     this.childCounter += 1;
     const prefix = params.role === "investigator" ? "inv" : params.role === "adversary" ? "adv" : "ver";
     const agentId = `${prefix}-${this.childCounter}`;
+    if (params.role === "investigator") {
+      this.hasSpawnedInvestigatorThisRun = true;
+    }
 
     const childBudgetLimit =
       this.deps.config.budgetUsd > 0 && this.deps.config.childBudgetShare > 0
@@ -926,15 +931,42 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       sections.push(bounds.join("\n"));
     }
 
+    const recommendedSet = new Set<string>();
     if (record.factPaths && record.factPaths.length > 0) {
+      for (const p of record.factPaths) {
+        recommendedSet.add(p.replace(/^\/+/, "").replace(/^audit\//, ""));
+      }
       sections.push(`## Recommended Facts to Read First\n${record.factPaths.map((p) => `- ${p}`).join("\n")}`);
-    } else if (record.challengeMode) {
-      const allFacts = await this.deps.blackboard.listFacts(false).catch(() => []);
-      const activeFacts = allFacts.filter((f) => f.status !== "superseded");
-      if (activeFacts.length > 0) {
+    }
+
+    // Progressive disclosure: inject ONLY a compact 1-line-per-fact title index of active facts
+    // (never the full body!) with role-appropriate trust boundaries so every role sees the shared
+    // Attack Surface Map and subsystem overlays on demand without bloating initial context.
+    const allFacts = await this.deps.blackboard.listFacts(false).catch(() => []);
+    const activeFacts = allFacts.filter((f) => f.status !== "superseded");
+    const indexedFacts = activeFacts.filter((f) => !recommendedSet.has(f.relPath));
+
+    if (indexedFacts.length > 0) {
+      const factLines = indexedFacts.map((f) => `- ${f.id} (${f.relPath}): ${f.title}`).join("\n");
+      if (record.challengeMode) {
         sections.push(
           `## Active Facts to Challenge Against Raw Source\n` +
-            activeFacts.map((f) => `- ${f.id} (${f.relPath}): ${f.title}`).join("\n"),
+            `Navigation coordinates ONLY — verify every assumption against raw \`file:line\` source code; write a separate correction card or \`SUPERSEDES\` if disproven.\n${factLines}`,
+        );
+      } else if (record.role === "adversary") {
+        sections.push(
+          `## Active Blackboard Facts Index (Navigation Coordinates ONLY)\n` +
+            `Use ONLY to locate global middleware, auth, or config files quickly. NEVER trust prose assertions in \`facts/\` without reading the raw source yourself.\n${factLines}`,
+        );
+      } else if (record.role === "verifier") {
+        sections.push(
+          `## Active Blackboard Facts Index (Read On Demand)\n` +
+            `Read on demand for target service entrypoints, runtime/config/DB layout, or auth setup before building or running your PoC.\n${factLines}`,
+        );
+      } else {
+        sections.push(
+          `## Active Blackboard Facts Index (Read On Demand)\n` +
+            `Reuse verified architecture, auth, and trust-boundary coordinates (e.g. attack surface map) instead of re-mapping from scratch. Add new independent \`facts/F-<slug>.md\` cards for newly discovered subsystem details or local corrections (never overwrite existing facts or \`SUPERSEDES\` a global map over one local detail).\n${factLines}`,
         );
       }
     }
@@ -1995,7 +2027,10 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         const isFinalBudgetTurn = this.globalBudgetHardHit;
 
         try {
-          finalSummary = await withExponentialBackoff(() => this.leadSession!.prompt(nextPrompt));
+          const turnSummary = await withExponentialBackoff(() => this.leadSession!.prompt(nextPrompt));
+          if (turnSummary.trim()) {
+            finalSummary = turnSummary;
+          }
         } catch (err) {
           // P0-9 FIX: If aborted specifically by human `interrupt`, cleanly run the interrupt message next!
           if (this.leadPendingInterruptPrompt && !this.aborted) {
@@ -2072,6 +2107,24 @@ export class AuditOrchestrator implements IAuditOrchestrator {
             nextPrompt = this.drainWakeInbox();
             continue;
           }
+        }
+
+        // One-time, zero-threshold AI-Native coverage & blindspot self-check before finalizing:
+        // gives Lead a single reflective pause to compare its Attack Surface Map, active claims,
+        // and honest low-coverage directories. Lead has full authority to conclude immediately
+        // or dispatch a targeted Wave 2 / Challenger; NEVER repeats more than once.
+        if (
+          !this.aborted &&
+          !this.coverageSelfCheckDone &&
+          this.hasSpawnedInvestigatorThisRun &&
+          !this.globalBudgetSoftWarned &&
+          !this.globalBudgetHardHit &&
+          !this.leadHardBudgetWrapUpDone
+        ) {
+          this.coverageSelfCheckDone = true;
+          this.inspectedInCurrentLeadTurn.clear();
+          nextPrompt = await this.buildCoverageSelfCheckPrompt();
+          continue;
         }
 
         break;
@@ -2189,6 +2242,70 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       this.leadSession = null;
       await this.deps.sandboxRuntime?.cleanup().catch(() => {});
     }
+  }
+
+  private async buildCoverageSelfCheckPrompt(): Promise<string> {
+    await this.refreshBoardCache();
+    const [facts, claims] = await Promise.all([
+      this.deps.blackboard.listFacts(false).catch(() => []),
+      this.deps.blackboard.listClaims(false).catch(() => []),
+    ]);
+    const activeFacts = facts.filter((f) => f.status !== "superseded");
+    const snap = this.getTelemetry();
+    const lowCovDirs = this.deps.telemetry.getLowCoverageDirs?.(12) ?? [];
+
+    const claimCountByAuthor = new Map<string, number>();
+    for (const c of claims) {
+      claimCountByAuthor.set(c.authorId, (claimCountByAuthor.get(c.authorId) ?? 0) + 1);
+    }
+
+    const investigators = [...this.activeChildren.values()]
+      .map((c) => c.record)
+      .filter((r) => r.role === "investigator");
+    const challengerCount = investigators.filter((r) => r.challengeMode).length;
+
+    const lines: string[] = [
+      "## [Final Coverage & Blindspot Self-Check (One-Time)]",
+      "All active child tasks have settled and you are about to finalize the audit. Take ONE brief reflective check before concluding (this check runs at most once; your judgment is final):",
+      "",
+      `### Active Facts (${activeFacts.length})`,
+      ...(activeFacts.length > 0
+        ? activeFacts.map((f) => `- ${f.id} (${f.relPath}): ${f.title}`)
+        : ["- (none recorded)"]),
+      "",
+      `### Completed Investigators (${investigators.length}, challengers=${challengerCount})`,
+      ...(investigators.length > 0
+        ? investigators.map((r) => {
+            const count = claimCountByAuthor.get(r.agentId) ?? 0;
+            return `- ${r.agentId}${r.challengeMode ? " [challenger]" : ""} (${r.status}): ${r.title} — ${count} claim(s)`;
+          })
+        : ["- (none)"]),
+      "",
+      `### Current Claims (${claims.length})`,
+      ...(claims.length > 0
+        ? claims.map(
+            (c) =>
+              `- ${c.id} [${c.severity}|${c.status}${c.duplicateOf ? `->${c.duplicateOf}` : ""}]: ${c.title}`,
+          )
+        : ["- (none)"]),
+      "",
+      "### Honest Read-Tool Directory Coverage Snapshot (note: `bash` reads are not included; judge semantically)",
+      ...(lowCovDirs.length > 0
+        ? lowCovDirs.map((d) => `- \`${d.dir}\`: ${d.touched}/${d.total} files read`)
+        : snap.untouchedDirs.length > 0
+          ? snap.untouchedDirs.slice(0, 12).map((d) => `- \`${d}\`: untouched`)
+          : ["- All scanned directories have been read."]),
+      "",
+      snap.formatted,
+      "",
+      "### Decision",
+      "1. Compare against your Attack Surface Map (in `facts/` / `notes/lead.md`): are there high-value subsystems still unexamined, or **sibling modules** of a surface that already yielded vulnerabilities (e.g. remaining adapters/handlers sharing the same pattern)?",
+      "2. Did any high-risk surface yield 0 claims that merits 1 `challengeMode: true` blindspot challenger?",
+      "3. Are any non-duplicate strong claims still `pending` review?",
+      "- If additional targeted coverage is worthwhile, dispatch your follow-up wave now and end your turn naturally.",
+      "- If remaining unread directories are non-security docs/tests/assets and all material attack surfaces are satisfactorily covered, simply output your concise final audit summary now to conclude immediately.",
+    ];
+    return lines.join("\n");
   }
 
   private drainWakeInbox(): string {

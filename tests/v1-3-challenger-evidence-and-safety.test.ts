@@ -622,4 +622,230 @@ describe("Flint V1.3 Challenger, Fact Supersede, Cancel Guard, Salvage & Evidenc
     expect(report).toContain(`已并入 **${c1.id}**`);
     expect(report).toContain(c2.relPath);
   });
+
+  it("6. Honest deep directory telemetry, progressive role-scoped Active Facts index, and one-time coverage self-check (Wave 2 + no loop)", async () => {
+    // Create a nested multi-subsystem repo mirroring real projects (e.g. AstrBot depth 3)
+    const nestedRepo = path.join(tmpRoot, "nested-repo");
+    const filesToCreate = [
+      "astrbot/dashboard/routes.py",
+      "astrbot/core/config/cfg.py",
+      "astrbot/core/provider/p1.py",
+      "astrbot/core/provider/p2.py",
+      "astrbot/core/platform/qq.py",
+      "astrbot/core/platform/lark.py",
+      "astrbot/core/platform/dingtalk.py",
+      "docs/readme.md",
+    ];
+    for (const rel of filesToCreate) {
+      const abs = path.join(nestedRepo, rel);
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, "# stub\n", "utf8");
+    }
+
+    const telemetry = new TelemetryTracker({ repoPath: nestedRepo, budgetUsd: 0, wallClockMinutes: 0 });
+    // Read cfg.py twice (idempotent check) and qq.py once
+    telemetry.recordFileTouched(path.join(nestedRepo, "astrbot/core/config/cfg.py"));
+    telemetry.recordFileTouched(path.join(nestedRepo, "astrbot/core/config/cfg.py"));
+    telemetry.recordFileTouched(path.join(nestedRepo, "astrbot/core/platform/qq.py"));
+
+    const snap = telemetry.getSnapshot({
+      activeAgents: 0,
+      queuedAgents: 0,
+      factsCount: 1,
+      claims: [],
+      sameFamilyWarning: false,
+    });
+    expect(snap.touchedFilesCount).toBe(2);
+    expect(snap.totalSourceFilesCount).toBe(8);
+    // Partially-touched astrbot/core/ MUST drill down to expose untouched astrbot/core/provider/!
+    expect(snap.untouchedDirs).toContain("astrbot/core/provider/");
+    expect(snap.untouchedDirs).toContain("astrbot/dashboard/");
+    expect(snap.untouchedDirs).toContain("docs/");
+    expect(snap.untouchedDirs).not.toContain("astrbot/core/config/");
+
+    const lowCov = telemetry.getLowCoverageDirs(10);
+    expect(lowCov.some((d) => d.dir === "astrbot/core/provider/" && d.touched === 0 && d.total === 2)).toBe(true);
+    expect(lowCov.some((d) => d.dir === "astrbot/core/platform/" && d.touched === 1 && d.total === 3)).toBe(true);
+    expect(lowCov.some((d) => d.dir === "astrbot/core/config/")).toBe(false);
+    expect(snap.formatted).toContain("read_touched=2/8 files");
+    expect(snap.formatted).toContain("astrbot/core/provider/(0/2)");
+
+    // Now test progressive role-scoped Active Facts index + one-time self-check in AuditOrchestrator
+    const runId = "v13-map-selfcheck";
+    const eventBus = new AuditEventBus(auditDir, runId);
+    const store = new BlackboardStore(auditDir, eventBus);
+    await store.init();
+
+    await store.writeFact({
+      authorId: "inv-0",
+      slug: "attack-surface-map",
+      title: "Global Attack Surface & Trust Boundary Map",
+      content: "# Attack Surface Map\nSECRET_BODY_DO_NOT_INLINE\n- Auth: astrbot/dashboard/routes.py:1\n",
+    });
+    const staleFact = await store.writeFact({
+      authorId: "inv-0",
+      slug: "old-assumption",
+      title: "Disproven stale assumption",
+      content: "# Old assumption\n",
+    });
+    await store.supersedeFact({ factId: staleFact.id, supersededBy: "lead", reason: "Disproven" });
+
+    const seenChildPrompts: Record<string, string> = {};
+    const selfCheckPrompts: string[] = [];
+    const leadTools = new Map<string, (params: Record<string, unknown>) => Promise<any>>();
+
+    const sessionFactory: AgentSessionFactory = async (opts) => {
+      const listeners = new Set<(ev: SessionStreamEvent) => void>();
+      if (opts.role === "lead") {
+        for (const t of opts.customTools) {
+          leadTools.set(t.name, (p) => t.execute("lead-tc", p));
+        }
+        let turn = 0;
+        return {
+          agentId: opts.agentId,
+          role: opts.role,
+          modelSpec: opts.model,
+          isStreaming: () => false,
+          async prompt(message) {
+            turn += 1;
+            if (message.includes("[Final Coverage & Blindspot Self-Check (One-Time)]")) {
+              selfCheckPrompts.push(message);
+              // Lead decides to dispatch a Wave 2 challenger on self-check!
+              await leadTools.get("spawn_agent")!({
+                role: "investigator",
+                title: "Wave 2 provider blindspot check",
+                brief: "Check astrbot/core/provider/ blindspot",
+                challengeMode: true,
+              });
+              return "Dispatched Wave 2 challenger after coverage self-check.";
+            }
+            if (turn === 1) {
+              await leadTools.get("spawn_agent")!({
+                role: "investigator",
+                title: "Wave 1 platform audit",
+                brief: "Audit astrbot/core/platform/",
+              });
+              return "Wave 1 dispatched.";
+            }
+            if (message.includes("Child Completed") && message.includes("inv-1")) {
+              await leadTools.get("spawn_agent")!({
+                role: "adversary",
+                claimId: "C-001",
+                brief: "Falsify C-001",
+              });
+              return "Adversary dispatched.";
+            }
+            if (message.includes("Adversary Verdict for C-001")) {
+              await leadTools.get("spawn_agent")!({
+                role: "verifier",
+                claimId: "C-001",
+                brief: "Verify C-001",
+              });
+              return "Verifier dispatched.";
+            }
+            return "Final comprehensive audit summary.";
+          },
+          deliverPrompt: async () => "queued" as const,
+          abort: async () => {},
+          compact: async () => {},
+          subscribe: (l) => {
+            listeners.add(l);
+            return () => listeners.delete(l);
+          },
+          dispose: async () => {},
+        };
+      }
+
+      return {
+        agentId: opts.agentId,
+        role: opts.role,
+        modelSpec: opts.model,
+        isStreaming: () => false,
+        async prompt(message) {
+          seenChildPrompts[opts.agentId] = message;
+          if (opts.agentId === "inv-1") {
+            const cPath = path.join(auditDir, "claims", "C-platform-bug.md");
+            await fs.writeFile(cPath, "# [SEVERITY: high] Platform bug\nAt astrbot/core/platform/qq.py:1\n", "utf8");
+            opts.onBlackboardWrite?.("claim", "claims/C-platform-bug.md");
+            return "Submitted C-001.";
+          }
+          if (opts.role === "adversary") {
+            return "VERDICT: PASS\nCOUNTER_ANCHORS: none\nSUMMARY: Confirmed.";
+          }
+          if (opts.role === "verifier") {
+            return "VERDICT: ENV_BLOCKED\nTIER: L1\nPOC_PATH: none\nPOC_COMMAND: none\nMISSING_DEPS: none\nSELF_CHECK: none\nSUMMARY: Env blocked for test.";
+          }
+          return "Wave 2 challenger done.";
+        },
+        deliverPrompt: async () => "queued" as const,
+        abort: async () => {},
+        compact: async () => {},
+        subscribe: (l) => {
+          listeners.add(l);
+          return () => listeners.delete(l);
+        },
+        dispose: async () => {},
+      };
+    };
+
+    const dummySandboxRuntime = {
+      prepareSnapshot: async () => {
+        throw new Error("not used");
+      },
+      runDeterministicReplay: async () => ({
+        passed: false,
+        exitCode: 1,
+        stdout: "",
+        stderr: "",
+        logPath: "",
+        durationMs: 1,
+      }),
+      cleanup: async () => {},
+    };
+
+    const orchestrator = new AuditOrchestrator({
+      config: makeTestConfig(nestedRepo, auditDir, runId),
+      blackboard: store,
+      eventBus,
+      telemetry,
+      sandboxRuntime: dummySandboxRuntime,
+      sessionFactory,
+      buildSystemPrompt: (o) =>
+        buildRoleSystemPrompt({
+          role: o.role,
+          repoPath: nestedRepo,
+          auditDir,
+          agentId: o.agentId,
+          claimId: o.claimId,
+          isChallenger: o.isChallenger,
+          enableDynamicVerification: true,
+        }),
+      getSkillsForRole: () => [],
+    });
+
+    const result = await orchestrator.start();
+
+    // 1. Every role received the compact active facts index (title/path ONLY, never body, never superseded!)
+    expect(seenChildPrompts["inv-1"]).toContain("Active Blackboard Facts Index (Read On Demand)");
+    expect(seenChildPrompts["inv-1"]).toContain("Global Attack Surface & Trust Boundary Map");
+    expect(seenChildPrompts["inv-1"]).not.toContain("SECRET_BODY_DO_NOT_INLINE");
+    expect(seenChildPrompts["inv-1"]).not.toContain("Disproven stale assumption");
+
+    expect(seenChildPrompts["adv-2"]).toContain("Navigation Coordinates ONLY");
+    expect(seenChildPrompts["adv-2"]).toContain("Global Attack Surface & Trust Boundary Map");
+    expect(seenChildPrompts["adv-2"]).not.toContain("SECRET_BODY_DO_NOT_INLINE");
+
+    expect(seenChildPrompts["ver-3"]).toContain("Active Blackboard Facts Index (Read On Demand)");
+    expect(seenChildPrompts["ver-3"]).toContain("runtime/config/DB layout");
+    expect(seenChildPrompts["ver-3"]).toContain("Global Attack Surface & Trust Boundary Map");
+
+    // 2. Coverage self-check fired EXACTLY ONCE, showed honest deep low-coverage dirs & active map,
+    // allowed Lead to spawn Wave 2 challenger (inv-4), and exited cleanly afterwards without looping!
+    expect(selfCheckPrompts).toHaveLength(1);
+    expect(selfCheckPrompts[0]).toContain("Global Attack Surface & Trust Boundary Map");
+    expect(selfCheckPrompts[0]).toContain("astrbot/core/provider/`: 0/2 files read");
+    expect(selfCheckPrompts[0]).toContain("astrbot/core/platform/`: 1/3 files read");
+    expect(seenChildPrompts["inv-4"]).toContain("Active Facts to Challenge Against Raw Source");
+    expect(result.summary).toBe("Final comprehensive audit summary.");
+  }, 15_000);
 });

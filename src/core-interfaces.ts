@@ -85,6 +85,7 @@ export interface ITelemetryTracker {
   recordUsage(agentId: string, usage: TokenUsageDelta): void;
   getTotalCostUsd(): number;
   getAgentCostUsd(agentId: string): number;
+  getLowCoverageDirs?(limit?: number): Array<{ dir: string; touched: number; total: number }>;
   getSnapshot(input: {
     activeAgents: number;
     queuedAgents: number;
