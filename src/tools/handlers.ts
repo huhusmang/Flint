@@ -37,10 +37,15 @@ export interface LeadToolsContext {
     agentId: string;
     includeRecentEvents?: boolean;
   }) => Promise<Record<string, unknown>>;
-  cancelAgent: (params: { agentId: string; reason: string }) => Promise<{
+  cancelAgent: (params: {
+    agentId: string;
+    reason: string;
+    markEnvBlocked?: boolean;
+  }) => Promise<{
     ok: boolean;
     agentId: string;
     reason: string;
+    envBlockedClaimId?: string;
   }>;
   getClaimsIndex: () => Promise<string>;
 }
@@ -183,22 +188,33 @@ export function createLeadToolHandlers(ctx: LeadToolsContext): SessionToolDefini
     name: "cancel_agent",
     label: "Cancel Child Agent",
     description:
-      "Cancel a queued or running child agent immediately (frees its concurrency slot and terminates sandbox subprocesses).",
+      "Cancel a queued or running child agent immediately (frees its concurrency slot and terminates sandbox subprocesses). " +
+      "When cancelling a stuck `verifier` without respawning it, set `markEnvBlocked: true` to record an honest `ENV_BLOCKED` verdict on its claim.",
     parameters: Type.Object({
       agentId: Type.String({ description: "Child agent ID to cancel." }),
       reason: Type.String({ description: "Clear reason for cancelling (e.g. out of scope per human Steer)." }),
+      markEnvBlocked: Type.Optional(
+        Type.Boolean({
+          description:
+            "Optional (verifier only): set true to record ENV_BLOCKED on the verifier's claim with `reason` when closing verification rather than respawning.",
+        }),
+      ),
     }),
     async execute(_toolCallId, params) {
       const res = await ctx.cancelAgent({
         agentId: String(params.agentId),
         reason: String(params.reason || "Cancelled by Lead"),
+        markEnvBlocked: Boolean(params.markEnvBlocked),
       });
+      const envNote = res.envBlockedClaimId
+        ? ` Recorded ENV_BLOCKED on ${res.envBlockedClaimId}.`
+        : "";
       return {
         content: [
           {
             type: "text",
             text: res.ok
-              ? `Cancelled ${res.agentId} (${res.reason}).`
+              ? `Cancelled ${res.agentId} (${res.reason}).${envNote}`
               : `Agent ${res.agentId} could not be cancelled (not found or already terminal).`,
           },
         ],

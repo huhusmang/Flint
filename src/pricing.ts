@@ -62,6 +62,8 @@ export interface ModelUnitPricing {
   known: boolean;
   source: "user" | "models.dev" | "pi" | "seed" | "unknown";
   tier?: "peak" | "off-peak";
+  contextWindow?: number;
+  maxOutput?: number;
 }
 
 export interface PricingCatalogStatus {
@@ -412,6 +414,8 @@ function applyDeepSeekTodIfNeeded(
       known: true,
       source,
       tier: peak ? "peak" : "off-peak",
+      contextWindow: card.contextWindow,
+      maxOutput: card.maxOutput,
     };
   }
   return {
@@ -422,6 +426,8 @@ function applyDeepSeekTodIfNeeded(
     contextOver200k: card.contextOver200k,
     known: true,
     source,
+    contextWindow: card.contextWindow,
+    maxOutput: card.maxOutput,
   };
 }
 

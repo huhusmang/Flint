@@ -313,7 +313,17 @@ export class BlackboardStore implements IBlackboardStore {
     const normalizedRel = relPath.replace(/\\/g, "/");
     const existing = this.loadFactsIndex();
     const already = existing.find((f) => f.relPath === normalizedRel);
-    if (already) return already;
+    if (already) {
+      // V1.2 FIX: When an agent writes multiple facts in parallel, `listFacts() -> reconcileFacts()`
+      // triggered by the 1st write can pre-index the 2nd on-disk file as `authorId: "unknown"` with no event.
+      // Claim that placeholder cleanly here so author attribution and `fact_written` are never lost!
+      if (already.authorId === "unknown" && authorId && authorId !== "unknown") {
+        already.authorId = authorId;
+        this.saveFactsIndex(existing);
+        this.eventBus?.emit({ type: "fact_written", fact: already });
+      }
+      return already;
+    }
 
     const filePath = this.file(normalizedRel);
     const raw = fs.readFileSync(filePath, "utf8");
@@ -491,7 +501,17 @@ export class BlackboardStore implements IBlackboardStore {
     const claims = this.loadIndex();
 
     const already = claims.find((c) => c.relPath === normalizedRel);
-    if (already) return already;
+    if (already) {
+      if (already.authorId === "unknown" && authorId && authorId !== "unknown") {
+        already.authorId = authorId;
+        if (!already.authorModelFamily && authorModelFamily) {
+          already.authorModelFamily = authorModelFamily;
+        }
+        this.saveIndex(claims);
+        this.eventBus?.emit({ type: "claim_submitted", claim: already });
+      }
+      return already;
+    }
 
     const baseMatch = CLAIM_NAME_RE.exec(path.basename(normalizedRel));
     const targetResubmitId = parsed.resubmitOfClaimId;

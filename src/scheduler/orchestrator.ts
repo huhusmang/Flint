@@ -109,6 +109,7 @@ interface ActiveChildState {
   artifactsWritten: string[];
   wroteClaim: boolean;
   currentTurnText: string;
+  terminalTurnText: string;
   lastAssistantSnippet: string;
   watchdogCooldown: Record<WatchdogAlertReason, { count: number; nextAllowedAtMs: number }>;
 }
@@ -124,13 +125,21 @@ function seedChildCounterFromEvents(eventsFilePath: string): number {
             ? ev.agentId
             : undefined;
       if (!candidate) continue;
-      const m = candidate.match(/^(?:inv|adv|ver|probe)-(\d+)$/);
+      const m = candidate.match(/^(?:inv|adv|ver)-(\d+)$/);
       if (m) maxId = Math.max(maxId, Number(m[1]));
     }
   } catch {
     // fresh audit dir without events.jsonl yet
   }
   return maxId;
+}
+
+function extractFlintPhase(lines: string[]): string | undefined {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = lines[i].match(/\[flint\]\s+phase=([a-z0-9_-]+)/i);
+    if (m) return m[1];
+  }
+  return undefined;
 }
 
 /**
@@ -155,6 +164,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   private leadRecord: AgentTaskRecord;
   private readonly activeChildren = new Map<string, ActiveChildState>();
   private childCounter: number;
+  private probeCounter = 0;
 
   private readonly wakeInbox: WakeSignalItem[] = [];
   private wakeResolver: (() => void) | null = null;
@@ -657,6 +667,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       artifactsWritten: [],
       wroteClaim: false,
       currentTurnText: "",
+      terminalTurnText: "",
       lastAssistantSnippet: "",
       watchdogCooldown: {
         failure_loop: { count: 0, nextAllowedAtMs: 0 },
@@ -750,6 +761,8 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         if (kind === "claim") {
           child.wroteClaim = true;
         }
+        // Any blackboard write is a tool action; prose emitted earlier was mid-loop narration, not final delivery
+        child.terminalTurnText = "";
         child.lastActivityAtMs = Date.now();
         this.resetChildWatchdogCooldown(child);
         this.recordAction(record, kind === "verified" ? "status" : kind, `wrote ${normalized}`);
@@ -821,7 +834,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         await this.indexWrittenArtifacts(record.agentId, record.family, batch);
       }
 
-      const resolvedFinalText = finalText.trim() || child.lastAssistantSnippet.trim();
+      const resolvedFinalText = finalText.trim() || child.terminalTurnText.trim();
 
       if (record.role === "adversary" && record.claimId) {
         return await this.finalizeAdversaryOutput(child, resolvedFinalText);
@@ -830,7 +843,10 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         return await this.finalizeVerifierOutput(record, resolvedFinalText);
       }
 
-      return resolvedFinalText || `Completed ${record.role} task.`;
+      if (resolvedFinalText) return resolvedFinalText;
+      return child.artifactsWritten.length > 0
+        ? `Completed ${record.role} task without a final text summary (inspect written artifacts: ${child.artifactsWritten.join(", ")}).`
+        : `Completed ${record.role} task without a final text summary.`;
     } finally {
       child.activeTools.clear();
       // ALWAYS wait for real-time indexing to finish even if the child was cancelled/aborted!
@@ -1007,8 +1023,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   ): Promise<string> {
     if (signal.aborted) throw new Error("aborted");
 
-    this.childCounter += 1;
-    const probeId = `probe-${this.childCounter}`;
+    parentChild.terminalTurnText = "";
+    this.probeCounter += 1;
+    const probeId = `probe-${this.probeCounter}`;
     const invModel = this.deps.config.roles.investigator.model;
 
     const session = await this.deps.sessionFactory({
@@ -1134,6 +1151,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       case "text_delta":
         if (child) {
           child.currentTurnText += ev.delta;
+          child.terminalTurnText += ev.delta;
           if (child.currentTurnText.trim().length > 0) {
             child.lastAssistantSnippet = child.currentTurnText.trim().slice(-2000);
           }
@@ -1145,6 +1163,8 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         break;
       case "tool_start": {
         if (child) {
+          // Prose streamed before a tool call is mid-loop narration, never final delivery
+          child.terminalTurnText = "";
           const callKey = ev.toolCallId || `${ev.toolName}#${++child.toolFallbackSeq}`;
           child.activeTools.set(callKey, {
             toolCallId: callKey,
@@ -1286,10 +1306,13 @@ export class AuditOrchestrator implements IAuditOrchestrator {
 
       const elapsedSec = Math.max(0, Math.round((nowMs - child.startedAtMs) / 1000));
       const idleSec = Math.max(0, Math.round((nowMs - child.lastActivityAtMs) / 1000));
-      const activeList = [...child.activeTools.values()].map(
-        (t) =>
-          `${t.toolName} (running ${Math.round((nowMs - t.startedAtMs) / 1000)}s, silent ${Math.round((nowMs - t.lastOutputAtMs) / 1000)}s) args=${t.argsPreview.slice(0, 180)}`,
-      );
+      let hasActivePrepare = false;
+      const activeList = [...child.activeTools.values()].map((t) => {
+        if (t.toolName === "sandbox_prepare") hasActivePrepare = true;
+        const phase = extractFlintPhase(t.liveTailLines);
+        const phasePart = phase ? `phase=${phase}, ` : "";
+        return `${t.toolName} (${phasePart}running ${Math.round((nowMs - t.startedAtMs) / 1000)}s, silent ${Math.round((nowMs - t.lastOutputAtMs) / 1000)}s) args=${t.argsPreview.slice(0, 180)}`;
+      });
 
       const lines: string[] = [
         `[WATCHDOG ALERT: ${reason}] ${child.record.agentId} (${child.record.role}${child.record.claimId ? `, claim=${child.record.claimId}` : ""})`,
@@ -1298,6 +1321,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       ];
       if (activeList.length > 0) {
         lines.push(`Active tools:\n${activeList.map((a) => `  - ${a}`).join("\n")}`);
+      }
+      if (hasActivePrepare) {
+        lines.push(
+          `Sandbox fact: aborting an in-progress \`sandbox_prepare\` destroys the uncommitted build container — files printed in its live tail are NOT persisted to any snapshot until \`docker commit\` completes.`,
+        );
       }
       if (liveTail && liveTail.length > 0) {
         lines.push(`Live tool output tail (last ${liveTail.length} lines):\n${liveTail.join("\n")}`);
@@ -1590,12 +1618,52 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     };
   }
 
-  async cancelAgent(agentId: string, reason: string): Promise<boolean> {
+  async cancelAgent(
+    agentId: string,
+    reason: string,
+    opts?: { markEnvBlocked?: boolean },
+  ): Promise<boolean> {
     if (agentId === "lead") {
       await this.abort(reason);
       return true;
     }
-    return this.queue.cancel(agentId, reason);
+    const cancelled = await this.queue.cancel(agentId, reason);
+    if (cancelled && opts?.markEnvBlocked) {
+      await this.recordCancelledVerifierEnvBlocked(agentId, reason);
+    }
+    return cancelled;
+  }
+
+  private async recordCancelledVerifierEnvBlocked(
+    agentId: string,
+    reason: string,
+  ): Promise<string | undefined> {
+    const child = this.activeChildren.get(agentId);
+    if (!child || child.record.role !== "verifier" || !child.record.claimId) return undefined;
+    const claimId = child.record.claimId;
+    const claim = await this.deps.blackboard.getClaim(claimId, false);
+    if (!claim || claim.status === "confirmed" || claim.status === "refuted") return undefined;
+
+    await this.deps.blackboard.recordVerificationResult({
+      claimId,
+      verdict: "ENV_BLOCKED",
+      agentId,
+      model: child.record.model,
+      tier: "L2",
+      summary: `Verification cancelled by Lead: ${reason}`,
+      missingDependencies: [reason],
+      reportMarkdown: [
+        `# Verification Blocked (Cancelled by Lead)`,
+        ``,
+        `- Claim: ${claimId}`,
+        `- Verifier: ${agentId} (${child.record.model})`,
+        `- Reason: ${reason}`,
+        ``,
+        `Static finding remains substantiated; dynamic verification was halted due to environment/build blocker.`,
+      ].join("\n"),
+    });
+    await this.refreshBoardCache();
+    return claimId;
   }
 
   async abort(reason: string): Promise<void> {
@@ -1677,6 +1745,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
             ? [...child.activeTools.values()].map((t) => ({
                 toolCallId: t.toolCallId,
                 toolName: t.toolName,
+                phase: extractFlintPhase(t.liveTailLines),
                 argsPreview: t.argsPreview,
                 runningForSec: Math.max(0, Math.round((now - t.startedAtMs) / 1000)),
                 silentForSec: Math.max(0, Math.round((now - t.lastOutputAtMs) / 1000)),
@@ -1693,11 +1762,20 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           recentActions: includeRecentEvents ? rec.recentActions : undefined,
         };
       },
-      cancelAgent: async ({ agentId, reason }) => ({
-        ok: await this.cancelAgent(agentId, reason),
-        agentId,
-        reason,
-      }),
+      cancelAgent: async ({ agentId, reason, markEnvBlocked }) => {
+        const ok = await this.cancelAgent(agentId, reason, { markEnvBlocked });
+        let envBlockedClaimId: string | undefined;
+        if (ok && markEnvBlocked) {
+          const child = this.activeChildren.get(agentId);
+          if (child?.record.role === "verifier" && child.record.claimId) {
+            const claim = await this.deps.blackboard.getClaim(child.record.claimId, false);
+            if (claim?.status === "env_blocked") {
+              envBlockedClaimId = claim.id;
+            }
+          }
+        }
+        return { ok, agentId, reason, envBlockedClaimId };
+      },
       getClaimsIndex: () => this.deps.blackboard.getClaimsTitleIndex(),
     });
 

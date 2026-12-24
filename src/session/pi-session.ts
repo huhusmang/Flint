@@ -75,6 +75,39 @@ function extractMessageText(message: any): string {
   return "";
 }
 
+function hasAssistantToolCalls(message: any): boolean {
+  if (!message || !Array.isArray(message.content)) return false;
+  return message.content.some((c: any) => c?.type === "toolCall");
+}
+
+/**
+ * Pure delivery resolution helper (exported for deterministic regression tests):
+ * Separates immutable terminal assistant prose from mid-loop tool-calling narration,
+ * so `agent_end` compaction/overflow mutations on `session.messages` NEVER erase
+ * a completed subagent's final summary or hoist an earlier narration turn instead.
+ */
+export function resolveTerminalAssistantDelivery(input: {
+  frozenTerminalText: string;
+  lastRecentAssistant?: any;
+  currentStreamText: string;
+  currentHadToolCall: boolean;
+}): string {
+  const frozen = input.frozenTerminalText.trim();
+  if (frozen) return frozen;
+
+  if (input.lastRecentAssistant && !hasAssistantToolCalls(input.lastRecentAssistant)) {
+    const extracted = extractMessageText(input.lastRecentAssistant).trim();
+    if (extracted) return extracted;
+  }
+
+  if (!input.currentHadToolCall) {
+    const streamed = input.currentStreamText.trim();
+    if (streamed) return streamed;
+  }
+
+  return "";
+}
+
 function resolvePiModel(registry: ModelRegistry, spec: ModelSpec, apiKey?: string): {
   model: Model<Api>;
   builtinCost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
@@ -82,7 +115,7 @@ function resolvePiModel(registry: ModelRegistry, spec: ModelSpec, apiKey?: strin
   const builtin = registry.find(spec.provider, spec.model);
   const resolvedPricing = resolveModelPricing(spec, builtin?.cost);
   if (builtin && !spec.baseUrl && !spec.api) {
-    // Patch cost on a shallow clone when Flint's catalog/user pricing overrides stale pi-ai defaults
+    // Patch cost and optional window overrides on a shallow clone
     return {
       model: {
         ...builtin,
@@ -92,6 +125,9 @@ function resolvePiModel(registry: ModelRegistry, spec: ModelSpec, apiKey?: strin
           cacheRead: resolvedPricing.cacheRead,
           cacheWrite: resolvedPricing.cacheWrite,
         },
+        contextWindow:
+          spec.contextWindow ?? builtin.contextWindow ?? resolvedPricing.contextWindow ?? 1_000_000,
+        maxTokens: spec.maxTokens ?? builtin.maxTokens ?? resolvedPricing.maxOutput ?? 65536,
       },
       builtinCost: builtin.cost,
     };
@@ -139,8 +175,9 @@ function resolvePiModel(registry: ModelRegistry, spec: ModelSpec, apiKey?: strin
           cacheRead: resolvedPricing.cacheRead,
           cacheWrite: resolvedPricing.cacheWrite,
         },
-        contextWindow: spec.contextWindow ?? builtin?.contextWindow ?? 200000,
-        maxTokens: spec.maxTokens ?? builtin?.maxTokens ?? 65536,
+        contextWindow:
+          spec.contextWindow ?? builtin?.contextWindow ?? resolvedPricing.contextWindow ?? 1_000_000,
+        maxTokens: spec.maxTokens ?? builtin?.maxTokens ?? resolvedPricing.maxOutput ?? 65536,
       },
     ],
   });
@@ -398,7 +435,10 @@ class PiSessionAdapter implements AgentSession {
   private readonly unsubPi: () => void;
   private disposed = false;
   private currentAssistantStreamText = "";
-  private lastNonEmptyStreamText = "";
+  private currentAssistantHadToolCall = false;
+  private lastTerminalAssistantText = "";
+  private lastAssistantStopReason: string | undefined;
+  private lastAssistantErrorMessage: string | undefined;
 
   constructor(
     session: PiAgentSessionImpl,
@@ -423,16 +463,33 @@ class PiSessionAdapter implements AgentSession {
         this.emit({ type: "user_message_started", text: extractMessageText(ev.message) });
       } else if (ev.type === "message_start" && ev.message?.role === "assistant") {
         this.currentAssistantStreamText = "";
+        this.currentAssistantHadToolCall = false;
       } else if (ev.type === "message_update" && ev.assistantMessageEvent) {
         const ame = ev.assistantMessageEvent;
         if (ame.type === "text_delta" && typeof ame.delta === "string") {
           this.currentAssistantStreamText += ame.delta;
-          if (this.currentAssistantStreamText.trim().length > 0) {
-            this.lastNonEmptyStreamText = this.currentAssistantStreamText;
-          }
           this.emit({ type: "text_delta", delta: ame.delta });
         } else if (ame.type === "thinking_delta" && typeof ame.delta === "string") {
           this.emit({ type: "thinking_delta", delta: ame.delta });
+        } else if (
+          ame.type === "toolcall_start" ||
+          ame.type === "toolcall_delta" ||
+          ame.type === "toolcall_end"
+        ) {
+          this.currentAssistantHadToolCall = true;
+        }
+      } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
+        // V1.2 Delivery Invariant: freeze terminal (non-toolCall) assistant text right at `message_end`,
+        // BEFORE `agent_end` auto-compaction or overflow recovery can mutate `session.messages`!
+        const msg = ev.message;
+        const hadTools = this.currentAssistantHadToolCall || hasAssistantToolCalls(msg);
+        this.lastAssistantStopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
+        this.lastAssistantErrorMessage = typeof msg.errorMessage === "string" ? msg.errorMessage : undefined;
+        if (!hadTools && msg.stopReason !== "error" && msg.stopReason !== "aborted") {
+          const frozen = (extractMessageText(msg) || this.currentAssistantStreamText).trim();
+          if (frozen) {
+            this.lastTerminalAssistantText = frozen;
+          }
         }
       } else if (ev.type === "tool_execution_start") {
         this.emit({
@@ -521,41 +578,42 @@ class PiSessionAdapter implements AgentSession {
   async prompt(message: string): Promise<string> {
     const beforeCount = this.session.messages.length;
     this.currentAssistantStreamText = "";
-    this.lastNonEmptyStreamText = "";
+    this.currentAssistantHadToolCall = false;
+    this.lastTerminalAssistantText = "";
+    this.lastAssistantStopReason = undefined;
+    this.lastAssistantErrorMessage = undefined;
     await this.session.prompt(message, { expandPromptTemplates: false });
 
-    // P0-8 FIX: Pi's `prompt()` resolves normally even when the LLM provider returns 401/429/500
-    // or when aborted! Inspect the newest assistant message and throw cleanly on error/aborted.
+    // P0-8 + V1.2 FIX: Inspect both stream-frozen stopReason and newest assistant message in `recent`
+    // so provider errors/aborts still propagate even if Pi sliced the failed message on `agent_end`.
     const recent = this.session.messages.slice(beforeCount);
+    let lastRecentAssistant: any;
     for (let i = recent.length - 1; i >= 0; i--) {
-      const msg = recent[i] as any;
-      if (msg?.role === "assistant") {
-        if (msg.stopReason === "error") {
-          const reason = msg.errorMessage || "LLM provider returned stopReason=error";
-          this.emit({ type: "error", error: reason });
-          throw new Error(reason);
-        }
-        if (msg.stopReason === "aborted") {
-          throw new Error("aborted");
-        }
+      if ((recent[i] as any)?.role === "assistant") {
+        lastRecentAssistant = recent[i];
         break;
       }
     }
 
-    const fromSdk = (this.session.getLastAssistantText() ?? "").trim();
-    if (fromSdk) return fromSdk;
-
-    // Fallback 1: reverse-scan recent assistant messages in case the last message had only tool calls
-    for (let i = recent.length - 1; i >= 0; i--) {
-      const msg = recent[i] as any;
-      if (msg?.role === "assistant") {
-        const extracted = extractMessageText(msg).trim();
-        if (extracted) return extracted;
-      }
+    const effectiveStopReason = this.lastAssistantStopReason ?? lastRecentAssistant?.stopReason;
+    if (effectiveStopReason === "error") {
+      const reason =
+        this.lastAssistantErrorMessage ||
+        lastRecentAssistant?.errorMessage ||
+        "LLM provider returned stopReason=error";
+      this.emit({ type: "error", error: reason });
+      throw new Error(reason);
+    }
+    if (effectiveStopReason === "aborted") {
+      throw new Error("aborted");
     }
 
-    // Fallback 2: recover lossless streamed text accumulated during this turn
-    return this.currentAssistantStreamText.trim() || this.lastNonEmptyStreamText.trim() || "";
+    return resolveTerminalAssistantDelivery({
+      frozenTerminalText: this.lastTerminalAssistantText,
+      lastRecentAssistant,
+      currentStreamText: this.currentAssistantStreamText,
+      currentHadToolCall: this.currentAssistantHadToolCall,
+    });
   }
 
   /**

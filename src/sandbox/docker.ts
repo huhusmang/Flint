@@ -268,14 +268,32 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     const repoReal = await fs.realpath(this.opts.repoPath);
     const logsDir = path.join(this.opts.auditDir, "logs");
     await fs.mkdir(logsDir, { recursive: true });
-    const logPath = path.join(logsDir, `sandbox-prepare-${cacheKey}.log`);
+    const logRelPath = `logs/sandbox-prepare-${cacheKey}.log`;
+    const logFilePath = path.join(logsDir, `sandbox-prepare-${cacheKey}.log`);
 
     const containerName = `flint-prep-${sanitizeDockerTag(this.opts.runId)}-${cacheKey}-${crypto.randomBytes(2).toString("hex")}`;
     const snapshotImage = `flint-snap-${sanitizeDockerTag(this.opts.runId)}:${cacheKey}`;
 
     const chunks: Buffer[] = [];
-    // Build into `/opt/flint` (NEVER shadowed by later `/work` mounts!) and grant a+rX for `--user uid:gid`.
-    const wrappedSetup = `mkdir -p /opt/flint && cd /opt/flint && (\n${setupScript}\n) && chmod -R a+rX /opt/flint`;
+    // V1.2 FIX:
+    // 1. NEVER place `(${setupScript})` on the LHS of `&&`, which silently disables `set -e` per POSIX/Bash!
+    // 2. NEVER run `chmod -R` over `/opt/flint`, which triggers 50,000+ overlay2 file copy-ups when layering
+    //    on top of an existing `flint-snap-*` image. Use `umask 022` + targeted `find` on ONLY files/dirs
+    //    that actually lack world-read/traverse bits (0 copy-ups for already-readable lower-layer files).
+    // 3. Emit explicit `[flint] phase=...` markers so Watchdog & Lead know the exact stage.
+    const wrappedSetup = [
+      "umask 022",
+      "mkdir -p /opt/flint && cd /opt/flint",
+      'printf "[flint] phase=setup running setupScript...\\n"',
+      "(",
+      setupScript,
+      ")",
+      "__flint_rc=$?",
+      'if [ "$__flint_rc" -ne 0 ]; then exit "$__flint_rc"; fi',
+      'printf "[flint] phase=post_setup fixing non-world-readable permissions under /opt/flint...\\n"',
+      'find /opt/flint -xdev \\( -type d ! -perm -0005 -exec chmod a+rx {} + \\) -o \\( -type f -perm -0100 ! -perm -0005 -exec chmod a+rx {} + \\) -o \\( -type f ! -perm -0004 -exec chmod a+r {} + \\) 2>/dev/null || true',
+      'printf "[flint] phase=post_setup done\\n"',
+    ].join("\n");
     const runArgs = [
       "run",
       "--name",
@@ -306,17 +324,19 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       });
 
       const fullLog = Buffer.concat(chunks).toString("utf8");
-      await fs.writeFile(logPath, fullLog, "utf8");
+      await fs.writeFile(logFilePath, fullLog, "utf8");
 
       if (exitCode !== 0) {
         await execFileAsync("docker", ["rm", "-f", containerName], { timeout: 15000 }).catch(() => {});
         const exitDesc = exitSignal ? `signal ${exitSignal}` : `code ${exitCode}`;
         throw new Error(
-          `sandbox_prepare exited with ${exitDesc}. Full build log saved to ${logPath}.\nTail:\n${fullLog.slice(-4000)}`,
+          `sandbox_prepare exited with ${exitDesc} (audit log: ${logRelPath}).\nTail:\n${fullLog.slice(-4000)}`,
         );
       }
 
-      input.onOutput?.(`[flint] setup finished in ${Math.round((Date.now() - startMs) / 1000)}s; committing snapshot ${snapshotImage}...\n`);
+      input.onOutput?.(
+        `[flint] phase=docker_commit committing snapshot ${snapshotImage} (setup took ${Math.round((Date.now() - startMs) / 1000)}s)...\n`,
+      );
 
       const commitStdout: Buffer[] = [];
       const commitStderr: Buffer[] = [];
@@ -333,10 +353,14 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         const cErr = Buffer.concat(commitStderr).toString("utf8").trim();
         const detail = [cErr, cOut].filter(Boolean).join("\n") || "(no docker commit stderr)";
         await fs
-          .appendFile(logPath, `\n\n--- docker commit failed (exit=${commitRes.exitCode}, signal=${commitRes.signal ?? "none"}) ---\n${detail}\n`, "utf8")
+          .appendFile(
+            logFilePath,
+            `\n\n--- docker commit failed (exit=${commitRes.exitCode}, signal=${commitRes.signal ?? "none"}) ---\n${detail}\n`,
+            "utf8",
+          )
           .catch(() => {});
         throw new Error(
-          `docker commit failed (${commitRes.signal ? `signal ${commitRes.signal}` : `exit ${commitRes.exitCode}`}) for ${snapshotImage}: ${detail.slice(-2000)}\nFull build log: ${logPath}`,
+          `docker commit failed (${commitRes.signal ? `signal ${commitRes.signal}` : `exit ${commitRes.exitCode}`}) for ${snapshotImage}: ${detail.slice(-2000)} (audit log: ${logRelPath})`,
         );
       }
 
@@ -358,7 +382,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         snapshotImage,
         baseImage,
         useInternalNetwork: Boolean(input.useInternalNetwork),
-        logPath,
+        logPath: logRelPath,
         cached: false,
         claimId: input.claimId,
         durationSec: Math.max(1, Math.round((Date.now() - startMs) / 1000)),
@@ -423,6 +447,12 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       "--pids-limit=512",
       "-e",
       "HOME=/work",
+      "-e",
+      "XDG_CACHE_HOME=/work/.cache",
+      "-e",
+      "GOCACHE=/work/.cache/go-build",
+      "-e",
+      "TMPDIR=/tmp",
       "-v",
       `${repoReal}:/repo:ro`,
       "-v",
@@ -538,6 +568,12 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         "/work:rw,size=2g",
         "-e",
         "HOME=/work",
+        "-e",
+        "XDG_CACHE_HOME=/work/.cache",
+        "-e",
+        "GOCACHE=/work/.cache/go-build",
+        "-e",
+        "TMPDIR=/tmp",
         "-v",
         `${repoReal}:/repo:ro`,
         "-v",
