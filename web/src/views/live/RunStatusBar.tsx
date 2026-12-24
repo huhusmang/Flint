@@ -38,7 +38,13 @@ function Cluster({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-export function RunStatusBar({ detail }: { detail: RunDetail }) {
+export function RunStatusBar({
+  detail,
+  onOpenSideChat,
+}: {
+  detail: RunDetail;
+  onOpenSideChat?: () => void;
+}) {
   const { state, actions } = useApp();
   const [confirmAbort, setConfirmAbort] = useState(false);
   const [aborting, setAborting] = useState(false);
@@ -253,9 +259,11 @@ export function RunStatusBar({ detail }: { detail: RunDetail }) {
           <Button
             size="sm"
             icon={<MessageSquare className="size-3.5" />}
-            onClick={() => actions.openChat({ runId: summary.runId })}
+            onClick={() =>
+              onOpenSideChat ? onOpenSideChat() : actions.openChat({ runId: summary.runId })
+            }
           >
-            对话分析
+            {onOpenSideChat ? "侧边追问" : "对话分析"}
           </Button>
         </div>
       </div>

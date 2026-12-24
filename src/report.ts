@@ -149,14 +149,20 @@ export function generateAuditReport(input: GenerateReportInput): string {
           `- **动态验证官裁决**：\`${c.verification.verdict}\` [${c.verification.tier}] — ${c.verification.summary}`,
         );
         if (c.verification.pocPath) {
-          lines.push(`- **PoC 脚本**：\`${c.verification.pocPath}\``);
+          const hashPart = c.verification.pocSha256
+            ? `（SHA-256: \`${c.verification.pocSha256}\`${c.verification.pocBytes ? `, ${c.verification.pocBytes} B` : ""}）`
+            : "";
+          lines.push(`- **PoC 脚本**：\`${c.verification.pocPath}\`${hashPart}`);
         }
         if (c.verification.pocCommand) {
           lines.push(`- **一键复现命令**：\`${c.verification.pocCommand}\``);
         }
         if (c.verification.replayPassed !== undefined) {
+          const logHashPart = c.verification.replayLogSha256
+            ? `，日志 SHA-256: \`${c.verification.replayLogSha256}\``
+            : "";
           lines.push(
-            `- **Flint 独立断网复跑验真**：${c.verification.replayPassed ? "通过" : "未通过"}（exitCode=${c.verification.replayExitCode ?? "unknown"}，日志 \`${c.verification.replayLogPath ?? ""}\`）`,
+            `- **Flint 独立断网复跑验真**：${c.verification.replayPassed ? "通过" : "未通过"}（exitCode=${c.verification.replayExitCode ?? "unknown"}，日志 \`${c.verification.replayLogPath ?? ""}\`${logHashPart}）`,
           );
         }
         if (c.verification.missingDependencies && c.verification.missingDependencies.length > 0) {
@@ -180,10 +186,21 @@ export function generateAuditReport(input: GenerateReportInput): string {
   if (facts.length === 0) {
     lines.push(`*无记录事实。*`, ``);
   } else {
-    for (const f of facts) {
+    const activeFacts = facts.filter((f) => f.status !== "superseded");
+    const retiredFacts = facts.filter((f) => f.status === "superseded");
+    for (const f of activeFacts) {
       lines.push(
         `- **${f.id}** (\`${f.relPath}\`): ${f.title}${f.anchors.length ? ` — ${f.anchors.map((a) => `\`${a}\``).join(", ")}` : ""}`,
       );
+    }
+    if (retiredFacts.length > 0) {
+      lines.push(``, `<details><summary>已退役 / 被修正事实（${retiredFacts.length} 条）</summary>`, ``);
+      for (const f of retiredFacts) {
+        lines.push(
+          `- ~~**${f.id}**~~ (\`${f.relPath}\`): ${f.title} — 被 \`${f.supersededBy ?? "更新"}\` 替代（${f.supersededReason ?? "已修正"}）`,
+        );
+      }
+      lines.push(``, `</details>`);
     }
     lines.push(``);
   }

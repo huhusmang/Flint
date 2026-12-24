@@ -98,6 +98,10 @@ export interface FactRecord {
   title: string;
   anchors: string[];
   createdAt: string;
+  status?: "active" | "superseded";
+  supersedes?: string[];
+  supersededBy?: string;
+  supersededReason?: string;
   content?: string;
 }
 
@@ -124,9 +128,12 @@ export interface VerificationRecord {
   tier: "L1" | "L2";
   pocPath?: string;
   pocCommand?: string;
+  pocSha256?: string;
+  pocBytes?: number;
   replayExitCode?: number;
   replayPassed?: boolean;
   replayLogPath?: string;
+  replayLogSha256?: string;
   summary: string;
   missingDependencies?: string[];
   selfCheckCommands?: string[];
@@ -190,6 +197,9 @@ export interface AgentTaskRecord {
   family: string;
   claimId?: string;
   factPaths?: string[];
+  challengeMode?: boolean;
+  expectedObservable?: string;
+  stopCondition?: string;
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
@@ -289,10 +299,11 @@ export type FlintEvent =
   | (BaseEvent & { type: "agent_started"; agentId: string; role: RoleName; model: string; family: string })
   | (BaseEvent & { type: "agent_text_delta"; agentId: string; delta: string })
   | (BaseEvent & { type: "agent_thinking_delta"; agentId: string; delta: string })
-  | (BaseEvent & { type: "agent_tool_start"; agentId: string; toolName: string; argsPreview: string })
+  | (BaseEvent & { type: "agent_tool_start"; agentId: string; toolCallId?: string; toolName: string; argsPreview: string })
   | (BaseEvent & {
       type: "agent_tool_end";
       agentId: string;
+      toolCallId?: string;
       toolName: string;
       isError: boolean;
       resultPreview: string;
@@ -345,6 +356,7 @@ export type FlintEvent =
       fallbackToQueue?: boolean;
     })
   | (BaseEvent & { type: "fact_written"; fact: FactRecord })
+  | (BaseEvent & { type: "fact_superseded"; factId: string; supersededBy: string; reason: string })
   | (BaseEvent & { type: "claim_submitted"; claim: ClaimRecord })
   | (BaseEvent & { type: "note_written"; agentId: string; relPath: string })
   | (BaseEvent & { type: "adversary_verdict"; result: AdversaryResult })
@@ -363,6 +375,13 @@ export type FlintEvent =
       ratio: number;
       costUsd: number;
       limitUsd: number;
+    })
+  | (BaseEvent & {
+      type: "watchdog_alert";
+      agentId: string;
+      role: RoleName;
+      reason: "failure_loop" | "tool_stall" | "idle_stall";
+      detail: string;
     })
   | (BaseEvent & { type: "telemetry_updated"; telemetry: TelemetrySnapshot })
   | (BaseEvent & { type: "ask_completed"; claimId: string; entry: AskEntry });
@@ -418,6 +437,10 @@ export interface SandboxPrepareResult {
   useInternalNetwork: boolean;
   logPath: string;
   cached: boolean;
+  claimId?: string;
+  durationSec?: number;
+  sizeLabel?: string;
+  createdAt?: string;
 }
 
 export interface ReplayCheckResult {
@@ -426,5 +449,8 @@ export interface ReplayCheckResult {
   stdout: string;
   stderr: string;
   logPath: string;
+  pocSha256?: string;
+  pocBytes?: number;
+  replayLogSha256?: string;
   durationMs: number;
 }

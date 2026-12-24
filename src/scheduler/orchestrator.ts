@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import type {
   AgentTaskRecord,
   AuditConfig,
@@ -56,6 +58,7 @@ export interface AuditOrchestratorDeps {
     agentId: string;
     claimId?: string;
     isProbe?: boolean;
+    isChallenger?: boolean;
   }) => string;
   getSkillsForRole: (role: RoleName) => SkillInfo[];
   isResume?: boolean;
@@ -134,6 +137,20 @@ function seedChildCounterFromEvents(eventsFilePath: string): number {
   return maxId;
 }
 
+const execFileAsync = promisify(execFile);
+
+async function readRepoGitHead(repoPath: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+      timeout: 2000,
+    });
+    const sha = stdout.trim();
+    return /^[0-9a-f]{7,40}$/i.test(sha) ? sha : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function extractFlintPhase(lines: string[]): string | undefined {
   for (let i = lines.length - 1; i >= 0; i--) {
     const m = lines[i].match(/\[flint\]\s+phase=([a-z0-9_-]+)/i);
@@ -163,6 +180,8 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   private leadSession: AgentSession | null = null;
   private leadRecord: AgentTaskRecord;
   private readonly activeChildren = new Map<string, ActiveChildState>();
+  private readonly inspectedInCurrentLeadTurn = new Set<string>();
+  private leadTurnHasHumanDirective = false;
   private childCounter: number;
   private probeCounter = 0;
 
@@ -290,9 +309,23 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           pricingKnown: record.pricingKnown,
           turns: record.turns,
         });
+        const child = this.activeChildren.get(record.agentId);
+        const wakeLines = [
+          `[Child Failed] ${record.agentId} (${record.role})${record.claimId ? ` [claim=${record.claimId}]` : ""}: ${error}`,
+        ];
+        if (child && child.artifactsWritten.length > 0) {
+          wakeLines.push(`Salvaged artifacts written before failure: ${child.artifactsWritten.join(", ")}`);
+        }
+        if (child?.lastAssistantSnippet) {
+          wakeLines.push(`Last progress note: ${child.lastAssistantSnippet.slice(0, 500)}`);
+        }
+        if (record.recentActions.length > 0) {
+          const last3 = record.recentActions.slice(-3).map((a) => `${a.kind}: ${a.detail.slice(0, 120)}`);
+          wakeLines.push(`Last actions: ${last3.join(" | ")}`);
+        }
         this.pushWake({
           priority: "child",
-          text: `[Child Failed] ${record.agentId} (${record.role})${record.claimId ? ` [claim=${record.claimId}]` : ""}: ${error}`,
+          text: wakeLines.join("\n"),
         });
         this.emitTelemetry(true);
       },
@@ -310,9 +343,19 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           pricingKnown: record.pricingKnown,
           turns: record.turns,
         });
+        const child = this.activeChildren.get(record.agentId);
+        const wakeLines = [
+          `[Child Cancelled] ${record.agentId} (${record.role})${record.claimId ? ` [claim=${record.claimId}]` : ""}: ${reason}`,
+        ];
+        if (child && child.artifactsWritten.length > 0) {
+          wakeLines.push(`Salvaged artifacts written before cancellation: ${child.artifactsWritten.join(", ")}`);
+        }
+        if (child?.lastAssistantSnippet) {
+          wakeLines.push(`Last progress note: ${child.lastAssistantSnippet.slice(0, 500)}`);
+        }
         this.pushWake({
           priority: "child",
-          text: `[Child Cancelled] ${record.agentId} (${record.role}): ${reason}`,
+          text: wakeLines.join("\n"),
         });
         this.emitTelemetry(true);
       },
@@ -634,6 +677,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       family,
       claimId: params.claimId,
       factPaths: params.factPaths,
+      challengeMode: params.role === "investigator" ? Boolean(params.challengeMode) : undefined,
+      expectedObservable: params.expectedObservable?.trim() || undefined,
+      stopCondition: params.stopCondition?.trim() || undefined,
       createdAt: new Date().toISOString(),
       costUsd: 0,
       budgetLimitUsd: childBudgetLimit,
@@ -727,6 +773,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     const hideNotesDir =
       record.role === "adversary" ||
       record.role === "verifier" ||
+      Boolean(record.challengeMode) ||
       this.deps.config.freshRound;
 
     const session = await this.deps.sessionFactory({
@@ -739,6 +786,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         role: record.role,
         agentId: record.agentId,
         claimId: record.claimId,
+        isChallenger: Boolean(record.challengeMode),
       }),
       skills: this.deps.getSkillsForRole(record.role),
       customTools,
@@ -748,7 +796,10 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       targetClaimId: record.claimId,
       targetClaimRelPath: child.targetClaimRelPath,
       hideNotesDir,
-      allowedNoteAgentId: record.role === "investigator" && !this.deps.config.freshRound ? record.agentId : undefined,
+      allowedNoteAgentId:
+        record.role === "investigator" && !this.deps.config.freshRound && !record.challengeMode
+          ? record.agentId
+          : undefined,
       allowFactWrite: record.role === "investigator",
       allowClaimWrite: record.role === "investigator",
       allowVerifiedWrite: record.role === "adversary" || record.role === "verifier",
@@ -864,8 +915,28 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   private async buildChildInitialPrompt(record: AgentTaskRecord): Promise<string> {
     const sections: string[] = [`## Mission Brief\n${record.brief}`];
 
+    if (record.expectedObservable || record.stopCondition) {
+      const bounds: string[] = ["## Expected Observable & Stop Condition"];
+      if (record.expectedObservable) {
+        bounds.push(`- **Expected Observable**: ${record.expectedObservable}`);
+      }
+      if (record.stopCondition) {
+        bounds.push(`- **Stop Condition**: ${record.stopCondition}`);
+      }
+      sections.push(bounds.join("\n"));
+    }
+
     if (record.factPaths && record.factPaths.length > 0) {
       sections.push(`## Recommended Facts to Read First\n${record.factPaths.map((p) => `- ${p}`).join("\n")}`);
+    } else if (record.challengeMode) {
+      const allFacts = await this.deps.blackboard.listFacts(false).catch(() => []);
+      const activeFacts = allFacts.filter((f) => f.status !== "superseded");
+      if (activeFacts.length > 0) {
+        sections.push(
+          `## Active Facts to Challenge Against Raw Source\n` +
+            activeFacts.map((f) => `- ${f.id} (${f.relPath}): ${f.title}`).join("\n"),
+        );
+      }
     }
 
     if (record.claimId && (record.role === "adversary" || record.role === "verifier")) {
@@ -958,6 +1029,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     let replayExitCode: number | undefined;
     let replayPassed: boolean | undefined;
     let replayLogPath: string | undefined;
+    let pocSha256: string | undefined;
+    let pocBytes: number | undefined;
+    let replayLogSha256: string | undefined;
 
     // P0-2 FIX: Mandatory Deterministic Replay Gate — NEVER allow CONFIRMED without sandboxRuntime + replayPassed === true!
     if (finalVerdict === "CONFIRMED") {
@@ -978,6 +1052,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         replayExitCode = replay.exitCode;
         replayPassed = replay.passed;
         replayLogPath = replay.logPath;
+        pocSha256 = replay.pocSha256;
+        pocBytes = replay.pocBytes;
+        replayLogSha256 = replay.replayLogSha256;
 
         this.deps.eventBus.emit({
           type: "replay_check",
@@ -1002,9 +1079,12 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       tier: parsed.tier,
       pocPath: parsed.pocPath,
       pocCommand: parsed.pocCommand,
+      pocSha256,
+      pocBytes,
       replayExitCode,
       replayPassed,
       replayLogPath,
+      replayLogSha256,
       summary: finalSummary,
       missingDependencies: parsed.missingDependencies,
       selfCheckCommands: parsed.selfCheckCommands,
@@ -1355,6 +1435,8 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         );
       }
 
+      // Watchdog alert already surfaces live progress/tail to Lead for this agent
+      this.inspectedInCurrentLeadTurn.add(child.record.agentId);
       this.deps.eventBus.emit({
         type: "watchdog_alert",
         agentId: child.record.agentId,
@@ -1681,10 +1763,12 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     await this.deps.blackboard.init();
     await this.refreshBoardCache();
 
-    // P1-7 FIX: Strip plaintext apiKeys before saving run-meta.json!
+    // P1-7 + V1.3 FIX: Strip plaintext apiKeys and record current target git HEAD for cross-round drift checks!
+    const repoGitHead = await readRepoGitHead(this.deps.config.repoPath);
     await this.deps.blackboard.saveRunMeta({
       runId: this.runId,
       repoPath: this.deps.config.repoPath,
+      repoGitHead,
       auditDir: this.deps.config.auditDir,
       status: "working",
       startedAt: new Date().toISOString(),
@@ -1720,49 +1804,75 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       });
     }
 
+    const buildInspectSnapshot = (agentId: string, includeRecentEvents?: boolean): Record<string, unknown> => {
+      const rec = this.getAgent(agentId);
+      if (!rec) return { found: false, agentId };
+      const child = this.activeChildren.get(agentId);
+      const now = Date.now();
+      return {
+        found: true,
+        agentId: rec.agentId,
+        role: rec.role,
+        claimId: rec.claimId,
+        challengeMode: rec.challengeMode,
+        status: rec.status,
+        model: rec.model,
+        family: rec.family,
+        costUsd: Number(rec.costUsd.toFixed(4)),
+        turns: rec.turns,
+        contextUsageRatio: rec.contextUsageRatio,
+        elapsedSec: child ? Math.max(0, Math.round((now - child.startedAtMs) / 1000)) : undefined,
+        idleSec: child ? Math.max(0, Math.round((now - child.lastActivityAtMs) / 1000)) : undefined,
+        activeTools: child
+          ? [...child.activeTools.values()].map((t) => ({
+              toolCallId: t.toolCallId,
+              toolName: t.toolName,
+              phase: extractFlintPhase(t.liveTailLines),
+              argsPreview: t.argsPreview,
+              runningForSec: Math.max(0, Math.round((now - t.startedAtMs) / 1000)),
+              silentForSec: Math.max(0, Math.round((now - t.lastOutputAtMs) / 1000)),
+              liveTail: t.liveTailLines.slice(-10),
+            }))
+          : undefined,
+        consecutiveToolErrors: child?.consecutiveToolErrors,
+        consecutivePrepareErrors: child?.consecutivePrepareErrors,
+        recentErrors: child?.recentErrors.slice(-3),
+        artifactsWritten: child?.artifactsWritten,
+        lastAssistantSnippet: child?.lastAssistantSnippet || undefined,
+        summary: rec.summary,
+        error: rec.error,
+        recentActions: includeRecentEvents ? rec.recentActions : undefined,
+      };
+    };
+
     const leadTools = createLeadToolHandlers({
       spawnAgent: (p) => this.spawnChild(p),
       sendAgentPrompt: (p) => this.deliverChildPrompt(p),
       inspectAgent: async ({ agentId, includeRecentEvents }) => {
-        const rec = this.getAgent(agentId);
-        if (!rec) return { found: false, agentId };
-        const child = this.activeChildren.get(agentId);
-        const now = Date.now();
-        return {
-          found: true,
-          agentId: rec.agentId,
-          role: rec.role,
-          claimId: rec.claimId,
-          status: rec.status,
-          model: rec.model,
-          family: rec.family,
-          costUsd: Number(rec.costUsd.toFixed(4)),
-          turns: rec.turns,
-          contextUsageRatio: rec.contextUsageRatio,
-          elapsedSec: child ? Math.max(0, Math.round((now - child.startedAtMs) / 1000)) : undefined,
-          idleSec: child ? Math.max(0, Math.round((now - child.lastActivityAtMs) / 1000)) : undefined,
-          activeTools: child
-            ? [...child.activeTools.values()].map((t) => ({
-                toolCallId: t.toolCallId,
-                toolName: t.toolName,
-                phase: extractFlintPhase(t.liveTailLines),
-                argsPreview: t.argsPreview,
-                runningForSec: Math.max(0, Math.round((now - t.startedAtMs) / 1000)),
-                silentForSec: Math.max(0, Math.round((now - t.lastOutputAtMs) / 1000)),
-                liveTail: t.liveTailLines.slice(-10),
-              }))
-            : undefined,
-          consecutiveToolErrors: child?.consecutiveToolErrors,
-          consecutivePrepareErrors: child?.consecutivePrepareErrors,
-          recentErrors: child?.recentErrors.slice(-3),
-          artifactsWritten: child?.artifactsWritten,
-          lastAssistantSnippet: child?.lastAssistantSnippet || undefined,
-          summary: rec.summary,
-          error: rec.error,
-          recentActions: includeRecentEvents ? rec.recentActions : undefined,
-        };
+        this.inspectedInCurrentLeadTurn.add(agentId);
+        return buildInspectSnapshot(agentId, includeRecentEvents);
       },
-      cancelAgent: async ({ agentId, reason, markEnvBlocked }) => {
+      cancelAgent: async ({ agentId, reason, markEnvBlocked, force }) => {
+        // V1.3 Anti-misfire confirmation (inspired by Muteki drop_step -> peek_step):
+        // Require live inspection before killing a running child unless `force: true`,
+        // already inspected/watchdog-alerted this turn, or acting under highest-priority Human Steer.
+        const targetRec = this.getAgent(agentId);
+        if (
+          targetRec &&
+          targetRec.status === "running" &&
+          !force &&
+          !this.leadTurnHasHumanDirective &&
+          !this.inspectedInCurrentLeadTurn.has(agentId)
+        ) {
+          this.inspectedInCurrentLeadTurn.add(agentId);
+          return {
+            ok: false,
+            agentId,
+            reason,
+            needsConfirmation: true,
+            liveSnapshot: buildInspectSnapshot(agentId, true),
+          };
+        }
         const ok = await this.cancelAgent(agentId, reason, { markEnvBlocked });
         let envBlockedClaimId: string | undefined;
         if (ok && markEnvBlocked) {
@@ -1775,6 +1885,28 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           }
         }
         return { ok, agentId, reason, envBlockedClaimId };
+      },
+      supersedeFact: async ({ factId, reason, supersededBy }) => {
+        try {
+          const updated = await this.deps.blackboard.supersedeFact({
+            factId,
+            supersededBy: supersededBy || "lead",
+            reason,
+          });
+          await this.refreshBoardCache();
+          return {
+            ok: true,
+            factId: updated.id,
+            supersededBy: updated.supersededBy,
+            reason: updated.supersededReason,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            factId,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
       },
       getClaimsIndex: () => this.deps.blackboard.getClaimsTitleIndex(),
     });
@@ -1831,10 +1963,13 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         initialPrompt ||
         (this.deps.isResume && this.deps.resumeBrief
           ? `Resume this security audit cleanly from disk state.\n\n${this.deps.resumeBrief}`
-          : `Begin white-box security audit of repository \`${this.deps.config.repoPath}\`. Map top-level architecture quickly, dispatch concurrent investigators, and follow reactive wakeup discipline.`);
+          : this.deps.resumeBrief
+            ? `Begin white-box security audit of repository \`${this.deps.config.repoPath}\`. Map top-level architecture quickly, dispatch concurrent investigators, and follow reactive wakeup discipline.\n\n${this.deps.resumeBrief}`
+            : `Begin white-box security audit of repository \`${this.deps.config.repoPath}\`. Map top-level architecture quickly, dispatch concurrent investigators, and follow reactive wakeup discipline.`);
 
       while (!this.aborted) {
         this.setLeadState("working");
+        this.leadTurnHasHumanDirective = nextPrompt.includes("[HUMAN ") || nextPrompt.includes("[Re-delivered Human Steer");
         const isFinalBudgetTurn = this.globalBudgetHardHit;
 
         try {
@@ -1885,11 +2020,13 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         if (this.aborted) break;
 
         if (this.wakeInbox.length > 0) {
+          this.inspectedInCurrentLeadTurn.clear();
           nextPrompt = this.drainWakeInbox();
           continue;
         }
 
         if (this.queue.hasUnsettledWork() && !this.leadHardBudgetWrapUpDone) {
+          this.inspectedInCurrentLeadTurn.clear();
           this.setLeadState(
             "waiting_for_children",
             `active=${this.queue.getActiveCount()}, queued=${this.queue.getQueuedCount()}`,

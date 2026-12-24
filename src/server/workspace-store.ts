@@ -33,6 +33,7 @@ import {
   resolveProviderProfiles,
 } from "../config.js";
 import { buildRoleSystemPrompt } from "../roles/contracts.js";
+import { readAgentTraceFromFile } from "../blackboard/events.js";
 import { discoverSkillsFromDirs } from "../roles/skills.js";
 import { extractAnchors } from "../blackboard/store.js";
 import { createPiAgentSessionFactory } from "../session/pi-session.js";
@@ -658,6 +659,8 @@ export class WorkspaceStore {
       thinkingLevel: req.thinkingLevel,
       projectId: req.projectId?.trim() || undefined,
       runId: req.runId?.trim() || undefined,
+      focusAgentId: req.focusAgentId?.trim() || undefined,
+      focusClaimId: req.focusClaimId?.trim() || undefined,
       createdAt: now,
       updatedAt: now,
       messageCount: 0,
@@ -697,6 +700,8 @@ export class WorkspaceStore {
     if (req.thinkingLevel !== undefined) session.thinkingLevel = req.thinkingLevel;
     if (req.projectId !== undefined) session.projectId = req.projectId || undefined;
     if (req.runId !== undefined) session.runId = req.runId || undefined;
+    if (req.focusAgentId !== undefined) session.focusAgentId = req.focusAgentId || undefined;
+    if (req.focusClaimId !== undefined) session.focusClaimId = req.focusClaimId || undefined;
 
     const activeRole: RoleName = session.agentRole ?? "investigator";
     const roleCfg = ctx.config.roles[activeRole];
@@ -771,8 +776,11 @@ export class WorkspaceStore {
     const enabledSkills = (await this.listSkills(ctx.config)).skills.filter((s) => s.enabled);
 
     const buildContextBlock = (): string => {
+      const isSideFocus = Boolean(session.focusAgentId || session.focusClaimId);
       const parts: string[] = [
-        "## 交互式对话模式说明\n你当前在 Flint 交互式工作台以本 Agent 角色直接与安全工程师协作。请使用简洁、直接、准确的中文工程语言回应，所有源码结论必须标明精确的 `file:line` 位置，绝不编造不存在的代码或漏洞。",
+        isSideFocus
+          ? "## 运行侧边追问模式（只读旁路）\n你当前处于 Flint 运行工作台的侧边追问抽屉（只读旁路会话，完全独立于主审计进程，不会干扰或污染总审计官及运行中的子代理）。请基于当前绑定运行、聚焦节点/漏洞的真实轨迹与目标仓源码直接作答，所有代码论断必须标注精确 `file:line`。"
+          : "## 交互式对话模式说明\n你当前在 Flint 交互式工作台以本 Agent 角色直接与安全工程师协作。请使用简洁、直接、准确的中文工程语言回应，所有源码结论必须标明精确的 `file:line` 位置，绝不编造不存在的代码或漏洞。",
       ];
       if (boundProject) {
         parts.push(
@@ -787,12 +795,78 @@ export class WorkspaceStore {
           )
           .join("\n");
         const factsBrief = boundRun.facts
-          .map((f) => `- [${f.id}] ${f.title} (${f.relPath})`)
+          .map(
+            (f) =>
+              `- [${f.id}]${f.status === "superseded" ? " [已退役]" : ""} ${f.title} (${f.relPath})`,
+          )
           .join("\n");
         parts.push(
           `## 当前绑定审计运行 (${boundRun.summary.runId})\n- 状态: ${boundRun.summary.status}\n- 仓库: ${boundRun.summary.repoPath}\n- 统计: 已确认 ${boundRun.summary.confirmedCount} · 环境受限 ${boundRun.summary.envBlockedCount} · 候选 ${boundRun.summary.claimsCount} · 发现 ${boundRun.summary.factsCount}\n\n### 候选与确认漏洞\n${claimsBrief || "无"}\n\n### 关键发现\n${factsBrief || "无"}`,
         );
-        if (boundRun.reportMarkdown) {
+
+        if (session.focusAgentId) {
+          const focusedAgent = boundRun.agents.find((a) => a.agentId === session.focusAgentId);
+          if (focusedAgent) {
+            const agentLines = [
+              `## 当前聚焦执行节点 (${focusedAgent.agentId})`,
+              `- 角色: ${focusedAgent.role} | 状态: ${focusedAgent.status} | 模型: ${focusedAgent.model} (${focusedAgent.family})`,
+              `- 标题: ${focusedAgent.title}`,
+              `- 轮次: ${focusedAgent.turns} | 费用: $${focusedAgent.costUsd.toFixed(4)}`,
+              focusedAgent.claimId ? `- 关联漏洞: ${focusedAgent.claimId}` : "",
+              `- 任务简报:\n${focusedAgent.brief}`,
+              focusedAgent.summary ? `- 节点结语:\n${focusedAgent.summary}` : "",
+              focusedAgent.error ? `- 错误/取消原因: ${focusedAgent.error}` : "",
+            ].filter(Boolean);
+
+            try {
+              const eventsFile = path.join(boundRun.summary.auditDir, "events.jsonl");
+              const trace = readAgentTraceFromFile(eventsFile, focusedAgent.agentId);
+              const recent = trace.slice(-14);
+              if (recent.length > 0) {
+                const traceLines = recent.map((item) => {
+                  if (item.kind === "tool") {
+                    const args = (item.argsPreview || "").replace(/\s+/g, " ").slice(0, 180);
+                    const out = (item.resultPreview || "").replace(/\s+/g, " ").slice(0, 260);
+                    return `- [工具 ${item.toolName}${item.isError ? " ERR" : ""}] args=${args}${out ? ` -> ${out}` : ""}`;
+                  }
+                  if (item.kind === "milestone") {
+                    return `- [里程碑] ${item.title}${item.detail ? `: ${item.detail.slice(0, 220)}` : ""}`;
+                  }
+                  if (item.kind === "text") {
+                    return `- [输出] ${(item.text || "").replace(/\s+/g, " ").slice(0, 280)}`;
+                  }
+                  return `- [思考] ${(item.text || "").replace(/\s+/g, " ").slice(0, 160)}`;
+                });
+                agentLines.push(`\n### 该节点近期真实轨迹（共 ${trace.length} 条，展示末 ${recent.length} 条）\n${traceLines.join("\n")}`);
+              }
+            } catch {
+              // ignore trace read errors
+            }
+            parts.push(agentLines.join("\n"));
+          }
+        }
+
+        if (session.focusClaimId) {
+          const focusedClaim = boundRun.claims.find((c) => c.id === session.focusClaimId);
+          if (focusedClaim) {
+            const claimLines = [
+              `## 当前聚焦漏洞 (${focusedClaim.id} v${focusedClaim.version})`,
+              `- 标题: ${focusedClaim.title}`,
+              `- 严重度: ${focusedClaim.severity} | 状态: ${focusedClaim.status}`,
+              `- 源码锚点: ${focusedClaim.anchors.join(", ") || "无"}`,
+              focusedClaim.adversaryVerdict
+                ? `- 独立复核 (${focusedClaim.adversaryVerdict.verdict} · ${focusedClaim.adversaryVerdict.model}): ${focusedClaim.adversaryVerdict.summary}`
+                : "",
+              focusedClaim.verification
+                ? `- 动态验证 (${focusedClaim.verification.verdict} [${focusedClaim.verification.tier}]): ${focusedClaim.verification.summary}${focusedClaim.verification.pocPath ? ` | PoC: ${focusedClaim.verification.pocPath}` : ""}${focusedClaim.verification.pocSha256 ? ` (SHA-256: ${focusedClaim.verification.pocSha256})` : ""}`
+                : "",
+              focusedClaim.content ? `\n### 漏洞声明原文\n${focusedClaim.content}` : "",
+            ].filter(Boolean);
+            parts.push(claimLines.join("\n"));
+          }
+        }
+
+        if (boundRun.reportMarkdown && !session.focusAgentId && !session.focusClaimId) {
           parts.push(`### 审计报告\n${boundRun.reportMarkdown}`);
         }
       }
@@ -805,9 +879,13 @@ export class WorkspaceStore {
       .map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content}`)
       .join("\n\n");
 
+    const excerptBlock = req.excerpt?.trim()
+      ? `\n\n用户引用的证据/日志片段：\n\`\`\`\n${req.excerpt.trim()}\n\`\`\``
+      : "";
+
     const promptText = historyText
-      ? `以下是此前对话上下文：\n\n${historyText}\n\n---\n\n用户最新问题：\n${content}`
-      : content;
+      ? `以下是此前对话上下文：\n\n${historyText}\n\n---\n\n用户最新问题：\n${content}${excerptBlock}`
+      : `${content}${excerptBlock}`;
 
     let replyText = "";
     let costUsd = 0;
@@ -1042,6 +1120,8 @@ function toChatSummary(detail: ChatSessionDetail): ChatSessionSummary {
     thinkingLevel: detail.thinkingLevel,
     projectId: detail.projectId,
     runId: detail.runId,
+    focusAgentId: detail.focusAgentId,
+    focusClaimId: detail.focusClaimId,
     createdAt: detail.createdAt,
     updatedAt: detail.updatedAt,
     messageCount: detail.messages.length,

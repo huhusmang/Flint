@@ -32,7 +32,13 @@ interface Feedback {
   targetId: string;
 }
 
-export function SteerComposer({ detail }: { detail: RunDetail }) {
+export function SteerComposer({
+  detail,
+  onOpenSideChat,
+}: {
+  detail: RunDetail;
+  onOpenSideChat?: () => void;
+}) {
   const { actions } = useApp();
   const [targetId, setTargetId] = useState<string>("");
   const [behavior, setBehavior] = useState<DeliveryBehavior>("steer");
@@ -99,8 +105,13 @@ export function SteerComposer({ detail }: { detail: RunDetail }) {
         <Button size="sm" loading={resuming} onClick={() => void resume()}>
           继续运行
         </Button>
-        <Button size="sm" onClick={() => actions.openChat({ runId: detail.summary.runId })}>
-          对话分析
+        <Button
+          size="sm"
+          onClick={() =>
+            onOpenSideChat ? onOpenSideChat() : actions.openChat({ runId: detail.summary.runId })
+          }
+        >
+          {onOpenSideChat ? "侧边追问" : "对话分析"}
         </Button>
       </div>
     );

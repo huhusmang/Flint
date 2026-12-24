@@ -169,6 +169,24 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         detail: event.fact.relPath,
         anchors: event.fact.anchors,
       };
+    case "fact_superseded":
+      return {
+        category: "blackboard",
+        icon: FileText,
+        tone: "warn",
+        title: `退役关键发现 · ${event.factId}`,
+        badge: `由 ${event.supersededBy} 替代`,
+        detail: event.reason,
+      };
+    case "watchdog_alert":
+      return {
+        category: "agents",
+        icon: AlertTriangle,
+        tone: "warn",
+        title: `${ROLE_LABELS[event.role]} 状态告警`,
+        agentId: event.agentId,
+        detail: scrubHostPaths(event.detail),
+      };
     case "claim_submitted":
       return {
         category: "blackboard",

@@ -94,6 +94,10 @@ export interface FactRecord {
   title: string;
   anchors: string[];
   createdAt: string;
+  status?: "active" | "superseded";
+  supersedes?: string[];
+  supersededBy?: string;
+  supersededReason?: string;
   content?: string;
 }
 
@@ -120,9 +124,12 @@ export interface VerificationRecord {
   tier: "L1" | "L2";
   pocPath?: string;
   pocCommand?: string;
+  pocSha256?: string;
+  pocBytes?: number;
   replayExitCode?: number;
   replayPassed?: boolean;
   replayLogPath?: string;
+  replayLogSha256?: string;
   summary: string;
   missingDependencies?: string[];
   selfCheckCommands?: string[];
@@ -186,6 +193,9 @@ export interface AgentTaskRecord {
   family: string;
   claimId?: string;
   factPaths?: string[];
+  challengeMode?: boolean;
+  expectedObservable?: string;
+  stopCondition?: string;
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
@@ -317,6 +327,7 @@ export type FlintEvent =
     })
   | (BaseEvent & { type: "prompt_delivered"; targetAgentId: string; behavior: DeliveryBehavior; source: "human" | "lead"; message: string; fallbackToQueue?: boolean })
   | (BaseEvent & { type: "fact_written"; fact: FactRecord })
+  | (BaseEvent & { type: "fact_superseded"; factId: string; supersededBy: string; reason: string })
   | (BaseEvent & { type: "claim_submitted"; claim: ClaimRecord })
   | (BaseEvent & { type: "note_written"; agentId: string; relPath: string })
   | (BaseEvent & { type: "adversary_verdict"; result: AdversaryResult })
@@ -394,5 +405,8 @@ export interface ReplayCheckResult {
   stdout: string;
   stderr: string;
   logPath: string;
+  pocSha256?: string;
+  pocBytes?: number;
+  replayLogSha256?: string;
   durationMs: number;
 }

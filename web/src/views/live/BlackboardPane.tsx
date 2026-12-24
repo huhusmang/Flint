@@ -32,6 +32,8 @@ interface BoardEntry {
   relPath: string | null;
   badge?: string;
   tone?: Tone;
+  retired?: boolean;
+  retiredNotice?: string;
 }
 
 function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
@@ -39,14 +41,27 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
 
   switch (tab) {
     case "facts":
-      return detail.facts.map((fact) => ({
-        key: `fact:${fact.id}`,
-        title: fact.title,
-        subtitle: fact.relPath,
-        relPath: fact.relPath,
-        badge: fact.anchors.length > 0 ? `${fact.anchors.length} 锚点` : undefined,
-        tone: "neutral" as Tone,
-      }));
+      return detail.facts.map((fact) => {
+        const retired = fact.status === "superseded";
+        const retiredNotice = retired
+          ? [
+              fact.supersededBy ? `已由 ${fact.supersededBy} 替代` : "已标记为过时",
+              fact.supersededReason ? fact.supersededReason : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : undefined;
+        return {
+          key: `fact:${fact.id}`,
+          title: fact.title,
+          subtitle: retired && fact.supersededBy ? `${fact.relPath} · 已被 ${fact.supersededBy} 替代` : fact.relPath,
+          relPath: fact.relPath,
+          badge: retired ? "已退役" : fact.anchors.length > 0 ? `${fact.anchors.length} 锚点` : undefined,
+          tone: retired ? ("warn" as Tone) : ("neutral" as Tone),
+          retired,
+          retiredNotice,
+        };
+      });
 
     case "claims":
       return detail.claims.map((claim) => ({
@@ -295,7 +310,12 @@ export function BlackboardPane({ detail }: { detail: RunDetail }) {
                     >
                       <Icon className="mt-0.5 size-3.5 shrink-0 text-faint" />
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[12.5px] text-ink">
+                        <span
+                          className={cx(
+                            "block truncate text-[12.5px]",
+                            entry.retired ? "text-muted line-through" : "text-ink",
+                          )}
+                        >
                           {compactHostPaths(entry.title)}
                         </span>
                         <span className="mt-0.5 block truncate font-mono text-[11px] text-faint">
@@ -329,6 +349,11 @@ export function BlackboardPane({ detail }: { detail: RunDetail }) {
                   <CopyButton value={activeEntry.relPath} label="复制路径" size="xs" />
                 </div>
                 <div className="min-h-0 flex-1 overflow-y-auto">
+                  {activeEntry.retiredNotice ? (
+                    <div className="border-b border-line bg-warn-tint px-6 py-2 text-[12px] text-warn">
+                      {activeEntry.retiredNotice}
+                    </div>
+                  ) : null}
                   <FileViewer runId={detail.summary.runId} relPath={activeEntry.relPath} />
                 </div>
               </>
@@ -362,7 +387,12 @@ export function BlackboardPane({ detail }: { detail: RunDetail }) {
                     >
                       <Icon className="mt-0.5 size-3.5 shrink-0 text-faint" />
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[12.5px] text-ink">
+                        <span
+                          className={cx(
+                            "block truncate text-[12.5px]",
+                            entry.retired ? "text-muted line-through" : "text-ink",
+                          )}
+                        >
                           {compactHostPaths(entry.title)}
                         </span>
                         <span className="mt-0.5 block truncate font-mono text-[11px] text-faint">
@@ -399,6 +429,11 @@ export function BlackboardPane({ detail }: { detail: RunDetail }) {
                     </Pill>
                   ) : null}
                 </div>
+                {activeEntry.retiredNotice ? (
+                  <div className="border-b border-line bg-warn-tint px-5 py-2 text-[12px] text-warn">
+                    {activeEntry.retiredNotice}
+                  </div>
+                ) : null}
                 <FileViewer runId={detail.summary.runId} relPath={activeEntry.relPath} />
               </div>
             ) : null}

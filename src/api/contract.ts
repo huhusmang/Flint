@@ -206,6 +206,8 @@ export interface ChatSessionSummary {
   thinkingLevel?: ThinkingLevel;
   projectId?: string;
   runId?: string;
+  focusAgentId?: string;
+  focusClaimId?: string;
   createdAt: string;
   updatedAt: string;
   messageCount: number;
@@ -222,6 +224,8 @@ export interface CreateChatRequest {
   thinkingLevel?: ThinkingLevel;
   projectId?: string;
   runId?: string;
+  focusAgentId?: string;
+  focusClaimId?: string;
 }
 
 export interface SendChatMessageRequest {
@@ -230,6 +234,9 @@ export interface SendChatMessageRequest {
   thinkingLevel?: ThinkingLevel;
   projectId?: string;
   runId?: string;
+  focusAgentId?: string;
+  focusClaimId?: string;
+  excerpt?: string;
   provider?: string;
   model?: string;
 }
@@ -284,6 +291,7 @@ export interface StartRunResponse {
 export interface RunSummary {
   runId: string;
   repoPath: string;
+  repoGitHead?: string;
   auditDir: string;
   status: LeadWorkState;
   startedAt: string;

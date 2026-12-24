@@ -51,7 +51,8 @@ export interface IAuditEventBus {
 export interface IBlackboardStore {
   readonly auditDir: string;
   init(): Promise<void>;
-  writeFact(input: { authorId: string; slug: string; title: string; content: string; anchors?: string[] }): Promise<FactRecord>;
+  writeFact(input: { authorId: string; slug: string; title: string; content: string; anchors?: string[]; supersedes?: string[] }): Promise<FactRecord>;
+  supersedeFact(input: { factId: string; supersededBy: string; reason: string }): Promise<FactRecord>;
   listFacts(includeContent?: boolean): Promise<FactRecord[]>;
   submitClaim(input: {
     authorId: string;

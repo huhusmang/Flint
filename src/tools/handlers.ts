@@ -10,6 +10,9 @@ export interface SpawnAgentParams {
   factPaths?: string[];
   claimId?: string;
   mode?: "async" | "wait";
+  challengeMode?: boolean;
+  expectedObservable?: string;
+  stopCondition?: string;
 }
 
 export interface LeadToolsContext {
@@ -41,11 +44,25 @@ export interface LeadToolsContext {
     agentId: string;
     reason: string;
     markEnvBlocked?: boolean;
+    force?: boolean;
   }) => Promise<{
     ok: boolean;
     agentId: string;
     reason: string;
     envBlockedClaimId?: string;
+    needsConfirmation?: boolean;
+    liveSnapshot?: Record<string, unknown>;
+  }>;
+  supersedeFact?: (params: {
+    factId: string;
+    reason: string;
+    supersededBy?: string;
+  }) => Promise<{
+    ok: boolean;
+    factId: string;
+    supersededBy?: string;
+    reason?: string;
+    error?: string;
   }>;
   getClaimsIndex: () => Promise<string>;
 }
@@ -88,6 +105,24 @@ export function createLeadToolHandlers(ctx: LeadToolsContext): SessionToolDefini
       mode: Type.Optional(
         Type.Union([Type.Literal("async"), Type.Literal("wait")], {
           description: "Default `async` (recommended). Use `wait` only for single quick synchronous checks.",
+        }),
+      ),
+      challengeMode: Type.Optional(
+        Type.Boolean({
+          description:
+            "Optional (investigator only): enable Blindspot Challenger mode (zero shared history, notes/ hidden) to challenge prior 'safe/no-vuln' facts against raw source code.",
+        }),
+      ),
+      expectedObservable: Type.Optional(
+        Type.String({
+          description:
+            "Optional concise description of the concrete code path, mechanism, or exploit signal this child should establish.",
+        }),
+      ),
+      stopCondition: Type.Optional(
+        Type.String({
+          description:
+            "Optional clear bounded stop condition so the child wraps up cleanly once its focused question is settled.",
         }),
       ),
     }),
@@ -188,7 +223,8 @@ export function createLeadToolHandlers(ctx: LeadToolsContext): SessionToolDefini
     name: "cancel_agent",
     label: "Cancel Child Agent",
     description:
-      "Cancel a queued or running child agent immediately (frees its concurrency slot and terminates sandbox subprocesses). " +
+      "Cancel a queued or running child agent (frees its concurrency slot and terminates sandbox subprocesses). " +
+      "Safety guard: for a running agent not yet inspected in this turn (unless `force: true`), the first call returns its live progress and tool output tail for confirmation; call again to confirm cancellation. " +
       "When cancelling a stuck `verifier` without respawning it, set `markEnvBlocked: true` to record an honest `ENV_BLOCKED` verdict on its claim.",
     parameters: Type.Object({
       agentId: Type.String({ description: "Child agent ID to cancel." }),
@@ -199,13 +235,34 @@ export function createLeadToolHandlers(ctx: LeadToolsContext): SessionToolDefini
             "Optional (verifier only): set true to record ENV_BLOCKED on the verifier's claim with `reason` when closing verification rather than respawning.",
         }),
       ),
+      force: Type.Optional(
+        Type.Boolean({
+          description: "Set true to skip the live-progress confirmation check and cancel immediately.",
+        }),
+      ),
     }),
     async execute(_toolCallId, params) {
       const res = await ctx.cancelAgent({
         agentId: String(params.agentId),
         reason: String(params.reason || "Cancelled by Lead"),
         markEnvBlocked: Boolean(params.markEnvBlocked),
+        force: Boolean(params.force),
       });
+      if (res.needsConfirmation) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                `Confirmation required before cancelling running agent ${res.agentId} (not yet inspected this turn).`,
+                `Review its live progress below; call \`cancel_agent\` again (or pass \`force: true\`) to confirm termination, or let it continue:`,
+                JSON.stringify(res.liveSnapshot ?? {}, null, 2),
+              ].join("\n"),
+            },
+          ],
+          details: res as unknown as Record<string, unknown>,
+        };
+      }
       const envNote = res.envBlockedClaimId
         ? ` Recorded ENV_BLOCKED on ${res.envBlockedClaimId}.`
         : "";
@@ -223,7 +280,45 @@ export function createLeadToolHandlers(ctx: LeadToolsContext): SessionToolDefini
     },
   };
 
-  return [spawnTool, sendPromptTool, inspectTool, cancelTool];
+  const tools: SessionToolDefinition[] = [spawnTool, sendPromptTool, inspectTool, cancelTool];
+
+  if (ctx.supersedeFact) {
+    const supersedeFactFn = ctx.supersedeFact;
+    tools.push({
+      name: "supersede_fact",
+      label: "Supersede Stale Fact",
+      description:
+        "Mark an earlier fact (`F-xxx`) as superseded/retired when subsequent source evidence disproves or narrows it. " +
+        "The original file stays immutable on disk for auditability, while retired facts are excluded from active fact recommendations.",
+      parameters: Type.Object({
+        factId: Type.String({ description: "Fact ID to retire (e.g. `F-003`)." }),
+        reason: Type.String({ description: "Source-grounded reason explaining why the earlier fact is stale or disproven." }),
+        supersededBy: Type.Optional(
+          Type.String({ description: "Optional replacement Fact ID (e.g. `F-009`) or actor label." }),
+        ),
+      }),
+      async execute(_toolCallId, params) {
+        const res = await supersedeFactFn({
+          factId: String(params.factId),
+          reason: String(params.reason || "Disproven by subsequent evidence"),
+          supersededBy: params.supersededBy ? String(params.supersededBy) : undefined,
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: res.ok
+                ? `Superseded ${res.factId} (by ${res.supersededBy ?? "lead"}): ${res.reason ?? ""}`
+                : `Failed to supersede ${res.factId}: ${res.error ?? "unknown error"}`,
+            },
+          ],
+          details: res as unknown as Record<string, unknown>,
+        };
+      },
+    });
+  }
+
+  return tools;
 }
 
 /**

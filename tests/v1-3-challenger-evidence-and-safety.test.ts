@@ -1,0 +1,505 @@
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AuditEventBus } from "../src/blackboard/events.js";
+import { BlackboardStore } from "../src/blackboard/store.js";
+import { buildAuditConfig, createDefaultSavedConfig } from "../src/config.js";
+import { generateAuditReport } from "../src/report.js";
+import { buildRoleSystemPrompt } from "../src/roles/contracts.js";
+import { FlintRunner } from "../src/runner.js";
+import { DockerVerifierRuntime } from "../src/sandbox/docker.js";
+import { detectStaticSandboxBackend } from "../src/sandbox/static.js";
+import { AuditOrchestrator } from "../src/scheduler/orchestrator.js";
+import type { AgentSession, AgentSessionFactory, SessionStreamEvent } from "../src/session/types.js";
+import { TelemetryTracker } from "../src/telemetry.js";
+import type { AuditConfig, FlintEvent } from "../src/types.js";
+
+const execFileAsync = promisify(execFile);
+
+function makeTestConfig(repoDir: string, auditDir: string, runId: string): AuditConfig {
+  return buildAuditConfig(
+    {
+      repoPath: repoDir,
+      auditDir,
+      budgetUsd: 0,
+      wallClockMinutes: 0,
+      maxConcurrentAgents: 4,
+      enableDynamicVerification: true,
+      freshRound: false,
+    },
+    createDefaultSavedConfig(),
+    runId,
+  );
+}
+
+describe("Flint V1.3 Challenger, Fact Supersede, Cancel Guard, Salvage & Evidence Integrity Tests", () => {
+  let tmpRoot: string;
+  let repoDir: string;
+  let auditDir: string;
+
+  beforeEach(async () => {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "flint-v13-"));
+    repoDir = path.join(tmpRoot, "repo");
+    auditDir = path.join(tmpRoot, "audit");
+    await fs.mkdir(path.join(repoDir, "src"), { recursive: true });
+    await fs.writeFile(path.join(repoDir, "src", "auth.ts"), "export function check() { return true; }\n", "utf8");
+  });
+
+  afterEach(async () => {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("1. Fact supersede lifecycle: SUPERSEDES header & supersedeFact() retire stale facts while preserving immutable files, resume separation, and report rendering", async () => {
+    const eventBus = new AuditEventBus(auditDir, "v13-facts");
+    const store = new BlackboardStore(auditDir, eventBus);
+    await store.init();
+
+    const events: FlintEvent[] = [];
+    eventBus.subscribe((ev) => events.push(ev));
+
+    const f1 = await store.writeFact({
+      authorId: "inv-1",
+      slug: "auth-global",
+      title: "Middleware protects all v8 routes",
+      content: "# Middleware protects all v8 routes\n`src/auth.ts:1`\n",
+    });
+    const f2 = await store.writeFact({
+      authorId: "inv-2",
+      slug: "upload-safe",
+      title: "Upload path sanitized",
+      content: "# Upload path sanitized\n`src/auth.ts:1`\n",
+    });
+
+    // External fact write declaring SUPERSEDES: F-001 must automatically retire F-001!
+    const f3Rel = "facts/F-v0-bypass.md";
+    await fs.writeFile(
+      path.join(auditDir, f3Rel),
+      "SUPERSEDES: F-001\n# Legacy v0 routes bypass auth middleware\n`src/auth.ts:1`\n",
+      "utf8",
+    );
+    const f3 = await store.indexExternalFactWrite(f3Rel, "inv-3");
+    expect(f3.supersedes).toEqual(["F-001"]);
+
+    // Direct Lead supersedeFact() retires F-002
+    const retiredF2 = await store.supersedeFact({
+      factId: f2.id,
+      supersededBy: "lead",
+      reason: "Symlink escapes upload root",
+    });
+    expect(retiredF2.status).toBe("superseded");
+    expect(retiredF2.supersededBy).toBe("lead");
+
+    // Original immutable markdown files must remain intact on disk
+    const f1Disk = await fs.readFile(f1.filePath, "utf8");
+    expect(f1Disk).toContain("Middleware protects all v8 routes");
+
+    // Events emitted cleanly
+    const supEvents = events.filter((e) => e.type === "fact_superseded");
+    expect(supEvents).toHaveLength(2);
+
+    // Resume scan separates Active Facts vs Superseded Facts
+    const scan = await store.scanForResume();
+    expect(scan.resumeBrief).toContain("### Active Facts");
+    expect(scan.resumeBrief).toContain(f3.id);
+    expect(scan.resumeBrief).toContain("### Superseded / Retired Facts (2");
+    expect(scan.resumeBrief).toContain("~~F-001~~");
+    expect(scan.resumeBrief).toContain("~~F-002~~");
+
+    // REPORT.md renders active facts and collapsed retired facts cleanly
+    const cfg = makeTestConfig(repoDir, auditDir, "v13-facts");
+    const telemetry = new TelemetryTracker({ repoPath: repoDir, budgetUsd: 0, wallClockMinutes: 0 });
+    const facts = await store.listFacts(false);
+    const report = generateAuditReport({
+      config: cfg,
+      telemetry: telemetry.getSnapshot({
+        activeAgents: 0,
+        queuedAgents: 0,
+        factsCount: facts.length,
+        claims: [],
+        sameFamilyWarning: false,
+      }),
+      facts,
+      claims: [],
+      leadSummary: "Done.",
+    });
+    expect(report).toContain("Legacy v0 routes bypass auth middleware");
+    expect(report).toContain("已退役 / 被修正事实（2 条）");
+    expect(report).toContain("~~**F-001**~~");
+  });
+
+  it("2. Blindspot Challenger hides notes/, injects active-only facts + expectedObservable/stopCondition; cancel_agent requires 2-step confirmation for uninspected running child and salvages artifacts on cancel/fail", async () => {
+    const runId = "v13-orch";
+    const config = makeTestConfig(repoDir, auditDir, runId);
+    const eventBus = new AuditEventBus(auditDir, runId);
+    const store = new BlackboardStore(auditDir, eventBus);
+    await store.init();
+    const telemetry = new TelemetryTracker({ repoPath: repoDir, budgetUsd: 0, wallClockMinutes: 0 });
+
+    const f1 = await store.writeFact({
+      authorId: "inv-seed",
+      slug: "stale-assumption",
+      title: "Old disproven assumption",
+      content: "# Old disproven assumption\n`src/auth.ts:1`\n",
+    });
+    const f2 = await store.writeFact({
+      authorId: "inv-seed",
+      slug: "active-surface",
+      title: "Auth middleware assumed safe",
+      content: "# Auth middleware assumed safe\n`src/auth.ts:1`\n",
+    });
+    await store.supersedeFact({ factId: f1.id, supersededBy: "lead", reason: "Outdated" });
+
+    const leadWakeups: string[] = [];
+    const leadToolsMap = new Map<string, (p: any) => Promise<any>>();
+    let challengerOpts: { hideNotesDir: boolean; allowedNoteAgentId?: string; systemPrompt: string; initialPrompt: string } | null = null;
+    let firstCancelResult: any = null;
+    let secondCancelResult: any = null;
+    let supersedeToolResult: any = null;
+
+    const sessionFactory: AgentSessionFactory = async (opts) => {
+      const listeners = new Set<(ev: SessionStreamEvent) => void>();
+      const emit = (ev: SessionStreamEvent) => {
+        for (const fn of listeners) fn(ev);
+      };
+
+      if (opts.role === "lead") {
+        for (const t of opts.customTools) {
+          leadToolsMap.set(t.name, (p) => t.execute("lead-tc", p));
+        }
+        let turn = 0;
+        return {
+          agentId: opts.agentId,
+          role: opts.role,
+          modelSpec: opts.model,
+          isStreaming: () => false,
+          async prompt(message) {
+            turn += 1;
+            leadWakeups.push(message);
+
+            if (turn === 1) {
+              // 1) Spawn a running investigator that writes a fact then waits
+              await leadToolsMap.get("spawn_agent")!({
+                role: "investigator",
+                brief: "Deep dive auth bypass",
+                expectedObservable: "Unauthenticated route reaching handler",
+                stopCondition: "Stop after confirming or ruling out v0/v8 auth routes",
+              });
+
+              // Wait briefly so inv-1 starts, emits active tool + writes a fact
+              await new Promise((r) => setTimeout(r, 80));
+
+              // 2) First cancel_agent WITHOUT prior inspect_agent or force -> MUST require confirmation & return liveSnapshot!
+              firstCancelResult = await leadToolsMap.get("cancel_agent")!({
+                agentId: "inv-1",
+                reason: "Redirecting scope",
+              });
+
+              // 3) Second cancel_agent in same turn -> confirms and cancels inv-1!
+              secondCancelResult = await leadToolsMap.get("cancel_agent")!({
+                agentId: "inv-1",
+                reason: "Redirecting scope",
+              });
+
+              // 4) Spawn Blindspot Challenger (challengeMode: true) + another investigator that fails after writing an artifact
+              await leadToolsMap.get("spawn_agent")!({
+                role: "investigator",
+                brief: "Challenge auth safety assumption",
+                challengeMode: true,
+                expectedObservable: "Contradiction in auth middleware",
+                stopCondition: "Stop after checking all middleware call sites",
+              });
+
+              // 5) Test Lead's supersede_fact tool
+              supersedeToolResult = await leadToolsMap.get("supersede_fact")!({
+                factId: f2.id,
+                reason: "Superseded after challenger review",
+              });
+
+              return "Turn 1 complete";
+            }
+
+            return "Audit complete";
+          },
+          deliverPrompt: async () => "queued" as const,
+          abort: async () => {},
+          compact: async () => {},
+          subscribe: (l) => {
+            listeners.add(l);
+            return () => listeners.delete(l);
+          },
+          dispose: async () => {},
+        };
+      }
+
+      // inv-1: writes a fact, starts a tool, emits progress, then blocks until cancelled
+      if (opts.agentId === "inv-1") {
+        let aborted = false;
+        return {
+          agentId: opts.agentId,
+          role: opts.role,
+          modelSpec: opts.model,
+          isStreaming: () => true,
+          async prompt() {
+            emit({ type: "text_delta", delta: "Found interesting middleware fallback in src/auth.ts" });
+            emit({ type: "tool_start", toolCallId: "t1", toolName: "bash", argsPreview: '{"command":"rg auth"}' });
+            emit({ type: "tool_output", toolCallId: "t1", toolName: "bash", chunk: "src/auth.ts:1: check()\n" });
+            await fs.writeFile(
+              path.join(auditDir, "facts", "F-partial-inv1.md"),
+              "# Partial auth finding\n`src/auth.ts:1`\n",
+              "utf8",
+            );
+            opts.onBlackboardWrite?.("fact", "facts/F-partial-inv1.md");
+            return await new Promise<string>((_res, rej) => {
+              const iv = setInterval(() => {
+                if (aborted) {
+                  clearInterval(iv);
+                  rej(new Error("aborted"));
+                }
+              }, 15);
+              iv.unref();
+            });
+          },
+          deliverPrompt: async () => "queued" as const,
+          abort: async () => {
+            aborted = true;
+          },
+          compact: async () => {},
+          subscribe: (l) => {
+            listeners.add(l);
+            return () => listeners.delete(l);
+          },
+          dispose: async () => {},
+        };
+      }
+
+      // inv-2: Blindspot Challenger that writes a fact then fails to also test onFailed salvage
+      return {
+        agentId: opts.agentId,
+        role: opts.role,
+        modelSpec: opts.model,
+        isStreaming: () => false,
+        async prompt(initialPrompt) {
+          challengerOpts = {
+            hideNotesDir: opts.hideNotesDir,
+            allowedNoteAgentId: opts.allowedNoteAgentId,
+            systemPrompt: opts.systemPrompt,
+            initialPrompt,
+          };
+          await fs.writeFile(
+            path.join(auditDir, "facts", "F-challenger-salvage.md"),
+            "# Challenger partial lead\n`src/auth.ts:1`\n",
+            "utf8",
+          );
+          opts.onBlackboardWrite?.("fact", "facts/F-challenger-salvage.md");
+          emit({ type: "text_delta", delta: "Challenger spotted missing check before provider 500" });
+          throw new Error("Simulated provider 500");
+        },
+        deliverPrompt: async () => "queued" as const,
+        abort: async () => {},
+        compact: async () => {},
+        subscribe: (l) => {
+          listeners.add(l);
+          return () => listeners.delete(l);
+        },
+        dispose: async () => {},
+      };
+    };
+
+    const orchestrator = new AuditOrchestrator({
+      config,
+      blackboard: store,
+      eventBus,
+      telemetry,
+      sessionFactory,
+      buildSystemPrompt: (o) =>
+        buildRoleSystemPrompt({
+          role: o.role,
+          repoPath: repoDir,
+          auditDir,
+          agentId: o.agentId,
+          claimId: o.claimId,
+          isProbe: o.isProbe,
+          isChallenger: o.isChallenger,
+          enableDynamicVerification: true,
+        }),
+      getSkillsForRole: () => [],
+    });
+
+    await orchestrator.start();
+
+    // 1. Two-step cancel_agent confirmation worked
+    expect(firstCancelResult.details.needsConfirmation).toBe(true);
+    expect(firstCancelResult.details.ok).toBe(false);
+    expect(firstCancelResult.content[0].text).toContain("Confirmation required before cancelling");
+    expect(JSON.stringify(firstCancelResult.details.liveSnapshot)).toContain("src/auth.ts:1: check()");
+    expect(secondCancelResult.details.ok).toBe(true);
+
+    // 2. Blindspot Challenger physically hid notes/, received Challenger prompt, active-only facts, and bounded dispatch fields
+    expect(challengerOpts).not.toBeNull();
+    expect(challengerOpts!.hideNotesDir).toBe(true);
+    expect(challengerOpts!.allowedNoteAgentId).toBeUndefined();
+    expect(challengerOpts!.systemPrompt).toContain("Blindspot Challenger Mode (Negative Falsification)");
+    expect(challengerOpts!.initialPrompt).toContain("Expected Observable**: Contradiction in auth middleware");
+    expect(challengerOpts!.initialPrompt).toContain("Stop Condition**: Stop after checking all middleware call sites");
+    expect(challengerOpts!.initialPrompt).toContain("Auth middleware assumed safe");
+    expect(challengerOpts!.initialPrompt).not.toContain("Old disproven assumption");
+
+    // 3. Lead supersede_fact tool succeeded
+    expect(supersedeToolResult.details.ok).toBe(true);
+
+    // 4. Both cancelled (inv-1) and failed (inv-2) wakeups salvaged written artifacts & last progress note!
+    const allWakeText = leadWakeups.join("\n---\n");
+    expect(allWakeText).toContain("Salvaged artifacts written before cancellation: facts/F-partial-inv1.md");
+    expect(allWakeText).toContain("Found interesting middleware fallback");
+    expect(allWakeText).toContain("Salvaged artifacts written before failure: facts/F-challenger-salvage.md");
+    expect(allWakeText).toContain("Challenger spotted missing check");
+  }, 15_000);
+
+  it("3. Real Docker: Deterministic Replay computes SHA-256 of PoC & replay.log and embeds hashes into replay.log & REPORT.md", async () => {
+    const dockerOk = (await detectStaticSandboxBackend("docker", true)) === "docker";
+    if (!dockerOk) return;
+
+    const runId = `v13-sha-${Date.now()}`;
+    const runtime = new DockerVerifierRuntime({
+      runId,
+      repoPath: repoDir,
+      auditDir,
+      defaultImage: "node:22-slim",
+    });
+
+    try {
+      const claimDir = path.join(auditDir, "verified", "C-001");
+      await fs.mkdir(claimDir, { recursive: true });
+      const pocContent = "#!/usr/bin/env bash\nset -euo pipefail\necho SHA_PROOF_OK\n";
+      const pocPath = path.join(claimDir, "poc.sh");
+      await fs.writeFile(pocPath, pocContent, "utf8");
+      const expectedPocSha = crypto.createHash("sha256").update(pocContent, "utf8").digest("hex");
+
+      const replay = await runtime.runDeterministicReplay({
+        claimId: "C-001",
+        pocRelPath: "/audit/verified/C-001/poc.sh",
+        command: "bash /audit/verified/C-001/poc.sh",
+      });
+
+      expect(replay.passed).toBe(true);
+      expect(replay.pocSha256).toBe(expectedPocSha);
+      expect(replay.pocBytes).toBe(Buffer.byteLength(pocContent, "utf8"));
+      expect(replay.replayLogSha256).toMatch(/^[0-9a-f]{64}$/);
+
+      const replayLogDisk = await fs.readFile(path.join(claimDir, "replay.log"), "utf8");
+      expect(replayLogDisk).toContain(`poc_sha256: ${expectedPocSha}`);
+      expect(crypto.createHash("sha256").update(replayLogDisk, "utf8").digest("hex")).toBe(replay.replayLogSha256);
+
+      // Persist verification record and check REPORT.md includes both SHA-256 hashes
+      const store = new BlackboardStore(auditDir);
+      await store.init();
+      const claim = await store.submitClaim({
+        authorId: "inv-1",
+        title: "Demo verified vuln",
+        severity: "high",
+        content: "# [SEVERITY: high] Demo verified vuln\n`src/auth.ts:1`\n",
+      });
+      await store.recordVerificationResult({
+        claimId: claim.id,
+        verdict: "CONFIRMED",
+        agentId: "ver-1",
+        model: "test-model",
+        tier: "L1",
+        pocPath: "verified/C-001/poc.sh",
+        pocCommand: "bash /audit/verified/C-001/poc.sh",
+        pocSha256: replay.pocSha256,
+        pocBytes: replay.pocBytes,
+        replayExitCode: replay.exitCode,
+        replayPassed: replay.passed,
+        replayLogPath: replay.logPath,
+        replayLogSha256: replay.replayLogSha256,
+        summary: "Confirmed via replay.",
+        reportMarkdown: "VERDICT: CONFIRMED\nSUMMARY: Confirmed.\n",
+      });
+
+      const claims = await store.listClaims(false);
+      const report = generateAuditReport({
+        config: makeTestConfig(repoDir, auditDir, runId),
+        telemetry: new TelemetryTracker({ repoPath: repoDir, budgetUsd: 0, wallClockMinutes: 0 }).getSnapshot({
+          activeAgents: 0,
+          queuedAgents: 0,
+          factsCount: 0,
+          claims,
+          sameFamilyWarning: false,
+        }),
+        facts: [],
+        claims,
+        leadSummary: "Confirmed.",
+      });
+      expect(report).toContain(expectedPocSha);
+      expect(report).toContain(replay.replayLogSha256!);
+    } finally {
+      await runtime.cleanup();
+    }
+  }, 30_000);
+
+  it("4. Git HEAD drift detection flags prior facts as reference_only on resumeAudit and startFreshRound", async () => {
+    // Initialize a real git repo in repoDir with commit 1
+    await execFileAsync("git", ["-C", repoDir, "init"]);
+    await execFileAsync("git", ["-C", repoDir, "config", "user.email", "test@example.com"]);
+    await execFileAsync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+    await execFileAsync("git", ["-C", repoDir, "add", "."]);
+    await execFileAsync("git", ["-C", repoDir, "commit", "-m", "initial"]);
+    const head1 = (await execFileAsync("git", ["-C", repoDir, "rev-parse", "HEAD"])).stdout.trim();
+
+    const capturedPrompts: string[] = [];
+    const runner = new FlintRunner({
+      configPath: path.join(tmpRoot, "config.yaml"),
+      runsDir: path.join(tmpRoot, "runs"),
+      sessionFactory: async (opts) => ({
+        agentId: opts.agentId,
+        role: opts.role,
+        modelSpec: opts.model,
+        isStreaming: () => false,
+        async prompt(msg) {
+          capturedPrompts.push(msg);
+          return "Done";
+        },
+        deliverPrompt: async () => "queued" as const,
+        abort: async () => {},
+        compact: async () => {},
+        subscribe: () => () => {},
+        dispose: async () => {},
+      }),
+    });
+
+    // Run 1 at head1
+    const run1 = await runner.startAudit({ repoPath: repoDir, auditDir, enableDynamicVerification: false });
+    await run1.done;
+    const savedMeta = await run1.blackboard.loadRunMeta();
+    expect(savedMeta?.repoGitHead).toBe(head1);
+
+    // Advance target repo to commit 2
+    await fs.writeFile(path.join(repoDir, "src", "auth.ts"), "export function check() { return false; }\n", "utf8");
+    await execFileAsync("git", ["-C", repoDir, "add", "."]);
+    await execFileAsync("git", ["-C", repoDir, "commit", "-m", "update auth"]);
+    const head2 = (await execFileAsync("git", ["-C", repoDir, "rev-parse", "HEAD"])).stdout.trim();
+    expect(head2).not.toBe(head1);
+
+    // Resume at head2 -> Lead MUST receive REFERENCE_ONLY warning with both short SHAs
+    capturedPrompts.length = 0;
+    const resumed = await runner.resumeAudit(auditDir);
+    await resumed.done;
+    expect(capturedPrompts[0]).toContain("REFERENCE_ONLY — Target Git HEAD Changed");
+    expect(capturedPrompts[0]).toContain(head1.slice(0, 12));
+    expect(capturedPrompts[0]).toContain(head2.slice(0, 12));
+
+    // Reset saved head back to head1 and verify startFreshRound also warns
+    await resumed.blackboard.saveRunMeta({ repoGitHead: head1 });
+    capturedPrompts.length = 0;
+    const fresh = await runner.startFreshRound(auditDir, { enableDynamicVerification: false });
+    await fresh.done;
+    expect(capturedPrompts[0]).toContain("REFERENCE_ONLY — Target Git HEAD Changed");
+    expect(capturedPrompts[0]).toContain(head1.slice(0, 12));
+    expect(capturedPrompts[0]).toContain(head2.slice(0, 12));
+  }, 15_000);
+});

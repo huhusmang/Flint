@@ -245,6 +245,13 @@ export function buildAgentTrace(events: Iterable<FlintEvent>, agentId: string): 
           });
         }
         break;
+      case "fact_superseded":
+        if (ev.supersededBy === agentId || agentId === "lead") {
+          pushMilestone(ev.ts, `退役过期事实 · ${ev.factId}`, {
+            detail: `${ev.reason} (by ${ev.supersededBy})`,
+          });
+        }
+        break;
       case "claim_submitted":
         if (ev.claim.authorId === agentId) {
           pushMilestone(ev.ts, `提交候选漏洞 · ${ev.claim.id} ${ev.claim.title}`, {

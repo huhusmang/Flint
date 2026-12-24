@@ -577,6 +577,8 @@ export function createApiHandler(opts: ApiHandlerOptions) {
           thinkingLevel: optionalThinkingLevel(body.thinkingLevel, "thinkingLevel"),
           projectId: optionalString(body.projectId, "projectId"),
           runId: optionalString(body.runId, "runId"),
+          focusAgentId: optionalString(body.focusAgentId, "focusAgentId"),
+          focusClaimId: optionalString(body.focusClaimId, "focusClaimId"),
         };
         sendJson(res, 201, { session: await ws.createChat(createReq) });
         return true;
@@ -605,6 +607,9 @@ export function createApiHandler(opts: ApiHandlerOptions) {
           thinkingLevel: optionalThinkingLevel(body.thinkingLevel, "thinkingLevel"),
           projectId: optionalString(body.projectId, "projectId"),
           runId: optionalString(body.runId, "runId"),
+          focusAgentId: optionalString(body.focusAgentId, "focusAgentId"),
+          focusClaimId: optionalString(body.focusClaimId, "focusClaimId"),
+          excerpt: optionalString(body.excerpt, "excerpt"),
           provider: optionalString(body.provider, "provider"),
           model: optionalString(body.model, "model"),
         };

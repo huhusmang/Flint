@@ -1,6 +1,22 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+async function readGitHeadSafe(repoPath: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+      timeout: 2000,
+    });
+    const sha = stdout.trim();
+    return /^[0-9a-f]{7,40}$/i.test(sha) ? sha : undefined;
+  } catch {
+    return undefined;
+  }
+}
 import type {
   AskEntry,
   AuditConfig,
@@ -177,7 +193,7 @@ export class FlintRunner implements IFlintRunner {
       sandboxRuntime: dockerRuntime,
       isResume: opts.isResume,
       resumeBrief: opts.resumeBrief,
-      buildSystemPrompt: ({ role, agentId, claimId, isProbe }) =>
+      buildSystemPrompt: ({ role, agentId, claimId, isProbe, isChallenger }) =>
         buildRoleSystemPrompt({
           role,
           repoPath: config.repoPath,
@@ -185,6 +201,7 @@ export class FlintRunner implements IFlintRunner {
           agentId,
           claimId,
           isProbe,
+          isChallenger,
           businessContext,
           customPrompt: config.roles[role].customPrompt,
           skills: isProbe ? [] : roleSkills[role],
@@ -249,9 +266,18 @@ export class FlintRunner implements IFlintRunner {
       runId,
     );
 
+    let resumeBrief = scan.resumeBrief;
+    const currentHead = await readGitHeadSafe(repoPath);
+    if (meta?.repoGitHead && currentHead && meta.repoGitHead !== currentHead) {
+      resumeBrief +=
+        `\n\n## [REFERENCE_ONLY — Target Git HEAD Changed]\n` +
+        `Prior facts/claims were recorded at commit \`${meta.repoGitHead.slice(0, 12)}\`, but the repository is now at \`${currentHead.slice(0, 12)}\`. ` +
+        `Treat prior facts as \`reference_only\` hints (does_not_create_fact): re-verify critical \`file:line\` anchors against current source before relying on them, and use \`supersede_fact\` if any prior fact is now outdated.`;
+    }
+
     return this.launchOrchestrator(config, {
       isResume: true,
-      resumeBrief: scan.resumeBrief,
+      resumeBrief,
       initialCostUsd: scan.spentCostUsd,
     });
   }
@@ -296,7 +322,17 @@ export class FlintRunner implements IFlintRunner {
       config.roles.adversary = { ...config.roles.adversary, model: { ...prevInv } };
     }
 
-    return this.launchOrchestrator(config);
+    const currentHead = await readGitHeadSafe(repoPath);
+    let freshHeadNotice: string | undefined;
+    if (meta?.repoGitHead && currentHead && meta.repoGitHead !== currentHead) {
+      freshHeadNotice =
+        `[REFERENCE_ONLY — Target Git HEAD Changed] Prior round facts were recorded at commit \`${meta.repoGitHead.slice(0, 12)}\`, ` +
+        `while the repository is now at \`${currentHead.slice(0, 12)}\`. Treat prior facts as \`reference_only\` (verify line anchors against current code and call \`supersede_fact\` for outdated ones).`;
+    }
+
+    return this.launchOrchestrator(config, {
+      resumeBrief: freshHeadNotice,
+    });
   }
 
   async askClaim(

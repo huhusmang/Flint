@@ -1,5 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import { Activity, Compass, FlaskConical, RefreshCw, Scale, Search, X, type LucideIcon } from "lucide-react";
+import {
+  Activity,
+  Compass,
+  FlaskConical,
+  MessageSquare,
+  RefreshCw,
+  Scale,
+  Search,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 import { AgentTree } from "./live/AgentTree";
 import { BlackboardPane, countBoardArtifacts } from "./live/BlackboardPane";
 import { EventTimeline } from "./live/EventTimeline";
@@ -8,12 +18,13 @@ import { LiveStream } from "./live/LiveStream";
 import { ReportPanel } from "./live/ReportPanel";
 import { RunStatusBar } from "./live/RunStatusBar";
 import { SteerComposer } from "./live/SteerComposer";
+import { SideChatDrawer } from "../components/SideChatDrawer";
 import { PageHeader } from "../components/ui/PageHeader";
 import { Button, EmptyState, ErrorNotice, Skeleton, Tabs, cx } from "../components/ui/primitives";
 import { agentDisplayTitle, isRunLive, leadNode } from "../lib/derive";
 import { useApp, type LiveCenterTab } from "../lib/store";
 import { useMediaQuery } from "../lib/useMediaQuery";
-import type { RoleName } from "../types/domain";
+import type { AgentTaskRecord, RoleName } from "../types/domain";
 
 type NarrowPane = "agents" | "center";
 
@@ -67,6 +78,8 @@ export function LiveView() {
   const { state, actions } = useApp();
   const wide = useMediaQuery("(min-width: 1200px)");
   const [pane, setPane] = useState<NarrowPane>("center");
+  const [sideChatOpen, setSideChatOpen] = useState(false);
+  const [sideChatAgent, setSideChatAgent] = useState<AgentTaskRecord | null>(null);
 
   useEffect(() => {
     if (state.activeRunId || state.runs.length === 0) return;
@@ -179,6 +192,18 @@ export function LiveView() {
               </button>
               <button
                 type="button"
+                aria-label="针对此节点侧边追问"
+                title="针对此节点侧边追问"
+                onClick={() => {
+                  setSideChatAgent(contextAgent);
+                  setSideChatOpen(true);
+                }}
+                className="flint-focus flex size-4 shrink-0 items-center justify-center rounded text-faint transition-colors duration-150 hover:bg-hover hover:text-ink"
+              >
+                <MessageSquare className="size-3" />
+              </button>
+              <button
+                type="button"
                 aria-label="清除节点选择，返回全局视图"
                 onClick={clearSelection}
                 className="flint-focus flex size-4 shrink-0 items-center justify-center rounded text-faint transition-colors duration-150 hover:bg-hover hover:text-ink"
@@ -231,7 +256,13 @@ export function LiveView() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <RunStatusBar detail={detail} />
+      <RunStatusBar
+        detail={detail}
+        onOpenSideChat={() => {
+          setSideChatAgent(contextAgent);
+          setSideChatOpen(true);
+        }}
+      />
 
       {wide ? (
         <div className="grid min-h-0 flex-1 grid-cols-[264px_minmax(0,1fr)] divide-x divide-line">
@@ -249,7 +280,21 @@ export function LiveView() {
         </div>
       )}
 
-      <SteerComposer detail={detail} />
+      <SteerComposer
+        detail={detail}
+        onOpenSideChat={() => {
+          setSideChatAgent(contextAgent);
+          setSideChatOpen(true);
+        }}
+      />
+
+      <SideChatDrawer
+        open={sideChatOpen}
+        onClose={() => setSideChatOpen(false)}
+        runId={detail.summary.runId}
+        detail={detail}
+        focusAgent={sideChatAgent}
+      />
     </div>
   );
 }

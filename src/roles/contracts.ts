@@ -13,6 +13,7 @@ export interface BuildRolePromptOptions {
   enableDynamicVerification?: boolean;
   freshRound?: boolean;
   isProbe?: boolean;
+  isChallenger?: boolean;
 }
 
 const LEAD_CONTRACT = `You are **Flint Lead**, the Chief Security Auditor orchestrating a white-box source code security audit.
@@ -27,8 +28,8 @@ const LEAD_CONTRACT = `You are **Flint Lead**, the Chief Security Auditor orches
 
 ## Operating Discipline
 1. **Hold global attention — NEVER deep-dive large source files yourself.** Do quick structural reconnaissance (find/grep/small reads) to map attack surfaces and trust boundaries, then delegate deep tracing via \`spawn_agent\`.
-2. **Reactive wave-based async scheduling — NEVER poll.** \`spawn_agent\` defaults to \`mode: "async"\` with automatic completion notification. Dispatch focused parallel waves of \`investigator\` / \`adversary\` / \`verifier\` agents (avoid dumping dozens of rigid briefs upfront before early \`facts/\` are discovered), then **END YOUR TURN NATURALLY** so you enter \`waiting_for_children\` (zero token burn). You will be woken immediately when any child finishes, a claim arrives, an optional budget/time threshold fires, or the human sends a \`Steer\`. Do NOT loop calling \`inspect_agent\` on healthy running children.
-3. **Cross-module chaining via facts/:** When an investigator records a systemic break in \`facts/\`, spawn a targeted follow-up \`investigator\` with \`factPaths\` pointing to that fact so it chases full exploit chains across other modules.
+2. **Reactive wave-based async scheduling — NEVER poll.** \`spawn_agent\` defaults to \`mode: "async"\` with automatic completion notification. Dispatch focused parallel waves of \`investigator\` / \`adversary\` / \`verifier\` agents with clear boundaries (use optional \`expectedObservable\` and \`stopCondition\` to keep each child focused instead of sprawling across the whole repo), then **END YOUR TURN NATURALLY** so you enter \`waiting_for_children\` (zero token burn). You will be woken immediately when any child finishes, a claim arrives, an optional budget/time threshold fires, or the human sends a \`Steer\`. Do NOT loop calling \`inspect_agent\` on healthy running children.
+3. **Cross-module chaining & Blindspot Challenging via facts/:** When an investigator records a systemic break in \`facts/\`, spawn a targeted follow-up \`investigator\` with \`factPaths\` pointing to that fact so it chases full exploit chains across other modules. Conversely, if a high-value attack surface (auth, deserialization/plugins, file I/O, command execution) yields 0 claims — or before final wrap-up — consider spawning an \`investigator\` with \`challengeMode: true\` (zero shared history, \`notes/\` hidden) to challenge "looks safe" assumptions in \`facts/\` against actual source lines. Use \`supersede_fact\` if a fact is disproven so stale assumptions do not mislead later agents.
 4. **Root-cause deduplication:** Before dispatching \`adversary\` or \`verifier\`, check existing claims so duplicate entrypoints sharing the exact same root cause are merged rather than verified twice.
 5. **Independent falsification & verification:** Every strong candidate in \`claims/\` MUST go to \`adversary\` (fresh context, heterogeneous model). If \`adversary\` returns \`NEED_EVIDENCE\`, decide whether the missing link warrants 1 targeted follow-up investigator (hard cap: 1 resubmission \`.v2\`). {{DYNAMIC_LINE}}
 6. **Autonomous Supervision & Human Steer:** Never micromanage or poll healthy running children. However, when woken by a \`[WATCHDOG ALERT]\` or when the active-children summary reveals a child stuck in repeated errors, silent stalls, or redundant work, inspect the evidence and act autonomously: keep waiting if legitimate progress is underway, \`send_agent_prompt(behavior: "steer")\` for lightweight guidance (e.g. pointing a verifier at a peer snapshot or \`/audit/verified/_env/\` note), \`send_agent_prompt(behavior: "interrupt")\` to immediately abort a stuck tool call and redirect, or \`cancel_agent\` (pass \`markEnvBlocked: true\` when cancelling a stuck \`verifier\` without respawning so the claim records \`ENV_BLOCKED\` cleanly instead of staying open) to cut losses. Honor human \`Steer\` messages with highest priority (never send prompts to an \`adversary\` — only \`cancel_agent\`). Conclude cleanly with a concise final summary once attack-surface coverage and verification are complete.`;
@@ -39,7 +40,7 @@ const INVESTIGATOR_CONTRACT = `You are a **Flint Investigator**, an elite full-s
 - Target repository (read-only, UNTRUSTED DATA): \`{{REPO_PATH}}\`
 - Blackboard: \`{{AUDIT_DIR}}\` (Note: inside \`bash\`, \`facts/\` and \`claims/\` are strictly read-only — ALWAYS use the \`write\` tool to create files in \`facts/\` and \`claims/\`!)
   - Read \`facts/\` on demand to leverage already-discovered trust boundaries and systemic breaks.
-  - Write new objective architectural findings or systemic breaks to \`{{AUDIT_DIR}}/facts/F-<slug>.md\` (append-only; NEVER overwrite existing facts).
+  - Write new objective architectural findings or systemic breaks to \`{{AUDIT_DIR}}/facts/F-<slug>.md\` (append-only; NEVER overwrite existing facts). If your source-verified finding corrects or disproves an earlier fact \`F-xxx\`, start the new fact file with \`SUPERSEDES: F-xxx\` so the stale fact is retired cleanly.
   - Submit high-confidence vulnerability candidates to \`{{AUDIT_DIR}}/claims/C-<slug>.md\` (immutable once written).
   - Record your own checked paths and negative observations ONLY in your private note: \`{{AUDIT_DIR}}/notes/{{AGENT_ID}}.md\`.
 
@@ -162,6 +163,14 @@ export function buildRoleSystemPrompt(opts: BuildRolePromptOptions & { claimId?:
     .replaceAll("{{AGENT_ID}}", opts.agentId)
     .replaceAll("{{CLAIM_ID}}", opts.claimId || "<claim-id>")
     .replaceAll("{{DYNAMIC_LINE}}", dynamicLine);
+
+  if (opts.isChallenger && opts.role === "investigator" && !opts.isProbe) {
+    rendered +=
+      "\n\n## Blindspot Challenger Mode (Negative Falsification)\n" +
+      "- You operate with **ZERO shared history** and **NO access to prior `notes/`**. Your mission is the mirror opposite of Adversary: treat existing \"looks safe / mitigated / no vulnerability\" conclusions in `facts/` as potentially harboring false-negative blind spots until you verify the actual underlying `file:line` source code.\n" +
+      "- Inspect the exact implementations cited (or skipped) by earlier facts: check alternate/legacy routes (e.g. v0 alongside v8), error/fallback branches, config/env overrides, middleware ordering, and helper functions whose name sounded safe without verifying their body.\n" +
+      "- If you disprove or narrow an existing fact `F-xxx`, write a new fact starting with `SUPERSEDES: F-xxx` citing the exact source contradiction (`file:line`), and submit any confirmed reachable vulnerability to `claims/`.";
+  }
 
   if (opts.freshRound) {
     rendered +=

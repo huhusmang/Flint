@@ -531,6 +531,9 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       if (!pocStat.isFile() || pocStat.size === 0) {
         throw new Error(`Invalid PoC file: ${normalizedRel} must be a non-empty regular file.`);
       }
+      const pocRawBytes = await fs.readFile(realPoc);
+      const pocSha256 = crypto.createHash("sha256").update(pocRawBytes).digest("hex");
+      const pocBytes = pocRawBytes.length;
 
       // P0-2 FIX: Command MUST actually invoke/reference the PoC script (blocks cheating `POC_COMMAND: true`)
       const pocBase = path.basename(realPoc);
@@ -600,6 +603,8 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         `# Flint Deterministic Replay Verification`,
         `claim_id: ${safeClaim}`,
         `poc_file: ${containerPocPath}`,
+        `poc_sha256: ${pocSha256}`,
+        `poc_bytes: ${pocBytes}`,
         `image: ${image}`,
         `network: ${network}`,
         `command: ${cmd}`,
@@ -614,6 +619,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       ].join("\n");
 
       await fs.writeFile(logPath, fullLog, "utf8");
+      const replayLogSha256 = crypto.createHash("sha256").update(fullLog, "utf8").digest("hex");
 
       return {
         passed: resolvedExit === 0,
@@ -621,6 +627,9 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         stdout,
         stderr,
         logPath: `verified/${safeClaim}/replay.log`,
+        pocSha256,
+        pocBytes,
+        replayLogSha256,
         durationMs,
       };
     } catch (err) {

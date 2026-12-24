@@ -469,6 +469,20 @@ function reduceDetailEvent(detail: RunDetail, event: FlintEvent): RunDetail {
       };
     case "fact_written":
       return { ...detail, facts: upsertFact(detail.facts, event.fact) };
+    case "fact_superseded":
+      return {
+        ...detail,
+        facts: detail.facts.map((fact) =>
+          fact.id === event.factId
+            ? {
+                ...fact,
+                status: "superseded",
+                supersededBy: event.supersededBy,
+                supersededReason: event.reason,
+              }
+            : fact,
+        ),
+      };
     case "claim_submitted":
       return { ...detail, claims: upsertClaim(detail.claims, event.claim) };
     case "note_written":

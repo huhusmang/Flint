@@ -137,6 +137,23 @@ export function parseVerificationReport(markdown: string) {
   };
 }
 
+function extractSupersedes(markdown: string): string[] {
+  const head = markdown.split(/\r?\n/).slice(0, 20).join("\n");
+  const raw = listField(head, "supersedes");
+  if (!raw || raw.length === 0) return [];
+  const ids: string[] = [];
+  for (const item of raw) {
+    const matches = item.match(/\bF-\d+\b/gi);
+    if (matches) {
+      for (const m of matches) {
+        const norm = m.toUpperCase();
+        if (!ids.includes(norm)) ids.push(norm);
+      }
+    }
+  }
+  return ids;
+}
+
 function wrapMetadata<T extends object>(record: T, content: string): string {
   return `<!-- flint ${JSON.stringify(record)} -->\n${content}`;
 }
@@ -279,6 +296,26 @@ export class BlackboardStore implements IBlackboardStore {
     return sorted;
   }
 
+  private applySupersedes(facts: FactRecord[], newFact: FactRecord): void {
+    const targets = newFact.supersedes;
+    if (!targets || targets.length === 0) return;
+    for (const targetId of targets) {
+      if (targetId === newFact.id) continue;
+      const target = facts.find((f) => f.id.toUpperCase() === targetId.toUpperCase());
+      if (!target || target.status === "superseded") continue;
+      const reason = `Superseded by ${newFact.id}: ${newFact.title}`;
+      target.status = "superseded";
+      target.supersededBy = newFact.id;
+      target.supersededReason = reason;
+      this.eventBus?.emit({
+        type: "fact_superseded",
+        factId: target.id,
+        supersededBy: newFact.id,
+        reason,
+      });
+    }
+  }
+
   async writeFact(input: Input<"writeFact">): Promise<FactRecord> {
     const existing = this.reconcileFacts();
     const id = nextSequentialId(
@@ -288,6 +325,10 @@ export class BlackboardStore implements IBlackboardStore {
     );
     const slug = sanitizeSegment(input.slug, "fact");
     const relPath = `facts/${id}-${slug}.md`;
+    const supersedes =
+      input.supersedes && input.supersedes.length > 0
+        ? input.supersedes.map((s) => s.toUpperCase())
+        : extractSupersedes(input.content);
     const fact: FactRecord = {
       id,
       slug,
@@ -297,12 +338,40 @@ export class BlackboardStore implements IBlackboardStore {
       authorId: input.authorId,
       anchors: input.anchors ?? extractAnchors(input.content),
       createdAt: nowIso(),
+      status: "active",
+      supersedes: supersedes.length > 0 ? supersedes : undefined,
     };
     fs.writeFileSync(fact.filePath, wrapMetadata(fact, input.content), { flag: "wx", mode: 0o400 });
     existing.push(fact);
+    this.applySupersedes(existing, fact);
     this.saveFactsIndex(existing);
     this.eventBus?.emit({ type: "fact_written", fact });
     return fact;
+  }
+
+  async supersedeFact(input: {
+    factId: string;
+    supersededBy: string;
+    reason: string;
+  }): Promise<FactRecord> {
+    const existing = this.reconcileFacts();
+    const target = existing.find((f) => f.id.toUpperCase() === input.factId.trim().toUpperCase());
+    if (!target) {
+      throw new Error(`Unknown fact ${input.factId}`);
+    }
+    const reason = oneLine(input.reason || "Superseded");
+    const by = input.supersededBy.trim() || "lead";
+    target.status = "superseded";
+    target.supersededBy = by;
+    target.supersededReason = reason;
+    this.saveFactsIndex(existing);
+    this.eventBus?.emit({
+      type: "fact_superseded",
+      factId: target.id,
+      supersededBy: by,
+      reason,
+    });
+    return { ...target };
   }
 
   /**
@@ -319,6 +388,7 @@ export class BlackboardStore implements IBlackboardStore {
       // Claim that placeholder cleanly here so author attribution and `fact_written` are never lost!
       if (already.authorId === "unknown" && authorId && authorId !== "unknown") {
         already.authorId = authorId;
+        this.applySupersedes(existing, already);
         this.saveFactsIndex(existing);
         this.eventBus?.emit({ type: "fact_written", fact: already });
       }
@@ -337,6 +407,7 @@ export class BlackboardStore implements IBlackboardStore {
         ? candidateId
         : nextSequentialId(this.file("facts"), "F", usedIds);
     const parsed = parseFactMarkdown(content, base);
+    const supersedes = meta?.supersedes ?? extractSupersedes(content);
     const fact: FactRecord = {
       id,
       slug: meta?.slug ?? match?.[2] ?? parsed.slug,
@@ -346,8 +417,11 @@ export class BlackboardStore implements IBlackboardStore {
       authorId: meta?.authorId ?? authorId,
       anchors: meta?.anchors ?? parsed.anchors,
       createdAt: meta?.createdAt ?? nowIso(),
+      status: meta?.status ?? "active",
+      supersedes: supersedes.length > 0 ? supersedes : undefined,
     };
     existing.push(fact);
+    this.applySupersedes(existing, fact);
     this.saveFactsIndex(existing);
     this.eventBus?.emit({ type: "fact_written", fact });
     return fact;
@@ -659,9 +733,12 @@ export class BlackboardStore implements IBlackboardStore {
       tier: input.tier,
       pocPath: input.pocPath,
       pocCommand: input.pocCommand,
+      pocSha256: input.pocSha256,
+      pocBytes: input.pocBytes,
       replayExitCode: input.replayExitCode,
       replayPassed: input.replayPassed,
       replayLogPath: input.replayLogPath,
+      replayLogSha256: input.replayLogSha256,
       summary: oneLine(input.summary),
       missingDependencies: input.missingDependencies,
       selfCheckCommands: input.selfCheckCommands,
@@ -810,10 +887,20 @@ export class BlackboardStore implements IBlackboardStore {
       `- Prior Spent Cost: $${spentCostUsd.toFixed(3)}`,
     ];
 
-    if (existingFacts.length > 0) {
+    const activeFacts = existingFacts.filter((f) => f.status !== "superseded");
+    const supersededFacts = existingFacts.filter((f) => f.status === "superseded");
+    if (activeFacts.length > 0) {
       lines.push(
-        "### Existing Facts",
-        ...existingFacts.map((f) => `- ${f.id} (${f.relPath}): ${f.title}`),
+        "### Active Facts",
+        ...activeFacts.map((f) => `- ${f.id} (${f.relPath}): ${f.title}`),
+      );
+    }
+    if (supersededFacts.length > 0) {
+      lines.push(
+        `### Superseded / Retired Facts (${supersededFacts.length} — historical only, do NOT treat as active truth)`,
+        ...supersededFacts.map(
+          (f) => `- ~~${f.id}~~ (${f.relPath}): ${f.title} [superseded by ${f.supersededBy ?? "update"}: ${f.supersededReason ?? ""}]`,
+        ),
       );
     }
     if (pendingReviewClaims.length > 0) {

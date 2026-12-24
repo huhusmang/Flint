@@ -17,6 +17,7 @@ import {
 import { AnchorChip } from "../components/AnchorChip";
 import { CodeBlock } from "../components/CodeBlock";
 import { MarkdownView } from "../components/MarkdownView";
+import { SideChatDrawer } from "../components/SideChatDrawer";
 import { Drawer } from "../components/ui/Drawer";
 import { PageHeader } from "../components/ui/PageHeader";
 import { PopoverMenu, PopoverPill, type PopoverGroup } from "../components/ui/PopoverMenu";
@@ -366,6 +367,18 @@ function ConfirmedProof({
         </div>
       ) : null}
 
+      {verification.pocSha256 ? (
+        <div className="flex items-center justify-between gap-2 rounded-lg bg-subtle px-3 py-1.5">
+          <span
+            className="min-w-0 truncate font-mono text-[11px] text-muted"
+            title={`PoC SHA-256: ${verification.pocSha256}`}
+          >
+            SHA-256 · {verification.pocSha256.slice(0, 16)}…
+          </span>
+          <CopyButton value={verification.pocSha256} label="复制哈希" size="xs" />
+        </div>
+      ) : null}
+
       <FileSection runId={runId} path={verification.pocPath} auditDir={auditDir} label="PoC 脚本" />
       <FileSection
         runId={runId}
@@ -422,6 +435,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
   const [question, setQuestion] = useState("");
   const [askRole, setAskRole] = useState<"adversary" | "verifier">("adversary");
   const [asking, setAsking] = useState(false);
+  const [sideChatOpen, setSideChatOpen] = useState(false);
   const askRef = useRef<HTMLTextAreaElement>(null);
 
   const runId = detail.summary.runId;
@@ -473,11 +487,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
   };
 
   const digInChat = () => {
-    actions.openChat({
-      runId,
-      agentRole: claim.status === "rejected" || claim.status === "need_evidence" ? "adversary" : "investigator",
-      draft: `围绕 ${claim.id}「${compactHostPaths(claim.title)}」继续深挖：真实影响面有多大，最小修复方案是什么？`,
-    });
+    setSideChatOpen(true);
   };
 
   const roleGroups: PopoverGroup[] = [
@@ -771,6 +781,17 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
           <AnchorRail anchors={claim.anchors} />
         </RailSection>
       </aside>
+
+      <SideChatDrawer
+        open={sideChatOpen}
+        onClose={() => setSideChatOpen(false)}
+        runId={runId}
+        detail={detail}
+        focusClaim={claim}
+        defaultRole={
+          claim.status === "rejected" || claim.status === "need_evidence" ? "adversary" : "investigator"
+        }
+      />
     </div>
   );
 }

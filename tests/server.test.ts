@@ -926,6 +926,65 @@ with zipfile.ZipFile(sym_path, "w") as zf:
     expect(del.body).toEqual({ ok: true });
   });
 
+  it("persists non-polluting Side Chat focusAgentId and focusClaimId scopes and validates them", async () => {
+    const started = await startRun();
+
+    const agentSideChat = await api("POST", "/api/chats", {
+      title: "节点侧边追问",
+      agentRole: "investigator",
+      runId: started.runId,
+      focusAgentId: "ver-13",
+    });
+    expect(agentSideChat.status).toBe(201);
+    expect(agentSideChat.body.session.focusAgentId).toBe("ver-13");
+    expect(agentSideChat.body.session.focusClaimId).toBeUndefined();
+
+    const claimSideChat = await api("POST", "/api/chats", {
+      title: "漏洞侧边追问",
+      agentRole: "adversary",
+      runId: started.runId,
+      focusClaimId: "C-002",
+    });
+    expect(claimSideChat.status).toBe(201);
+    expect(claimSideChat.body.session.focusClaimId).toBe("C-002");
+
+    const badFocusAgent = await api("POST", "/api/chats", { focusAgentId: 123 });
+    expect(badFocusAgent.status).toBe(400);
+
+    const badFocusClaim = await api("POST", "/api/chats", { focusClaimId: { id: "C-002" } });
+    expect(badFocusClaim.status).toBe(400);
+
+    const listed = await api("GET", "/api/chats");
+    expect(listed.status).toBe(200);
+    expect(
+      listed.body.sessions.some(
+        (s: { id: string; runId?: string; focusAgentId?: string }) =>
+          s.id === agentSideChat.body.session.id &&
+          s.runId === started.runId &&
+          s.focusAgentId === "ver-13",
+      ),
+    ).toBe(true);
+    expect(
+      listed.body.sessions.some(
+        (s: { id: string; runId?: string; focusClaimId?: string }) =>
+          s.id === claimSideChat.body.session.id &&
+          s.runId === started.runId &&
+          s.focusClaimId === "C-002",
+      ),
+    ).toBe(true);
+
+    const fetched = await api("GET", `/api/chats/${claimSideChat.body.session.id}`);
+    expect(fetched.status).toBe(200);
+    expect(fetched.body.session.focusClaimId).toBe("C-002");
+
+    // Bad excerpt type on message send must be rejected with 400
+    const badExcerpt = await api("POST", `/api/chats/${claimSideChat.body.session.id}/messages`, {
+      content: "检查一下",
+      excerpt: 42,
+    });
+    expect(badExcerpt.status).toBe(400);
+  });
+
   it("serves per-agent coalesced execution trace and pricing catalog status", async () => {
     const started = await startRun();
     const bus = runner.started.get(started.runId)!.eventBus;
