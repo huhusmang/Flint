@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronRight, Plus, RefreshCw, Save, Sparkles, Undo2 } from "lucide-react";
 import { PageHeader } from "../components/ui/PageHeader";
 import { PopoverMenu, PopoverPill, type PopoverGroup } from "../components/ui/PopoverMenu";
@@ -19,20 +19,10 @@ import { ROLE_LABELS, ROLE_ORDER } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { inferModelFamily } from "../lib/family";
 import { useApp } from "../lib/store";
+import { clampThinkingLevel, resolveThinkingSupport, THINKING_LABELS } from "../lib/thinking";
 import { useConfig } from "../lib/useConfig";
 import type { FlintSavedConfig, ProviderProfileWithStatus } from "../types/contract";
-import type { ModelSpec, RoleConfig, RoleName, ThinkingLevel } from "../types/domain";
-
-const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
-
-const THINKING_LABELS: Record<ThinkingLevel, string> = {
-  off: "关闭",
-  minimal: "极低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
-};
+import type { ModelSpec, RoleConfig, RoleName } from "../types/domain";
 
 const CONTROL_PILL = "h-8 w-full max-w-none justify-between rounded-lg border border-line-control bg-canvas px-2.5 hover:border-line-hover hover:bg-canvas";
 
@@ -133,7 +123,33 @@ function RoleRow({
   const profile = matchProfile(model, providers);
   const family = inferModelFamily(model);
 
-  const patchModel = (patch: Partial<ModelSpec>) => onChange({ model: { ...model, ...patch } });
+  const patchModel = useCallback(
+    (patch: Partial<ModelSpec>) => {
+      const nextModel: ModelSpec = { ...model, ...patch };
+      if (patch.model !== undefined || patch.provider !== undefined) {
+        const nextSupport = resolveThinkingSupport(
+          providers,
+          patch.provider ?? profile?.id ?? nextModel.provider,
+          nextModel.model,
+        );
+        nextModel.thinkingLevel = clampThinkingLevel(
+          nextSupport.levels,
+          nextModel.thinkingLevel ?? "off",
+        );
+      }
+      onChange({ model: nextModel });
+    },
+    [model, providers, profile?.id, onChange],
+  );
+
+  const thinkingSupport = useMemo(
+    () => resolveThinkingSupport(providers, profile?.id ?? model.provider, model.model),
+    [providers, profile?.id, model.provider, model.model],
+  );
+  const effectiveThinking = clampThinkingLevel(
+    thinkingSupport.levels,
+    model.thinkingLevel ?? "off",
+  );
 
   const providerGroups = useMemo<PopoverGroup[]>(() => {
     const enabled = providers.filter((item) => item.enabled);
@@ -146,11 +162,16 @@ function RoleRow({
       dot: (item.hasApiKey ? "ok" : "faint") as "ok" | "faint",
       selected: profile?.id === item.id,
       onSelect: () => {
-        const next = specFromProfile(
-          item,
-          item.models.includes(model.model) ? model.model : (item.models[0] ?? model.model),
-        );
-        onChange({ model: { ...model, ...next } });
+        const nextModelName = item.models.includes(model.model) ? model.model : (item.models[0] ?? model.model);
+        const next = specFromProfile(item, nextModelName);
+        const nextSupport = resolveThinkingSupport(providers, item.id, nextModelName);
+        onChange({
+          model: {
+            ...model,
+            ...next,
+            thinkingLevel: clampThinkingLevel(nextSupport.levels, model.thinkingLevel ?? "off"),
+          },
+        });
       },
     });
     return [
@@ -173,22 +194,22 @@ function RoleRow({
         })),
       },
     ],
-    [profile, model.model],
+    [profile, model.model, patchModel],
   );
 
   const thinkingGroups = useMemo<PopoverGroup[]>(
     () => [
       {
         id: "thinking",
-        items: THINKING_LEVELS.map((level) => ({
+        items: thinkingSupport.levels.map((level) => ({
           id: level,
           label: THINKING_LABELS[level],
-          selected: (model.thinkingLevel ?? "off") === level,
+          selected: effectiveThinking === level,
           onSelect: () => patchModel({ thinkingLevel: level }),
         })),
       },
     ],
-    [model.thinkingLevel],
+    [thinkingSupport.levels, effectiveThinking, patchModel],
   );
 
   return (
@@ -279,19 +300,31 @@ function RoleRow({
         </Field>
 
         <Field label="思考强度">
-          <PopoverMenu label={`${ROLE_LABELS[role]} 思考强度`} groups={thinkingGroups} width={180}>
-            {({ ref, open, toggle }) => (
-              <PopoverPill
-                triggerRef={ref}
-                open={open}
-                onToggle={toggle}
-                label={`${ROLE_LABELS[role]} 思考强度`}
-                className={CONTROL_PILL}
-              >
-                {THINKING_LABELS[model.thinkingLevel ?? "off"]}
-              </PopoverPill>
-            )}
-          </PopoverMenu>
+          {thinkingSupport.unsupported ? (
+            <button
+              type="button"
+              disabled
+              aria-label={`${ROLE_LABELS[role]} 思考强度`}
+              title="当前模型不支持推理思考强度调节"
+              className="flex h-8 w-full cursor-not-allowed items-center justify-between rounded-lg border border-line bg-subtle px-2.5 text-[12.5px] text-faint"
+            >
+              <span>不支持</span>
+            </button>
+          ) : (
+            <PopoverMenu label={`${ROLE_LABELS[role]} 思考强度`} groups={thinkingGroups} width={180}>
+              {({ ref, open, toggle }) => (
+                <PopoverPill
+                  triggerRef={ref}
+                  open={open}
+                  onToggle={toggle}
+                  label={`${ROLE_LABELS[role]} 思考强度`}
+                  className={CONTROL_PILL}
+                >
+                  {THINKING_LABELS[effectiveThinking]}
+                </PopoverPill>
+              )}
+            </PopoverMenu>
+          )}
         </Field>
 
         <button

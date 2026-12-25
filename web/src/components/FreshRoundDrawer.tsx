@@ -3,6 +3,7 @@ import { ChevronDown } from "lucide-react";
 import { api } from "../lib/api";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { useApp } from "../lib/store";
+import { clampThinkingLevel, resolveThinkingSupport, THINKING_LABELS } from "../lib/thinking";
 import { useConfig } from "../lib/useConfig";
 import type { ModelSpec, RoleConfig, RoleName, ThinkingLevel } from "../types/domain";
 import type { ProviderProfileWithStatus, StartRunRequest } from "../types/contract";
@@ -14,17 +15,6 @@ const ROLES: Array<{ role: RoleName; label: string }> = [
   { role: "adversary", label: "独立复核模型" },
   { role: "investigator", label: "代码分析模型" },
 ];
-
-const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
-
-const THINKING_LABELS: Record<ThinkingLevel, string> = {
-  off: "关闭",
-  minimal: "极低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
-};
 
 interface RoleSelection {
   modelKey: string;
@@ -106,14 +96,43 @@ export function FreshRoundDrawer({
           dot: profile.hasApiKey ? ("ok" as const) : ("warn" as const),
           hint: profile.hasApiKey ? undefined : "未配置密钥",
           selected: selection?.modelKey === `${profile.id}::${model}`,
-          onSelect: () => setSelection(role, { modelKey: `${profile.id}::${model}` }),
+          onSelect: () => {
+            const nextSupport = resolveThinkingSupport(profiles, profile.id, model);
+            setSelection(role, {
+              modelKey: `${profile.id}::${model}`,
+              ...(selection?.thinkingLevel
+                ? {
+                    thinkingLevel: nextSupport.unsupported
+                      ? undefined
+                      : clampThinkingLevel(nextSupport.levels, selection.thinkingLevel),
+                  }
+                : {}),
+            });
+          },
         })),
       })),
     ];
   };
 
+  const thinkingSupportFor = (role: RoleName) => {
+    const selection = selections[role];
+    const base = config?.config.roles[role].model;
+    const [profileId, modelName] = selection?.modelKey
+      ? selection.modelKey.split("::")
+      : [undefined, undefined];
+    return resolveThinkingSupport(
+      profiles,
+      profileId ?? base?.provider,
+      modelName ?? base?.model,
+    );
+  };
+
   const thinkingGroupsFor = (role: RoleName): PopoverGroup[] => {
     const selection = selections[role];
+    const support = thinkingSupportFor(role);
+    const clamped = selection?.thinkingLevel
+      ? clampThinkingLevel(support.levels, selection.thinkingLevel)
+      : undefined;
     return [
       {
         id: "thinking",
@@ -124,10 +143,10 @@ export function FreshRoundDrawer({
             selected: !selection?.thinkingLevel,
             onSelect: () => setSelection(role, { thinkingLevel: undefined }),
           },
-          ...THINKING_LEVELS.map((level) => ({
+          ...support.levels.map((level) => ({
             id: level,
             label: THINKING_LABELS[level],
-            selected: selection?.thinkingLevel === level,
+            selected: clamped === level,
             onSelect: () => setSelection(role, { thinkingLevel: level }),
           })),
         ],
@@ -151,10 +170,16 @@ export function FreshRoundDrawer({
         const base = config?.config.roles[role].model;
         const [profileId, modelName] = selection.modelKey ? selection.modelKey.split("::") : [undefined, undefined];
         const profile = profileId ? profiles.find((item) => item.id === profileId) : undefined;
+        const support = thinkingSupportFor(role);
+        const resolvedThinking = selection.thinkingLevel
+          ? support.unsupported
+            ? "off"
+            : clampThinkingLevel(support.levels, selection.thinkingLevel)
+          : undefined;
         const model: ModelSpec = {
           provider: profile?.id ?? base?.provider ?? "",
           model: modelName ?? base?.model ?? "",
-          ...(selection.thinkingLevel ? { thinkingLevel: selection.thinkingLevel } : {}),
+          ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
         };
         roles[role] = { model };
       }
@@ -213,7 +238,11 @@ export function FreshRoundDrawer({
         ) : (
           ROLES.map(({ role, label }) => {
             const selection = selections[role];
-            const thinkingLabel = selection?.thinkingLevel ? THINKING_LABELS[selection.thinkingLevel] : "默认";
+            const support = thinkingSupportFor(role);
+            const clampedLevel = selection?.thinkingLevel
+              ? clampThinkingLevel(support.levels, selection.thinkingLevel)
+              : undefined;
+            const thinkingLabel = clampedLevel ? THINKING_LABELS[clampedLevel] : "默认";
             return (
               <Field key={role} label={label}>
                 <div className="flex items-center gap-2">
@@ -238,27 +267,39 @@ export function FreshRoundDrawer({
                     )}
                   </PopoverMenu>
 
-                  <PopoverMenu
-                    label={`${label} 思考强度`}
-                    groups={thinkingGroupsFor(role)}
-                    align="end"
-                    width={180}
-                  >
-                    {({ ref, open: menuOpen, toggle }) => (
-                      <button
-                        ref={ref}
-                        type="button"
-                        onClick={toggle}
-                        aria-expanded={menuOpen}
-                        aria-haspopup="menu"
-                        aria-label={`${label} 思考强度`}
-                        className={cx(CONTROL_CLASS, "shrink-0")}
-                      >
-                        <span>思考 · {thinkingLabel}</span>
-                        <ChevronDown className="size-3.5 shrink-0 text-faint" />
-                      </button>
-                    )}
-                  </PopoverMenu>
+                  {support.unsupported ? (
+                    <button
+                      type="button"
+                      disabled
+                      aria-label={`${label} 思考强度`}
+                      title="当前模型不支持推理思考强度调节"
+                      className="flex h-8 shrink-0 cursor-not-allowed items-center rounded-lg border border-line bg-subtle px-2.5 text-[12.5px] text-faint"
+                    >
+                      <span>思考 · 不支持</span>
+                    </button>
+                  ) : (
+                    <PopoverMenu
+                      label={`${label} 思考强度`}
+                      groups={thinkingGroupsFor(role)}
+                      align="end"
+                      width={180}
+                    >
+                      {({ ref, open: menuOpen, toggle }) => (
+                        <button
+                          ref={ref}
+                          type="button"
+                          onClick={toggle}
+                          aria-expanded={menuOpen}
+                          aria-haspopup="menu"
+                          aria-label={`${label} 思考强度`}
+                          className={cx(CONTROL_CLASS, "shrink-0")}
+                        >
+                          <span>思考 · {thinkingLabel}</span>
+                          <ChevronDown className="size-3.5 shrink-0 text-faint" />
+                        </button>
+                      )}
+                    </PopoverMenu>
+                  )}
                 </div>
               </Field>
             );

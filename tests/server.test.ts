@@ -959,7 +959,7 @@ with zipfile.ZipFile(sym_path, "w") as zf:
           api: "openai-completions",
           baseUrl: "https://api.deepseek.com/v1",
           apiKeyEnv: "DEEPSEEK_API_KEY",
-          models: ["deepseek-flash"],
+          models: ["deepseek-flash", "deepseek-v4-flash", "gpt-4o", "claude-opus-4-6"],
           enabled: true,
           apiKey: "sk-supersecret-test-9999",
         },
@@ -970,6 +970,22 @@ with zipfile.ZipFile(sym_path, "w") as zf:
     expect(saved.hasApiKey).toBe(true);
     expect(saved.apiKeySource).toBe("vault");
     expect(saved.apiKeyMasked).toContain("••••");
+    expect(saved.modelCapabilities["deepseek-v4-flash"]).toEqual({
+      reasoning: true,
+      thinkingLevels: ["off", "high", "xhigh"],
+      source: "pi",
+    });
+    expect(saved.modelCapabilities["gpt-4o"]).toEqual({
+      reasoning: false,
+      thinkingLevels: ["off"],
+      source: "pi",
+    });
+    expect(saved.modelCapabilities["claude-opus-4-6"]).toEqual({
+      reasoning: true,
+      thinkingLevels: ["off", "minimal", "low", "medium", "high", "xhigh"],
+      source: "pi",
+    });
+    expect(saved.modelCapabilities["deepseek-flash"]?.thinkingLevels).toContain("high");
     expect(JSON.stringify(saveRes.body)).not.toContain("sk-supersecret-test-9999");
 
     // Verify 0600 secrets.json was written and config.yaml does NOT hold plaintext

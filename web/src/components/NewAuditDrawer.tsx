@@ -18,6 +18,7 @@ import { errorMessage, isAbortError } from "../lib/errors";
 import { formatRelative, formatUsd, shortId } from "../lib/format";
 import { projectSourceLabel, projectSourceSummary } from "../lib/projectDisplay";
 import { useApp } from "../lib/store";
+import { clampThinkingLevel, resolveThinkingSupport, THINKING_LABELS } from "../lib/thinking";
 import { useConfig } from "../lib/useConfig";
 import { useProjects } from "../lib/useProjects";
 import type { ModelSpec, RoleConfig, RoleName, ThinkingLevel } from "../types/domain";
@@ -28,17 +29,6 @@ type ScanMode = "static" | "dynamic";
 const MODES: Record<ScanMode, { label: string; dynamic: boolean }> = {
   static: { label: "静态深度审计", dynamic: false },
   dynamic: { label: "全流程动态验证（含容器 PoC）", dynamic: true },
-};
-
-const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
-
-const THINKING_LABELS: Record<ThinkingLevel, string> = {
-  off: "关闭",
-  minimal: "极低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
 };
 
 interface RoleOverride {
@@ -355,20 +345,30 @@ export function NewAuditDrawer() {
         if (!override || (!override.provider && !override.model && !override.thinkingLevel)) continue;
         const baseModel = config?.config.roles[role].model;
         const profile = override.provider ? findProfile(override.provider) : null;
+        const resolvedProvider = profile ? profile.id : (override.provider || (baseModel?.provider ?? ""));
+        const resolvedModel = profile
+          ? (override.model || profile.models[0] || (baseModel?.model ?? ""))
+          : (override.model || (baseModel?.model ?? ""));
+        const support = resolveThinkingSupport(profiles, resolvedProvider, resolvedModel);
+        const resolvedThinking = override.thinkingLevel
+          ? support.unsupported
+            ? "off"
+            : clampThinkingLevel(support.levels, override.thinkingLevel)
+          : undefined;
         const model: ModelSpec = profile
           ? {
-              provider: profile.id,
-              model: override.model || profile.models[0] || (baseModel?.model ?? ""),
+              provider: resolvedProvider,
+              model: resolvedModel,
               api: profile.api,
               baseUrl: profile.baseUrl,
               apiKeyEnv: profile.apiKeyEnv,
               family: profile.family,
-              ...(override.thinkingLevel ? { thinkingLevel: override.thinkingLevel } : {}),
+              ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
             }
           : {
-              provider: override.provider || (baseModel?.provider ?? ""),
-              model: override.model || (baseModel?.model ?? ""),
-              ...(override.thinkingLevel ? { thinkingLevel: override.thinkingLevel } : {}),
+              provider: resolvedProvider,
+              model: resolvedModel,
+              ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
             };
         roles[role] = { model };
       }
@@ -669,6 +669,16 @@ export function NewAuditDrawer() {
                   const baseModel = config?.config.roles[role].model;
                   const selectedProfile = override.provider ? findProfile(override.provider) : null;
                   const effectiveProfile = selectedProfile ?? findProfile(baseModel?.provider);
+                  const effectiveProviderKey = override.provider || baseModel?.provider;
+                  const effectiveModelId = override.model || baseModel?.model;
+                  const thinkingSupport = resolveThinkingSupport(
+                    profiles,
+                    effectiveProviderKey,
+                    effectiveModelId,
+                  );
+                  const effectiveOverrideThinking = override.thinkingLevel
+                    ? clampThinkingLevel(thinkingSupport.levels, override.thinkingLevel)
+                    : undefined;
                   const enabledProfiles = profiles.filter((item) => item.enabled);
                   const otherProfiles = profiles.filter((item) => !item.enabled);
                   const toProviderItem = (item: ProviderProfileWithStatus) => ({
@@ -678,13 +688,23 @@ export function NewAuditDrawer() {
                     dot: (item.hasApiKey ? "ok" : "warn") as "ok" | "warn",
                     hint: item.hasApiKey ? undefined : "无密钥",
                     selected: override.provider === item.id,
-                    onSelect: () =>
+                    onSelect: () => {
+                      const nextModelId = item.models.includes(override.model)
+                        ? override.model
+                        : (item.models[0] ?? "");
+                      const nextSupport = resolveThinkingSupport(profiles, item.id, nextModelId);
                       setOverride(role, {
                         provider: item.id,
-                        model: item.models.includes(override.model)
-                          ? override.model
-                          : (item.models[0] ?? ""),
-                      }),
+                        model: nextModelId,
+                        ...(override.thinkingLevel
+                          ? {
+                              thinkingLevel: nextSupport.unsupported
+                                ? undefined
+                                : clampThinkingLevel(nextSupport.levels, override.thinkingLevel),
+                            }
+                          : {}),
+                      });
+                    },
                   });
                   const providerGroups: PopoverGroup[] = [
                     {
@@ -729,7 +749,23 @@ export function NewAuditDrawer() {
                               label: item,
                               mono: true,
                               selected: override.model === item,
-                              onSelect: () => setOverride(role, { model: item }),
+                              onSelect: () => {
+                                const nextSupport = resolveThinkingSupport(
+                                  profiles,
+                                  effectiveProviderKey,
+                                  item,
+                                );
+                                setOverride(role, {
+                                  model: item,
+                                  ...(override.thinkingLevel
+                                    ? {
+                                        thinkingLevel: nextSupport.unsupported
+                                          ? undefined
+                                          : clampThinkingLevel(nextSupport.levels, override.thinkingLevel),
+                                      }
+                                    : {}),
+                                });
+                              },
                             })),
                           },
                         ]
@@ -832,47 +868,59 @@ export function NewAuditDrawer() {
                           </button>
                         )}
                       </PopoverMenu>
-                      <PopoverMenu
-                        label={`${ROLE_LABELS[role]} 思考强度`}
-                        align="end"
-                        width={180}
-                        groups={[
-                          {
-                            id: "thinking",
-                            items: [
-                              {
-                                id: "inherit",
-                                label: "沿用全局",
-                                selected: !override.thinkingLevel,
-                                onSelect: () => setOverride(role, { thinkingLevel: undefined }),
-                              },
-                              ...THINKING_LEVELS.map((level) => ({
-                                id: level,
-                                label: THINKING_LABELS[level],
-                                selected: override.thinkingLevel === level,
-                                onSelect: () => setOverride(role, { thinkingLevel: level }),
-                              })),
-                            ],
-                          },
-                        ]}
-                      >
-                        {({ ref, open: menuOpen, toggle }) => (
-                          <button
-                            ref={ref}
-                            type="button"
-                            onClick={toggle}
-                            aria-expanded={menuOpen}
-                            aria-haspopup="menu"
-                            aria-label={`${ROLE_LABELS[role]} 思考强度`}
-                            className="flint-focus inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line-control bg-canvas px-2.5 text-[13px] text-ink transition-colors duration-150 hover:border-line-hover"
-                          >
-                            <span>
-                              思考 · {override.thinkingLevel ? THINKING_LABELS[override.thinkingLevel] : "默认"}
-                            </span>
-                            <ChevronDown className="size-3.5 shrink-0 text-faint" />
-                          </button>
-                        )}
-                      </PopoverMenu>
+                      {thinkingSupport.unsupported ? (
+                        <button
+                          type="button"
+                          disabled
+                          aria-label={`${ROLE_LABELS[role]} 思考强度`}
+                          title="当前模型不支持推理思考强度调节"
+                          className="inline-flex h-8 shrink-0 cursor-not-allowed items-center gap-1.5 rounded-lg border border-line bg-subtle px-2.5 text-[12.5px] text-faint"
+                        >
+                          <span>思考 · 不支持</span>
+                        </button>
+                      ) : (
+                        <PopoverMenu
+                          label={`${ROLE_LABELS[role]} 思考强度`}
+                          align="end"
+                          width={180}
+                          groups={[
+                            {
+                              id: "thinking",
+                              items: [
+                                {
+                                  id: "inherit",
+                                  label: "沿用全局",
+                                  selected: !override.thinkingLevel,
+                                  onSelect: () => setOverride(role, { thinkingLevel: undefined }),
+                                },
+                                ...thinkingSupport.levels.map((level) => ({
+                                  id: level,
+                                  label: THINKING_LABELS[level],
+                                  selected: effectiveOverrideThinking === level,
+                                  onSelect: () => setOverride(role, { thinkingLevel: level }),
+                                })),
+                              ],
+                            },
+                          ]}
+                        >
+                          {({ ref, open: menuOpen, toggle }) => (
+                            <button
+                              ref={ref}
+                              type="button"
+                              onClick={toggle}
+                              aria-expanded={menuOpen}
+                              aria-haspopup="menu"
+                              aria-label={`${ROLE_LABELS[role]} 思考强度`}
+                              className="flint-focus inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line-control bg-canvas px-2.5 text-[13px] text-ink transition-colors duration-150 hover:border-line-hover"
+                            >
+                              <span>
+                                思考 · {effectiveOverrideThinking ? THINKING_LABELS[effectiveOverrideThinking] : "默认"}
+                              </span>
+                              <ChevronDown className="size-3.5 shrink-0 text-faint" />
+                            </button>
+                          )}
+                        </PopoverMenu>
+                      )}
                     </div>
                   );
                 })}

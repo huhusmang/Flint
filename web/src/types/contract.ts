@@ -42,10 +42,17 @@ export interface ProviderProfile {
   enabled: boolean;
 }
 
+export interface ModelThinkingCapabilities {
+  reasoning: boolean | "unknown";
+  thinkingLevels: ThinkingLevel[];
+  source: "pi" | "models.dev" | "unknown";
+}
+
 export interface ProviderProfileWithStatus extends ProviderProfile {
   hasApiKey: boolean;
   apiKeySource: "vault" | "env" | "none";
   apiKeyMasked?: string;
+  modelCapabilities?: Record<string, ModelThinkingCapabilities>;
 }
 
 export interface SaveProviderProfileInput extends ProviderProfile {

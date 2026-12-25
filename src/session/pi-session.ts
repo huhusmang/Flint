@@ -21,6 +21,7 @@ import {
 } from "@mariozechner/pi-coding-agent";
 import type { DeliveryBehavior, ModelSpec } from "../types.js";
 import { resolveApiKeyForModel } from "../config.js";
+import { piClampThinkingLevel, resolveModelCapabilities } from "../model-capabilities.js";
 import { calculateUsageCostUsd, resolveModelPricing } from "../pricing.js";
 import { buildVirtualSkillMounts } from "../roles/skills.js";
 import { StaticSandboxRunner } from "../sandbox/static.js";
@@ -123,7 +124,7 @@ export function resolveTerminalAssistantDelivery(input: {
   return "";
 }
 
-function resolvePiModel(
+export function resolvePiModel(
   registry: ModelRegistry,
   spec: ModelSpec,
   apiKey?: string,
@@ -135,8 +136,10 @@ function resolvePiModel(
   userExplicitContextWindow?: number;
   catalogContextWindow?: number;
 } {
-  const builtin = registry.find(spec.provider, spec.model);
-  const resolvedPricing = resolveModelPricing(spec, builtin?.cost);
+  const directBuiltin = registry.find(spec.provider, spec.model);
+  const capabilities = resolveModelCapabilities(spec, contextLimitsBaseDir);
+  const builtin = directBuiltin ?? capabilities.builtin;
+  const resolvedPricing = resolveModelPricing(spec, builtin?.cost, new Date(), contextLimitsBaseDir);
   const contextLimitKey = buildContextLimitKey(spec);
   const catalogContextWindow = builtin?.contextWindow ?? resolvedPricing.contextWindow;
   const { contextWindow } = resolveEffectiveContextWindow({
@@ -146,11 +149,11 @@ function resolvePiModel(
     baseDir: contextLimitsBaseDir,
   });
 
-  if (builtin && !spec.baseUrl && !spec.api) {
+  if (directBuiltin && !spec.baseUrl && !spec.api) {
     // Patch cost and empirically-calibrated context window on a shallow clone
     return {
       model: {
-        ...builtin,
+        ...directBuiltin,
         cost: {
           input: resolvedPricing.input,
           output: resolvedPricing.output,
@@ -158,9 +161,9 @@ function resolvePiModel(
           cacheWrite: resolvedPricing.cacheWrite,
         },
         contextWindow,
-        maxTokens: spec.maxTokens ?? builtin.maxTokens ?? resolvedPricing.maxOutput ?? 65536,
+        maxTokens: spec.maxTokens ?? directBuiltin.maxTokens ?? resolvedPricing.maxOutput ?? 65536,
       },
-      builtinCost: builtin.cost,
+      builtinCost: directBuiltin.cost,
       contextLimitKey,
       userExplicitContextWindow: spec.contextWindow,
       catalogContextWindow,
@@ -191,6 +194,21 @@ function resolvePiModel(
         ? "google-generative-ai"
         : "openai-completions");
 
+  const resolvedReasoning =
+    capabilities.reasoning === true
+      ? true
+      : capabilities.reasoning === false
+        ? false
+        : spec.thinkingLevel !== "off";
+
+  // Preserve Pi's native thinkingLevelMap & OpenAI-completions compat across custom proxies/relays
+  // (prevents silently clamping `xhigh -> max` to `high` or dropping DeepSeek thinkingFormat on proxies).
+  const inheritedThinkingLevelMap = capabilities.thinkingLevelMap ?? builtin?.thinkingLevelMap;
+  const inheritedCompat =
+    api === "openai-completions" && builtin?.api === "openai-completions"
+      ? (capabilities.compat ?? builtin?.compat)
+      : undefined;
+
   registry.registerProvider(spec.provider, {
     baseUrl,
     apiKey: apiKey || "flint-placeholder-key",
@@ -201,7 +219,9 @@ function resolvePiModel(
         name: builtin?.name ?? spec.model,
         api,
         baseUrl,
-        reasoning: builtin?.reasoning ?? spec.thinkingLevel !== "off",
+        reasoning: resolvedReasoning,
+        ...(inheritedThinkingLevelMap ? { thinkingLevelMap: inheritedThinkingLevelMap } : {}),
+        ...(inheritedCompat ? { compat: inheritedCompat as any } : {}),
         input: builtin?.input ?? ["text"],
         cost: {
           input: resolvedPricing.input,
@@ -579,7 +599,7 @@ export function createPiAgentSessionFactory(deps: {
       authStorage,
       modelRegistry,
       model: piModel,
-      thinkingLevel: opts.model.thinkingLevel ?? "medium",
+      thinkingLevel: piClampThinkingLevel(piModel, opts.model.thinkingLevel ?? "medium"),
       noTools: "builtin",
       customTools: [...piNativeTools, ...flintCustomTools],
       resourceLoader,

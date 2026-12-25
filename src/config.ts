@@ -15,6 +15,7 @@ import type {
 } from "./types.js";
 import type {
   FlintSavedConfig,
+  ModelThinkingCapabilities,
   ProviderCatalogItem,
   ProviderFetchModelsRequest,
   ProviderFetchModelsResponse,
@@ -25,6 +26,7 @@ import type {
   SaveProviderProfileInput,
   StartRunRequest,
 } from "./api/contract.js";
+import { resolveModelCapabilities } from "./model-capabilities.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -373,13 +375,37 @@ export function resolveProviderProfiles(
     }
   }
 
+  const baseDir = configPath ? path.dirname(path.resolve(configPath)) : undefined;
   return [...map.values()].map((profile) => {
     const keyInfo = resolveProviderKeyInfo(profile, configPath);
+    const modelIds = new Set(profile.models);
+    for (const roleCfg of Object.values(config.roles)) {
+      const rp = roleCfg.model.provider.toLowerCase();
+      if (
+        roleCfg.model.model &&
+        (rp === profile.id.toLowerCase() || rp === profile.provider.toLowerCase())
+      ) {
+        modelIds.add(roleCfg.model.model);
+      }
+    }
+    const modelCapabilities: Record<string, ModelThinkingCapabilities> = {};
+    for (const modelId of modelIds) {
+      const caps = resolveModelCapabilities(
+        { provider: profile.provider, model: modelId },
+        baseDir,
+      );
+      modelCapabilities[modelId] = {
+        reasoning: caps.reasoning,
+        thinkingLevels: caps.thinkingLevels,
+        source: caps.source,
+      };
+    }
     return {
       ...profile,
       hasApiKey: Boolean(keyInfo.key),
       apiKeySource: keyInfo.source,
       apiKeyMasked: keyInfo.masked,
+      modelCapabilities,
     };
   });
 }

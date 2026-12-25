@@ -31,6 +31,7 @@ export interface RateCard {
   };
   contextWindow?: number;
   maxOutput?: number;
+  reasoning?: boolean;
 }
 
 export interface PersistedModelsCatalog {
@@ -64,6 +65,7 @@ export interface ModelUnitPricing {
   tier?: "peak" | "off-peak";
   contextWindow?: number;
   maxOutput?: number;
+  reasoning?: boolean;
 }
 
 export interface PricingCatalogStatus {
@@ -236,6 +238,9 @@ function parseRateCard(rawModel: unknown): RateCard | null {
   if (limit && typeof limit === "object") {
     if (typeof limit.context === "number" && limit.context > 0) card.contextWindow = limit.context;
     if (typeof limit.output === "number" && limit.output > 0) card.maxOutput = limit.output;
+  }
+  if (typeof m.reasoning === "boolean") {
+    card.reasoning = m.reasoning;
   }
   return card;
 }
@@ -416,6 +421,7 @@ function applyDeepSeekTodIfNeeded(
       tier: peak ? "peak" : "off-peak",
       contextWindow: card.contextWindow,
       maxOutput: card.maxOutput,
+      reasoning: card.reasoning,
     };
   }
   return {
@@ -428,6 +434,7 @@ function applyDeepSeekTodIfNeeded(
     source,
     contextWindow: card.contextWindow,
     maxOutput: card.maxOutput,
+    reasoning: card.reasoning,
   };
 }
 

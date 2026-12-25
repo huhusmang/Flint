@@ -24,8 +24,14 @@ import { errorMessage, isAbortError } from "../lib/errors";
 import { formatUsd, shortId } from "../lib/format";
 import { compactHostPaths } from "../lib/paths";
 import { useApp } from "../lib/store";
+import { clampThinkingLevel, resolveThinkingSupport, THINKING_LABELS } from "../lib/thinking";
 import { useConfig } from "../lib/useConfig";
-import type { ChatMessageRecord, ChatSessionDetail, RunDetail } from "../types/contract";
+import type {
+  ChatMessageRecord,
+  ChatSessionDetail,
+  ProviderProfileWithStatus,
+  RunDetail,
+} from "../types/contract";
 import type { AgentTaskRecord, ClaimRecord, RoleName, ThinkingLevel } from "../types/domain";
 
 export interface SideChatDrawerProps {
@@ -54,15 +60,6 @@ const AGENT_PROFILES: Record<RoleName, AgentProfile> = {
 };
 
 const AGENT_ORDER: RoleName[] = ["investigator", "lead", "adversary", "verifier"];
-const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
-const THINKING_LABELS: Record<ThinkingLevel, string> = {
-  off: "关闭",
-  minimal: "极低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
-};
 
 const COMPOSER_PILL_CLASS =
   "flint-focus inline-flex h-7 max-w-[168px] items-center gap-1.5 rounded-lg px-2 text-[12px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink";
@@ -148,6 +145,7 @@ export function SideChatDrawer({
   const [loadingSession, setLoadingSession] = useState(false);
   const [agentRole, setAgentRole] = useState<RoleName>(defaultRole);
   const [thinkingOverride, setThinkingOverride] = useState<ThinkingLevel | null>(null);
+  const [providers, setProviders] = useState<ProviderProfileWithStatus[]>([]);
   const [draft, setDraft] = useState("");
   const [pendingUser, setPendingUser] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -164,7 +162,29 @@ export function SideChatDrawer({
     (role: RoleName): ThinkingLevel => config?.config.roles[role]?.model.thinkingLevel ?? "high",
     [config],
   );
-  const activeThinking = thinkingOverride ?? thinkingForRole(agentRole);
+  const activeRoleModel = config?.config.roles[agentRole]?.model;
+  const thinkingSupport = useMemo(
+    () => resolveThinkingSupport(providers, activeRoleModel?.provider, activeRoleModel?.model),
+    [providers, activeRoleModel?.provider, activeRoleModel?.model],
+  );
+  const activeThinking = clampThinkingLevel(
+    thinkingSupport.levels,
+    thinkingOverride ?? thinkingForRole(agentRole),
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    api
+      .getProviders(controller.signal)
+      .then((response) => {
+        if (!controller.signal.aborted) setProviders(response.providers);
+      })
+      .catch((cause: unknown) => {
+        if (isAbortError(cause)) return;
+      });
+    return () => controller.abort();
+  }, [open]);
 
   // Reset scope and preferred role whenever drawer opens or target focus changes
   useEffect(() => {
@@ -263,7 +283,7 @@ export function SideChatDrawer({
       {
         id: "thinking",
         label: "思考强度",
-        items: THINKING_LEVELS.map((level) => ({
+        items: thinkingSupport.levels.map((level) => ({
           id: level,
           label: THINKING_LABELS[level],
           selected: level === activeThinking,
@@ -271,7 +291,7 @@ export function SideChatDrawer({
         })),
       },
     ],
-    [activeThinking],
+    [thinkingSupport.levels, activeThinking],
   );
 
   const startFreshSession = () => {
@@ -536,22 +556,38 @@ export function SideChatDrawer({
                 )}
               </PopoverMenu>
 
-              <PopoverMenu label="思考强度" groups={thinkingGroups} side="top" align="start" width={150}>
-                {({ ref, open: menuOpen, toggle }) => (
-                  <button
-                    ref={ref}
-                    type="button"
-                    aria-label="选择思考强度"
-                    aria-expanded={menuOpen}
-                    onClick={toggle}
-                    className={cx(COMPOSER_PILL_CLASS, menuOpen && "bg-hover text-ink")}
-                  >
-                    <Brain className="size-3.5 shrink-0 text-faint" />
-                    <span className="truncate">{THINKING_LABELS[activeThinking]}</span>
-                    <ChevronDown className="size-3 shrink-0 text-faint" />
-                  </button>
-                )}
-              </PopoverMenu>
+              {thinkingSupport.unsupported ? (
+                <button
+                  type="button"
+                  disabled
+                  aria-label="思考强度"
+                  title="当前模型不支持推理思考强度调节"
+                  className={cx(
+                    COMPOSER_PILL_CLASS,
+                    "cursor-not-allowed opacity-50 hover:bg-transparent hover:text-muted",
+                  )}
+                >
+                  <Brain className="size-3.5 shrink-0 text-faint" />
+                  <span className="truncate">不支持</span>
+                </button>
+              ) : (
+                <PopoverMenu label="思考强度" groups={thinkingGroups} side="top" align="start" width={150}>
+                  {({ ref, open: menuOpen, toggle }) => (
+                    <button
+                      ref={ref}
+                      type="button"
+                      aria-label="选择思考强度"
+                      aria-expanded={menuOpen}
+                      onClick={toggle}
+                      className={cx(COMPOSER_PILL_CLASS, menuOpen && "bg-hover text-ink")}
+                    >
+                      <Brain className="size-3.5 shrink-0 text-faint" />
+                      <span className="truncate">{THINKING_LABELS[activeThinking]}</span>
+                      <ChevronDown className="size-3 shrink-0 text-faint" />
+                    </button>
+                  )}
+                </PopoverMenu>
+              )}
 
               <span className="flex-1" />
 

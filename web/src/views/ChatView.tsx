@@ -29,6 +29,7 @@ import { formatRelative, formatUsd, shortId } from "../lib/format";
 import { compactHostPaths } from "../lib/paths";
 import { findProjectForRun, projectHasRun, projectSourceSummary, runProjectName } from "../lib/projectDisplay";
 import { useApp } from "../lib/store";
+import { clampThinkingLevel, resolveThinkingSupport, THINKING_LABELS } from "../lib/thinking";
 import { useConfig } from "../lib/useConfig";
 import { useMediaQuery } from "../lib/useMediaQuery";
 import type {
@@ -65,17 +66,6 @@ const AGENT_PROFILES: Record<RoleName, AgentProfile> = {
 };
 
 const AGENT_ORDER: RoleName[] = ["investigator", "lead", "adversary", "verifier"];
-
-const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
-
-const THINKING_LABELS: Record<ThinkingLevel, string> = {
-  off: "关闭",
-  minimal: "极低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
-};
 
 /** Survives remounts, so re-entering Chat never replays an intent that was already consumed. */
 let consumedIntentNonce = 0;
@@ -238,8 +228,12 @@ export function ChatView() {
   );
 
   const thinkingForRole = useCallback(
-    (role: RoleName): ThinkingLevel => roleModel(role)?.thinkingLevel ?? "high",
-    [roleModel],
+    (role: RoleName): ThinkingLevel => {
+      const spec = roleModel(role);
+      const support = resolveThinkingSupport(providers, spec?.provider, spec?.model);
+      return clampThinkingLevel(support.levels, spec?.thinkingLevel ?? "high");
+    },
+    [roleModel, providers],
   );
 
   const loadList = useCallback(async (signal?: AbortSignal) => {
@@ -385,9 +379,24 @@ export function ChatView() {
     if (boundProject && boundProject.id !== projectId) setProjectId(boundProject.id);
   }, [boundProject, projectId]);
 
+  const selectedModel = useMemo(() => {
+    if (!modelKey) return null;
+    const [provider, model] = modelKey.split("::");
+    return { provider, model: model ?? "" };
+  }, [modelKey]);
+
   const agentSpec = roleModel(agentRole);
   const agentDefaultModel = agentSpec?.model ?? "";
-  const effectiveThinking: ThinkingLevel = thinkingOverride ?? thinkingForRole(agentRole);
+  const activeProviderKey = selectedModel?.provider || agentSpec?.provider;
+  const activeModelId = selectedModel?.model || agentDefaultModel;
+  const thinkingSupport = useMemo(
+    () => resolveThinkingSupport(providers, activeProviderKey, activeModelId),
+    [providers, activeProviderKey, activeModelId],
+  );
+  const effectiveThinking: ThinkingLevel = clampThinkingLevel(
+    thinkingSupport.levels,
+    thinkingOverride ?? thinkingForRole(agentRole),
+  );
   const profile = AGENT_PROFILES[agentRole];
   const AgentIcon = profile.icon;
 
@@ -514,7 +523,7 @@ export function ChatView() {
       {
         id: "thinking",
         label: "思考强度",
-        items: THINKING_LEVELS.map((level) => ({
+        items: thinkingSupport.levels.map((level) => ({
           id: level,
           label: THINKING_LABELS[level],
           selected: effectiveThinking === level,
@@ -522,14 +531,8 @@ export function ChatView() {
         })),
       },
     ],
-    [effectiveThinking],
+    [thinkingSupport.levels, effectiveThinking],
   );
-
-  const selectedModel = useMemo(() => {
-    if (!modelKey) return null;
-    const [provider, model] = modelKey.split("::");
-    return { provider, model: model ?? "" };
-  }, [modelKey]);
 
   const activeModelLabel = selectedModel?.model || agentDefaultModel || "未配置";
 
@@ -752,23 +755,36 @@ export function ChatView() {
               )}
             </PopoverMenu>
 
-            <PopoverMenu label="思考强度" groups={thinkingGroups} align="end" side="top" width={180}>
-              {({ ref, open, toggle }) => (
-                <button
-                  ref={ref}
-                  type="button"
-                  onClick={toggle}
-                  aria-expanded={open}
-                  aria-haspopup="menu"
-                  aria-label="思考强度"
-                  className={OVERRIDE_PILL_CLASS}
-                >
-                  <Brain className="size-3.5 shrink-0 text-faint" />
-                  <span className="truncate">{THINKING_LABELS[effectiveThinking]}</span>
-                  <ChevronDown className="size-3.5 shrink-0 text-faint" />
-                </button>
-              )}
-            </PopoverMenu>
+            {thinkingSupport.unsupported ? (
+              <button
+                type="button"
+                disabled
+                aria-label="思考强度"
+                title="当前模型不支持推理思考强度调节"
+                className={cx(OVERRIDE_PILL_CLASS, "cursor-not-allowed opacity-50 hover:bg-transparent hover:text-muted")}
+              >
+                <Brain className="size-3.5 shrink-0 text-faint" />
+                <span className="truncate">不支持</span>
+              </button>
+            ) : (
+              <PopoverMenu label="思考强度" groups={thinkingGroups} align="end" side="top" width={180}>
+                {({ ref, open, toggle }) => (
+                  <button
+                    ref={ref}
+                    type="button"
+                    onClick={toggle}
+                    aria-expanded={open}
+                    aria-haspopup="menu"
+                    aria-label="思考强度"
+                    className={OVERRIDE_PILL_CLASS}
+                  >
+                    <Brain className="size-3.5 shrink-0 text-faint" />
+                    <span className="truncate">{THINKING_LABELS[effectiveThinking]}</span>
+                    <ChevronDown className="size-3.5 shrink-0 text-faint" />
+                  </button>
+                )}
+              </PopoverMenu>
+            )}
 
             <button
               type="button"
@@ -1050,7 +1066,9 @@ export function ChatView() {
                 </div>
                 <div className="flex items-baseline justify-between gap-3">
                   <dt className="shrink-0 text-[11.5px] text-faint">思考强度</dt>
-                  <dd className="text-[12px] text-muted">{THINKING_LABELS[effectiveThinking]}</dd>
+                  <dd className="text-[12px] text-muted">
+                    {thinkingSupport.unsupported ? "不支持" : THINKING_LABELS[effectiveThinking]}
+                  </dd>
                 </div>
               </dl>
               <button
