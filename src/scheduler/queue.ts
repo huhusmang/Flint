@@ -1,4 +1,5 @@
 import type { AgentTaskRecord, ChildTaskStatus } from "../types.js";
+import { isTransientProviderGenerationFault } from "../session/context-limits.js";
 
 export interface QueuedTaskExecution {
   record: AgentTaskRecord;
@@ -45,7 +46,11 @@ export async function withExponentialBackoff<T>(
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      if (attempt >= maxAttempts || !TRANSIENT_ERROR_RE.test(msg) || opts.signal?.aborted) {
+      if (
+        attempt >= maxAttempts ||
+        (!TRANSIENT_ERROR_RE.test(msg) && !isTransientProviderGenerationFault(msg)) ||
+        opts.signal?.aborted
+      ) {
         throw err;
       }
       const jitter = Math.floor(Math.random() * 250);

@@ -136,6 +136,9 @@ export async function createFlintOperations(
   const verifiedReal = path.join(auditReal, "verified");
   const envNotesReal = path.join(verifiedReal, "_env");
   const logsReal = path.join(auditReal, "logs");
+  const compactRootReal = path.join(logsReal, "compact");
+  const safeSelfAgent = sanitizePathSegment(opts.agentId);
+  const ownCompactDirReal = path.join(compactRootReal, safeSelfAgent);
 
   await Promise.all([
     fs.mkdir(factsReal, { recursive: true }),
@@ -240,8 +243,21 @@ export async function createFlintOperations(
       throw new Error(`Access denied: internal blackboard index is not directly readable.`);
     }
     if (isWithin(real, logsReal)) {
+      if (isWithin(real, compactRootReal)) {
+        if (opts.role === "lead") return;
+        // Every non-lead role may read/grep ONLY inside its own compaction archive directory
+        if (isWithin(real, ownCompactDirReal)) return;
+        throw new Error(
+          `Access denied: ${opts.agentId} may only read its own compaction archives under /audit/logs/compact/${safeSelfAgent}/.`,
+        );
+      }
       if (opts.role !== "lead" && opts.role !== "verifier") {
         throw new Error(`Access denied: /audit/logs/ is isolated from ${opts.role}.`);
+      }
+      if (opts.role === "verifier" && isSearchRoot && real === logsReal) {
+        throw new Error(
+          `Access denied: verifier cannot search raw /audit/logs root; read specific sandbox-prepare logs or /audit/logs/compact/${safeSelfAgent}/.`,
+        );
       }
       return;
     }
@@ -602,6 +618,7 @@ export async function createFlintOperations(
           }
           return await opts.dockerRuntime.execVerifierCommand({
             claimId: effectiveClaimId ?? opts.agentId,
+            agentId: opts.agentId,
             command,
             timeoutSec: execOpts.timeout,
             signal: execOpts.signal,

@@ -406,6 +406,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
    */
   async execVerifierCommand(input: {
     claimId: string;
+    agentId?: string;
     command: string;
     image?: string;
     useInternalNetwork?: boolean;
@@ -461,11 +462,25 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       `${verifiedClaimDir}:/audit/verified/${safeClaim}:rw`,
       "-v",
       `${envNotesDir}:/audit/verified/_env:ro`,
+    ];
+
+    if (input.agentId) {
+      const safeAgent = sanitizePathSegment(input.agentId);
+      const ownCompactDir = path.join(this.opts.auditDir, "logs", "compact", safeAgent);
+      try {
+        await fs.access(ownCompactDir);
+        args.push("-v", `${ownCompactDir}:/audit/logs/compact/${safeAgent}:ro`);
+      } catch {
+        // no compaction archives yet for this verifier
+      }
+    }
+
+    args.push(
       "-w",
       "/work",
       image,
       ...preferBashShellArgs(input.command),
-    ];
+    );
 
     try {
       return await this.spawnDocker(args, {

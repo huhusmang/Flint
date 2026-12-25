@@ -116,7 +116,67 @@ interface ActiveChildState {
   currentTurnText: string;
   terminalTurnText: string;
   lastAssistantSnippet: string;
+  toolCallCounts: Map<string, number>;
+  lastStopReason?: string;
   watchdogCooldown: Record<WatchdogAlertReason, { count: number; nextAllowedAtMs: number }>;
+}
+
+/**
+ * Pure diagnostic receipt builder when a subagent exits without writing a terminal prose answer.
+ * Surfaces objective execution facts (turns, tool counts, stopReason, written artifacts, last error)
+ * so Lead never mistakes an aborted/truncated empty exit for a clean completion.
+ */
+export function describeEmptyChildDelivery(input: {
+  role: RoleName;
+  turns: number;
+  toolCallCounts: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  stopReason?: string;
+  artifactsWritten: readonly string[];
+  recentErrors?: ReadonlyArray<{ toolName: string; detail: string }>;
+}): string {
+  const entries =
+    input.toolCallCounts instanceof Map
+      ? [...input.toolCallCounts.entries()]
+      : Object.entries(input.toolCallCounts);
+  const totalTools = entries.reduce((sum, [, count]) => sum + count, 0);
+
+  const parts: string[] = [
+    `[INCOMPLETE — empty final response] Subagent (${input.role}) ended without writing a final answer.`,
+  ];
+
+  if (totalTools > 0) {
+    const breakdown = entries
+      .filter(([, count]) => count > 0)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([name, count]) => (count > 1 ? `${name}×${count}` : name))
+      .join(", ");
+    parts.push(`Executed ${totalTools} tool call(s) across ${input.turns} turn(s): ${breakdown}.`);
+  } else {
+    parts.push(`Executed 0 tool calls across ${input.turns} turn(s).`);
+  }
+
+  if (input.stopReason) {
+    if (input.stopReason === "length") {
+      parts.push("Finish reason: length (hit output token limit mid-response — consider re-running with a narrower scope).");
+    } else {
+      parts.push(`Finish reason: ${input.stopReason}.`);
+    }
+  }
+
+  if (input.artifactsWritten.length > 0) {
+    parts.push(`Written artifacts: ${input.artifactsWritten.join(", ")}.`);
+  }
+
+  const lastErr = input.recentErrors && input.recentErrors.length > 0
+    ? input.recentErrors[input.recentErrors.length - 1]
+    : undefined;
+  if (lastErr) {
+    const snippet = lastErr.detail.replace(/\s+/g, " ").trim();
+    parts.push(`Last tool error (${lastErr.toolName}): ${snippet}.`);
+  }
+
+  parts.push("Treat as INCOMPLETE: inspect any written artifacts or follow up / re-dispatch with narrower instructions.");
+  return parts.join(" ");
 }
 
 function seedChildCounterFromEvents(eventsFilePath: string): number {
@@ -723,6 +783,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       currentTurnText: "",
       terminalTurnText: "",
       lastAssistantSnippet: "",
+      toolCallCounts: new Map(),
       watchdogCooldown: {
         failure_loop: { count: 0, nextAllowedAtMs: 0 },
         tool_stall: { count: 0, nextAllowedAtMs: 0 },
@@ -904,18 +965,26 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       }
 
       const resolvedFinalText = finalText.trim() || child.terminalTurnText.trim();
+      const emptyReceipt = resolvedFinalText
+        ? undefined
+        : describeEmptyChildDelivery({
+            role: record.role,
+            turns: record.turns,
+            toolCallCounts: child.toolCallCounts,
+            stopReason: child.lastStopReason,
+            artifactsWritten: child.artifactsWritten,
+            recentErrors: child.recentErrors,
+          });
 
       if (record.role === "adversary" && record.claimId) {
-        return await this.finalizeAdversaryOutput(child, resolvedFinalText);
+        return await this.finalizeAdversaryOutput(child, resolvedFinalText, emptyReceipt);
       }
       if (record.role === "verifier" && record.claimId) {
-        return await this.finalizeVerifierOutput(record, resolvedFinalText);
+        return await this.finalizeVerifierOutput(record, resolvedFinalText, emptyReceipt);
       }
 
       if (resolvedFinalText) return resolvedFinalText;
-      return child.artifactsWritten.length > 0
-        ? `Completed ${record.role} task without a final text summary (inspect written artifacts: ${child.artifactsWritten.join(", ")}).`
-        : `Completed ${record.role} task without a final text summary.`;
+      return emptyReceipt!;
     } finally {
       child.activeTools.clear();
       // ALWAYS wait for real-time indexing to finish even if the child was cancelled/aborted!
@@ -1004,11 +1073,15 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     return sections.join("\n\n");
   }
 
-  private async finalizeAdversaryOutput(child: ActiveChildState, rawText: string): Promise<string> {
+  private async finalizeAdversaryOutput(
+    child: ActiveChildState,
+    rawText: string,
+    emptyReceipt?: string,
+  ): Promise<string> {
     const { record } = child;
     const claimId = record.claimId!;
     const claim = await this.deps.blackboard.getClaim(claimId, false);
-    if (!claim) return rawText;
+    if (!claim) return rawText || emptyReceipt || "";
 
     // P2-1 FIX: Guard against recording a stale v1 review against a newer v2 claim!
     const targetVersion = child.capturedClaimVersion ?? claim.version;
@@ -1022,7 +1095,10 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     } catch {
       parsed = {
         verdict: "NEED_EVIDENCE" as const,
-        summary: rawText.replace(/\s+/g, " ").trim() || "Adversary output lacked explicit verdict header.",
+        summary:
+          rawText.replace(/\s+/g, " ").trim() ||
+          emptyReceipt ||
+          "Adversary output lacked explicit verdict header.",
         counterEvidenceAnchors: [],
       };
     }
@@ -1049,10 +1125,14 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     return `Adversary Verdict for ${claimId} (v${targetVersion}): ${result.verdict} (${heterogeneous ? "heterogeneous" : "WARN: same-family"}) — ${result.summary}`;
   }
 
-  private async finalizeVerifierOutput(record: AgentTaskRecord, rawText: string): Promise<string> {
+  private async finalizeVerifierOutput(
+    record: AgentTaskRecord,
+    rawText: string,
+    emptyReceipt?: string,
+  ): Promise<string> {
     const claimId = record.claimId!;
     const claim = await this.deps.blackboard.getClaim(claimId, false);
-    if (!claim) return rawText;
+    if (!claim) return rawText || emptyReceipt || "";
 
     let parsed;
     try {
@@ -1061,7 +1141,10 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       parsed = {
         verdict: "ENV_BLOCKED" as const,
         tier: "L1" as const,
-        summary: rawText.replace(/\s+/g, " ").trim() || "Verifier output lacked explicit verdict header.",
+        summary:
+          rawText.replace(/\s+/g, " ").trim() ||
+          emptyReceipt ||
+          "Verifier output lacked explicit verdict header.",
         pocPath: undefined,
         pocCommand: undefined,
         missingDependencies: ["unstructured verifier response"],
@@ -1290,6 +1373,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         if (child) {
           // Prose streamed before a tool call is mid-loop narration, never final delivery
           child.terminalTurnText = "";
+          child.toolCallCounts.set(ev.toolName, (child.toolCallCounts.get(ev.toolName) ?? 0) + 1);
           const callKey = ev.toolCallId || `${ev.toolName}#${++child.toolFallbackSeq}`;
           child.activeTools.set(callKey, {
             toolCallId: callKey,
@@ -1380,6 +1464,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         if (child) {
           if (ev.text.trim()) {
             child.lastAssistantSnippet = ev.text.trim();
+          }
+          if (ev.stopReason) {
+            child.lastStopReason = ev.stopReason;
           }
           child.currentTurnText = "";
         }

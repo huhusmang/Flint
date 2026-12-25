@@ -20,7 +20,7 @@ export type SessionStreamEvent =
   | { type: "tool_end"; toolCallId?: string; toolName: string; isError: boolean; resultPreview: string }
   | { type: "user_message_started"; text: string }
   | { type: "usage"; usage: TokenUsageDelta }
-  | { type: "turn_end"; text: string }
+  | { type: "turn_end"; text: string; stopReason?: string }
   | { type: "error"; error: string };
 
 export interface SessionToolDefinition {

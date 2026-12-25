@@ -26,6 +26,20 @@ import { buildVirtualSkillMounts } from "../roles/skills.js";
 import { StaticSandboxRunner } from "../sandbox/static.js";
 import { DockerVerifierRuntime } from "../sandbox/docker.js";
 import { createFlintOperations } from "../sandbox/operations.js";
+import {
+  buildContextLimitKey,
+  isContextWindowOverflowError,
+  isTransientProviderGenerationFault,
+  parseContextOverflowBounds,
+  recordAcceptedContext,
+  recordRejectedContext,
+  resolveEffectiveContextWindow,
+} from "./context-limits.js";
+import {
+  type CompactionArchiveRef,
+  withCompactionArchiveBlock,
+  writeCompactionArchive,
+} from "./compaction-archive.js";
 import type {
   AgentSession,
   AgentSessionCreateOptions,
@@ -109,14 +123,31 @@ export function resolveTerminalAssistantDelivery(input: {
   return "";
 }
 
-function resolvePiModel(registry: ModelRegistry, spec: ModelSpec, apiKey?: string): {
+function resolvePiModel(
+  registry: ModelRegistry,
+  spec: ModelSpec,
+  apiKey?: string,
+  contextLimitsBaseDir?: string,
+): {
   model: Model<Api>;
   builtinCost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
+  contextLimitKey: string;
+  userExplicitContextWindow?: number;
+  catalogContextWindow?: number;
 } {
   const builtin = registry.find(spec.provider, spec.model);
   const resolvedPricing = resolveModelPricing(spec, builtin?.cost);
+  const contextLimitKey = buildContextLimitKey(spec);
+  const catalogContextWindow = builtin?.contextWindow ?? resolvedPricing.contextWindow;
+  const { contextWindow } = resolveEffectiveContextWindow({
+    key: contextLimitKey,
+    userExplicit: spec.contextWindow,
+    catalogWindow: catalogContextWindow,
+    baseDir: contextLimitsBaseDir,
+  });
+
   if (builtin && !spec.baseUrl && !spec.api) {
-    // Patch cost and optional window overrides on a shallow clone
+    // Patch cost and empirically-calibrated context window on a shallow clone
     return {
       model: {
         ...builtin,
@@ -126,11 +157,13 @@ function resolvePiModel(registry: ModelRegistry, spec: ModelSpec, apiKey?: strin
           cacheRead: resolvedPricing.cacheRead,
           cacheWrite: resolvedPricing.cacheWrite,
         },
-        contextWindow:
-          spec.contextWindow ?? builtin.contextWindow ?? resolvedPricing.contextWindow ?? 1_000_000,
+        contextWindow,
         maxTokens: spec.maxTokens ?? builtin.maxTokens ?? resolvedPricing.maxOutput ?? 65536,
       },
       builtinCost: builtin.cost,
+      contextLimitKey,
+      userExplicitContextWindow: spec.contextWindow,
+      catalogContextWindow,
     };
   }
 
@@ -176,8 +209,7 @@ function resolvePiModel(registry: ModelRegistry, spec: ModelSpec, apiKey?: strin
           cacheRead: resolvedPricing.cacheRead,
           cacheWrite: resolvedPricing.cacheWrite,
         },
-        contextWindow:
-          spec.contextWindow ?? builtin?.contextWindow ?? resolvedPricing.contextWindow ?? 1_000_000,
+        contextWindow,
         maxTokens: spec.maxTokens ?? builtin?.maxTokens ?? resolvedPricing.maxOutput ?? 65536,
       },
     ],
@@ -187,7 +219,13 @@ function resolvePiModel(registry: ModelRegistry, spec: ModelSpec, apiKey?: strin
   if (!registered) {
     throw new Error(`Failed to register model ${spec.provider}/${spec.model} in Pi ModelRegistry.`);
   }
-  return { model: registered, builtinCost: builtin?.cost };
+  return {
+    model: registered,
+    builtinCost: builtin?.cost,
+    contextLimitKey,
+    userExplicitContextWindow: spec.contextWindow,
+    catalogContextWindow,
+  };
 }
 
 /**
@@ -197,12 +235,17 @@ function resolvePiModel(registry: ModelRegistry, spec: ModelSpec, apiKey?: strin
  * - Isolated DefaultResourceLoader (noContextFiles/noExtensions/noSkills blocks untrusted /repo/AGENTS.md!)
  * - Real workingCwd passed to createAgentSession (P2-6) while ResourceLoader stays on auditDir
  * - Provider error propagation on stopReason === "error" | "aborted" (P0-8)
+ * - Empirical contextWindow self-learning + narrow transient 400 generation-fault recovery + lossless compaction archives
  * - Clean non-racing interrupt & user_message_started events for unread-steer protection (P0-9, P1-11)
  */
 export function createPiAgentSessionFactory(deps: {
   dockerRuntime?: DockerVerifierRuntime;
   staticSandboxMode?: "auto" | "bwrap" | "docker";
   unsafeHostBash?: boolean;
+  /** Optional override directory for persisted `context-limits.json` (used for isolated tests). */
+  contextLimitsBaseDir?: string;
+  /** Optional base delay (ms) for in-session transient generation-fault retries (default 1500ms). */
+  transientRetryBaseDelayMs?: number;
 }): AgentSessionFactory {
   return async (opts: AgentSessionCreateOptions): Promise<AgentSession> => {
     const isolatedAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), `flint-pi-${opts.agentId}-`));
@@ -214,7 +257,13 @@ export function createPiAgentSessionFactory(deps: {
     }
 
     const modelRegistry = ModelRegistry.inMemory(authStorage);
-    const { model: piModel, builtinCost } = resolvePiModel(modelRegistry, opts.model, apiKey);
+    const {
+      model: piModel,
+      builtinCost,
+      contextLimitKey,
+      userExplicitContextWindow,
+      catalogContextWindow,
+    } = resolvePiModel(modelRegistry, opts.model, apiKey, deps.contextLimitsBaseDir);
 
     const effectiveClaimId = opts.targetClaimId ?? opts.dockerContainerId;
     let staticSandbox: StaticSandboxRunner | undefined;
@@ -234,6 +283,7 @@ export function createPiAgentSessionFactory(deps: {
       }
     } else {
       staticSandbox = new StaticSandboxRunner({
+        agentId: opts.agentId,
         role: opts.role,
         repoPath: opts.repoPath,
         auditDir: opts.auditDir,
@@ -432,6 +482,72 @@ export function createPiAgentSessionFactory(deps: {
       });
     };
 
+    const committedCompactionArchives: CompactionArchiveRef[] = [];
+    let pendingCompactionArchive: CompactionArchiveRef | null = null;
+
+    const compactionArchiveExtensionFactory: ExtensionFactory = (pi) => {
+      if (opts.disableNativeTools) return;
+
+      pi.on("session_before_compact", (event) => {
+        pendingCompactionArchive = null;
+        const prep = event.preparation;
+        if (!prep) return;
+        const folded: unknown[] = [
+          ...(Array.isArray(prep.messagesToSummarize) ? prep.messagesToSummarize : []),
+          ...(prep.isSplitTurn && Array.isArray(prep.turnPrefixMessages) ? prep.turnPrefixMessages : []),
+        ];
+        if (folded.length === 0) return;
+
+        const written = writeCompactionArchive({
+          auditDir: opts.auditDir,
+          agentId: opts.agentId,
+          messages: folded,
+          previous: committedCompactionArchives,
+          toVirtualDisplay: useVirtualDisplay ? flintOps.toVirtualDisplay : undefined,
+        });
+        if (written) {
+          pendingCompactionArchive = {
+            virtualPath: written.virtualPath,
+            messageCount: written.messageCount,
+          };
+        }
+        // Return void so Pi runs its unmodified native compact() with fromHook=false.
+      });
+
+      pi.on("session_compact", () => {
+        if (pendingCompactionArchive) {
+          if (
+            !committedCompactionArchives.some(
+              (a) => a.virtualPath === pendingCompactionArchive!.virtualPath,
+            )
+          ) {
+            committedCompactionArchives.push(pendingCompactionArchive);
+          }
+          pendingCompactionArchive = null;
+        }
+      });
+
+      pi.on("context", (event) => {
+        if (committedCompactionArchives.length === 0 || !event.messages || event.messages.length === 0) {
+          return;
+        }
+        const cloned = [...event.messages];
+        let modified = false;
+        for (let i = 0; i < cloned.length; i += 1) {
+          const msg = cloned[i] as any;
+          if (msg?.role === "compactionSummary" && typeof msg.summary === "string") {
+            cloned[i] = {
+              ...msg,
+              summary: withCompactionArchiveBlock(msg.summary, committedCompactionArchives),
+            };
+            modified = true;
+            break;
+          }
+        }
+        return modified ? { messages: cloned } : undefined;
+      });
+    };
+
     const settingsManager = SettingsManager.inMemory({
       compaction: { enabled: true },
       retry: { enabled: true, maxRetries: 4, baseDelayMs: 1500 },
@@ -451,7 +567,7 @@ export function createPiAgentSessionFactory(deps: {
       noThemes: true,
       noContextFiles: true,
       systemPrompt: opts.systemPrompt,
-      extensionFactories: [telemetryExtensionFactory],
+      extensionFactories: [compactionArchiveExtensionFactory, telemetryExtensionFactory],
     });
     await resourceLoader.reload();
 
@@ -473,14 +589,32 @@ export function createPiAgentSessionFactory(deps: {
 
     return new PiSessionAdapter(
       session,
+      piModel,
       opts.agentId,
       opts.role,
       opts.model,
       builtinCost,
       staticSandbox,
       isolatedAgentDir,
+      {
+        contextLimitKey,
+        userExplicitContextWindow,
+        catalogContextWindow,
+        contextLimitsBaseDir: deps.contextLimitsBaseDir,
+        transientRetryBaseDelayMs: deps.transientRetryBaseDelayMs,
+      },
     );
   };
+}
+
+const MAX_TRANSIENT_GENERATION_RETRIES = 3;
+
+interface PiSessionCalibrationOptions {
+  contextLimitKey: string;
+  userExplicitContextWindow?: number;
+  catalogContextWindow?: number;
+  contextLimitsBaseDir?: string;
+  transientRetryBaseDelayMs?: number;
 }
 
 class PiSessionAdapter implements AgentSession {
@@ -489,8 +623,10 @@ class PiSessionAdapter implements AgentSession {
   readonly modelSpec: ModelSpec;
   private readonly builtinCost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
   private readonly session: PiAgentSessionImpl;
+  private readonly piModel: Model<Api>;
   private readonly staticSandbox?: StaticSandboxRunner;
   private readonly tempAgentDir: string;
+  private readonly calibration: PiSessionCalibrationOptions;
   private readonly listeners = new Set<(event: SessionStreamEvent) => void>();
   private readonly unsubPi: () => void;
   private disposed = false;
@@ -499,27 +635,76 @@ class PiSessionAdapter implements AgentSession {
   private lastTerminalAssistantText = "";
   private lastAssistantStopReason: string | undefined;
   private lastAssistantErrorMessage: string | undefined;
+  private lastPromptTokens = 0;
+  private compactedDuringPrompt = false;
+  private activeCompactionPromise: Promise<{ willRetry: boolean; succeeded: boolean }> | null = null;
+  private resolveActiveCompaction: ((res: { willRetry: boolean; succeeded: boolean }) => void) | null = null;
+  private activeRetryPromise: Promise<void> | null = null;
+  private resolveActiveRetry: (() => void) | null = null;
+  private agentStartListeners = new Set<() => void>();
+  private retryAbortController: AbortController | undefined;
 
   constructor(
     session: PiAgentSessionImpl,
+    piModel: Model<Api>,
     agentId: string,
     role: AgentSession["role"],
     modelSpec: ModelSpec,
     builtinCost: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined,
     staticSandbox: StaticSandboxRunner | undefined,
     tempAgentDir: string,
+    calibration: PiSessionCalibrationOptions,
   ) {
     this.session = session;
+    this.piModel = piModel;
     this.agentId = agentId;
     this.role = role;
     this.modelSpec = modelSpec;
     this.builtinCost = builtinCost;
     this.staticSandbox = staticSandbox;
     this.tempAgentDir = tempAgentDir;
+    this.calibration = calibration;
 
     this.unsubPi = session.subscribe((ev: any) => {
-      // P1-11 FIX: Emit exact `user_message_started` when Pi actually consumes a user/steer message!
-      if (ev.type === "message_start" && ev.message?.role === "user") {
+      // Track Pi's asynchronous auto-compaction lifecycle so `prompt()` never races ahead of overflow recovery
+      if (ev.type === "agent_start") {
+        for (const fn of this.agentStartListeners) {
+          try {
+            fn();
+          } catch {
+            // ignore
+          }
+        }
+        this.agentStartListeners.clear();
+      } else if (ev.type === "compaction_start") {
+        if (!this.activeCompactionPromise) {
+          this.activeCompactionPromise = new Promise((resolve) => {
+            this.resolveActiveCompaction = resolve;
+          });
+        }
+      } else if (ev.type === "compaction_end") {
+        const succeeded = Boolean(ev.result && !ev.aborted);
+        if (succeeded) {
+          this.compactedDuringPrompt = true;
+        }
+        if (this.resolveActiveCompaction) {
+          this.resolveActiveCompaction({ willRetry: Boolean(ev.willRetry), succeeded });
+          this.resolveActiveCompaction = null;
+          this.activeCompactionPromise = null;
+        }
+      } else if (ev.type === "auto_retry_start") {
+        if (!this.activeRetryPromise) {
+          this.activeRetryPromise = new Promise<void>((resolve) => {
+            this.resolveActiveRetry = resolve;
+          });
+        }
+      } else if (ev.type === "auto_retry_end") {
+        if (this.resolveActiveRetry) {
+          this.resolveActiveRetry();
+          this.resolveActiveRetry = null;
+          this.activeRetryPromise = null;
+        }
+      } else if (ev.type === "message_start" && ev.message?.role === "user") {
         this.emit({ type: "user_message_started", text: extractMessageText(ev.message) });
       } else if (ev.type === "message_start" && ev.message?.role === "assistant") {
         this.currentAssistantStreamText = "";
@@ -545,10 +730,43 @@ class PiSessionAdapter implements AgentSession {
         const hadTools = this.currentAssistantHadToolCall || hasAssistantToolCalls(msg);
         this.lastAssistantStopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
         this.lastAssistantErrorMessage = typeof msg.errorMessage === "string" ? msg.errorMessage : undefined;
-        if (!hadTools && msg.stopReason !== "error" && msg.stopReason !== "aborted") {
-          const frozen = (extractMessageText(msg) || this.currentAssistantStreamText).trim();
-          if (frozen) {
-            this.lastTerminalAssistantText = frozen;
+
+        if (msg.stopReason === "error") {
+          if (isContextWindowOverflowError(this.lastAssistantErrorMessage)) {
+            const parsed = parseContextOverflowBounds(this.lastAssistantErrorMessage);
+            const fallbackRejected =
+              parsed.rejectedTokens === undefined && parsed.exactLimit === undefined
+                ? Math.max(this.session.getContextUsage()?.tokens ?? 0, this.lastPromptTokens)
+                : undefined;
+            recordRejectedContext(
+              this.calibration.contextLimitKey,
+              {
+                exactLimit: parsed.exactLimit,
+                rejectedTokens: parsed.rejectedTokens ?? (fallbackRejected && fallbackRejected >= 8_000 ? fallbackRejected : undefined),
+              },
+              this.calibration.contextLimitsBaseDir,
+            );
+            this.refreshLiveContextWindow();
+          }
+        } else if (msg.stopReason !== "aborted") {
+          const promptTokens =
+            Number(msg.usage?.input ?? 0) +
+            Number(msg.usage?.cacheRead ?? 0) +
+            Number(msg.usage?.cacheWrite ?? 0);
+          if (promptTokens >= 1_000) {
+            this.lastPromptTokens = promptTokens;
+            recordAcceptedContext(
+              this.calibration.contextLimitKey,
+              promptTokens,
+              this.calibration.contextLimitsBaseDir,
+            );
+            this.refreshLiveContextWindow();
+          }
+          if (!hadTools) {
+            const frozen = (extractMessageText(msg) || this.currentAssistantStreamText).trim();
+            if (frozen) {
+              this.lastTerminalAssistantText = frozen;
+            }
           }
         }
       } else if (ev.type === "tool_execution_start") {
@@ -616,9 +834,64 @@ class PiSessionAdapter implements AgentSession {
           });
         }
         const text = this.session.getLastAssistantText() ?? "";
-        this.emit({ type: "turn_end", text });
+        const stopReason = typeof ev.message?.stopReason === "string" ? ev.message.stopReason : undefined;
+        this.emit({ type: "turn_end", text, stopReason });
       }
     });
+  }
+
+  private refreshLiveContextWindow(): void {
+    const resolved = resolveEffectiveContextWindow({
+      key: this.calibration.contextLimitKey,
+      userExplicit: this.calibration.userExplicitContextWindow,
+      catalogWindow: this.calibration.catalogContextWindow,
+      baseDir: this.calibration.contextLimitsBaseDir,
+    });
+    this.piModel.contextWindow = resolved.contextWindow;
+  }
+
+  private dropTrailingErrorAssistant(): void {
+    const msgs = this.session.agent.state.messages;
+    if (msgs.length > 0) {
+      const last = msgs[msgs.length - 1] as any;
+      if (last?.role === "assistant" && last?.stopReason === "error") {
+        this.session.agent.state.messages = msgs.slice(0, -1);
+      }
+    }
+  }
+
+  private canContinueInPlace(): boolean {
+    const msgs = this.session.agent.state.messages;
+    if (msgs.length === 0) return false;
+    const last = msgs[msgs.length - 1] as any;
+    return last?.role !== "assistant";
+  }
+
+  private async sleepAbortable(ms: number): Promise<void> {
+    if (ms <= 0) return;
+    const ac = new AbortController();
+    this.retryAbortController = ac;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (ac.signal.aborted || this.disposed) {
+          reject(new Error("aborted"));
+          return;
+        }
+        const timer = setTimeout(() => {
+          ac.signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new Error("aborted"));
+        };
+        ac.signal.addEventListener("abort", onAbort, { once: true });
+      });
+    } finally {
+      if (this.retryAbortController === ac) {
+        this.retryAbortController = undefined;
+      }
+    }
   }
 
   private emit(event: SessionStreamEvent): void {
@@ -637,43 +910,133 @@ class PiSessionAdapter implements AgentSession {
 
   async prompt(message: string): Promise<string> {
     const beforeCount = this.session.messages.length;
-    this.currentAssistantStreamText = "";
-    this.currentAssistantHadToolCall = false;
-    this.lastTerminalAssistantText = "";
-    this.lastAssistantStopReason = undefined;
-    this.lastAssistantErrorMessage = undefined;
+    const baseDelayMs = this.calibration.transientRetryBaseDelayMs ?? 1500;
+    let transientAttempts = 0;
+    let overflowCompacted = false;
+
+    const resetAttemptState = () => {
+      this.currentAssistantStreamText = "";
+      this.currentAssistantHadToolCall = false;
+      this.lastTerminalAssistantText = "";
+      this.lastAssistantStopReason = undefined;
+      this.lastAssistantErrorMessage = undefined;
+      this.compactedDuringPrompt = false;
+    };
+
+    resetAttemptState();
     await this.session.prompt(message, { expandPromptTemplates: false });
 
-    // P0-8 + V1.2 FIX: Inspect both stream-frozen stopReason and newest assistant message in `recent`
-    // so provider errors/aborts still propagate even if Pi sliced the failed message on `agent_end`.
-    const recent = this.session.messages.slice(beforeCount);
-    let lastRecentAssistant: any;
-    for (let i = recent.length - 1; i >= 0; i--) {
-      if ((recent[i] as any)?.role === "assistant") {
-        lastRecentAssistant = recent[i];
-        break;
+    while (!this.disposed) {
+      // P0-8 + V1.2 FIX: Inspect both stream-frozen stopReason and newest assistant message in `recent`
+      // so provider errors/aborts still propagate even if Pi sliced the failed message on `agent_end`.
+      const recent = this.session.messages.slice(beforeCount);
+      let lastRecentAssistant: any;
+      for (let i = recent.length - 1; i >= 0; i--) {
+        if ((recent[i] as any)?.role === "assistant") {
+          lastRecentAssistant = recent[i];
+          break;
+        }
       }
+
+      const effectiveStopReason = this.lastAssistantStopReason ?? lastRecentAssistant?.stopReason;
+      if (effectiveStopReason === "aborted") {
+        throw new Error("aborted");
+      }
+
+      if (effectiveStopReason === "error") {
+        const reason =
+          this.lastAssistantErrorMessage ||
+          lastRecentAssistant?.errorMessage ||
+          "LLM provider returned stopReason=error";
+
+        // Narrow in-place retry for transient provider generation faults (e.g. HTTP 400 Floating point NaN)
+        if (
+          isTransientProviderGenerationFault(reason) &&
+          transientAttempts < MAX_TRANSIENT_GENERATION_RETRIES
+        ) {
+          transientAttempts += 1;
+          const delayMs = baseDelayMs * 2 ** (transientAttempts - 1);
+          await this.sleepAbortable(delayMs);
+          if (this.disposed) throw new Error("aborted");
+          this.dropTrailingErrorAssistant();
+          if (this.canContinueInPlace()) {
+            resetAttemptState();
+            await this.session.agent.continue();
+            continue;
+          }
+        }
+
+        // Check if Pi's own asynchronous overflow auto-compaction kicked in on `agent_end`
+        if (isContextWindowOverflowError(reason)) {
+          // Yield one tick so Pi's internal `_agentEventQueue` can emit `compaction_start`
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          if (this.activeCompactionPromise) {
+            const comp = await this.activeCompactionPromise;
+            if (comp.willRetry && !this.disposed) {
+              // Wait for Pi's 100ms-scheduled `agent.continue()` to start, then await idle
+              await new Promise<void>((resolve) => {
+                if (this.session.isStreaming || this.disposed) {
+                  resolve();
+                  return;
+                }
+                const onStart = () => {
+                  clearTimeout(timer);
+                  resolve();
+                };
+                const timer = setTimeout(() => {
+                  this.agentStartListeners.delete(onStart);
+                  resolve();
+                }, 500);
+                this.agentStartListeners.add(onStart);
+              });
+              await this.session.agent.waitForIdle();
+              if (this.activeRetryPromise) {
+                await this.activeRetryPromise;
+                await this.session.agent.waitForIdle();
+              }
+              continue;
+            }
+          }
+        }
+
+        // Fallback compact-and-retry when a proxy returns an overflow error missed by Pi's English patterns
+        if (
+          isContextWindowOverflowError(reason) &&
+          !this.compactedDuringPrompt &&
+          !overflowCompacted
+        ) {
+          overflowCompacted = true;
+          this.dropTrailingErrorAssistant();
+          try {
+            await this.session.compact();
+          } catch {
+            this.emit({ type: "error", error: reason });
+            throw new Error(reason);
+          }
+          if (this.disposed) throw new Error("aborted");
+          // `compact()` reloads agent.state.messages from SessionManager, which still retains the persisted
+          // error assistant entry — drop it again before resuming with `agent.continue()`.
+          this.dropTrailingErrorAssistant();
+          if (this.canContinueInPlace()) {
+            resetAttemptState();
+            await this.session.agent.continue();
+            continue;
+          }
+        }
+
+        this.emit({ type: "error", error: reason });
+        throw new Error(reason);
+      }
+
+      return resolveTerminalAssistantDelivery({
+        frozenTerminalText: this.lastTerminalAssistantText,
+        lastRecentAssistant,
+        currentStreamText: this.currentAssistantStreamText,
+        currentHadToolCall: this.currentAssistantHadToolCall,
+      });
     }
 
-    const effectiveStopReason = this.lastAssistantStopReason ?? lastRecentAssistant?.stopReason;
-    if (effectiveStopReason === "error") {
-      const reason =
-        this.lastAssistantErrorMessage ||
-        lastRecentAssistant?.errorMessage ||
-        "LLM provider returned stopReason=error";
-      this.emit({ type: "error", error: reason });
-      throw new Error(reason);
-    }
-    if (effectiveStopReason === "aborted") {
-      throw new Error("aborted");
-    }
-
-    return resolveTerminalAssistantDelivery({
-      frozenTerminalText: this.lastTerminalAssistantText,
-      lastRecentAssistant,
-      currentStreamText: this.currentAssistantStreamText,
-      currentHadToolCall: this.currentAssistantHadToolCall,
-    });
+    throw new Error("aborted");
   }
 
   /**
@@ -688,6 +1051,7 @@ class PiSessionAdapter implements AgentSession {
     behavior: DeliveryBehavior,
   ): Promise<"steered" | "queued" | "interrupted" | "interrupted_unresponsive"> {
     if (behavior === "interrupt") {
+      this.retryAbortController?.abort();
       if (this.session.isStreaming) {
         let timer: NodeJS.Timeout | undefined;
         try {
@@ -720,6 +1084,7 @@ class PiSessionAdapter implements AgentSession {
   }
 
   async abort(): Promise<void> {
+    this.retryAbortController?.abort();
     await this.session.abort();
   }
 
@@ -737,6 +1102,25 @@ class PiSessionAdapter implements AgentSession {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.retryAbortController?.abort();
+    if (this.resolveActiveCompaction) {
+      this.resolveActiveCompaction({ willRetry: false, succeeded: false });
+      this.resolveActiveCompaction = null;
+      this.activeCompactionPromise = null;
+    }
+    if (this.resolveActiveRetry) {
+      this.resolveActiveRetry();
+      this.resolveActiveRetry = null;
+      this.activeRetryPromise = null;
+    }
+    for (const fn of this.agentStartListeners) {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+    this.agentStartListeners.clear();
     this.unsubPi();
     this.listeners.clear();
     this.session.dispose();

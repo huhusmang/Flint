@@ -5,12 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { RoleName } from "../types.js";
+import { sanitizePathSegment } from "./docker.js";
 
 const execFileAsync = promisify(execFile);
 
 export type StaticSandboxBackend = "bwrap" | "docker" | "unsafe-host";
 
 export interface StaticSandboxPolicy {
+  agentId?: string;
   role: RoleName;
   repoPath: string;
   auditDir: string;
@@ -292,6 +294,26 @@ export class StaticSandboxRunner {
       const claimVerDir = path.join(verifiedDir, sanitizeCasePreservingSegment(this.policy.targetClaimId));
       await fs.mkdir(claimVerDir, { recursive: true });
       mountRoZone(claimVerDir, path.join("verified", sanitizeCasePreservingSegment(this.policy.targetClaimId)));
+    }
+
+    // logs/compact/<self>: when this agent has pre-compaction archives on disk, mount ONLY its own directory RO!
+    if (this.policy.role === "lead") {
+      const compactRoot = path.join(auditReal, "logs", "compact");
+      try {
+        await fs.access(compactRoot);
+        mountRoZone(compactRoot, path.join("logs", "compact"));
+      } catch {
+        // no compaction archives yet
+      }
+    } else if (this.policy.agentId) {
+      const safeAgent = sanitizePathSegment(this.policy.agentId);
+      const ownCompactDir = path.join(auditReal, "logs", "compact", safeAgent);
+      try {
+        await fs.access(ownCompactDir);
+        mountRoZone(ownCompactDir, path.join("logs", "compact", safeAgent));
+      } catch {
+        // no compaction archives yet for this agent
+      }
     }
 
     // notes/: P0-4 FIX — prepare writable empty directory or pre-created mountpoint inside maskDir!

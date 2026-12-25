@@ -540,7 +540,8 @@ describe("Flint V1.2 Sandbox, Subagent Delivery, Race & Supervision Tests", () =
     expect(invCompleted).toBeDefined();
     if (invCompleted?.type === "agent_completed") {
       expect(invCompleted.summary).not.toContain("I'll start by reading");
-      expect(invCompleted.summary).toContain("without a final text summary");
+      expect(invCompleted.summary).toContain("[INCOMPLETE — empty final response]");
+      expect(invCompleted.summary).toContain("facts/F-001-check.md");
     }
 
     // 3. Watchdog wakeup for ver-2 included `phase=post_setup` and the explicit non-persistence warning
