@@ -89,6 +89,11 @@ export function LiveView() {
 
   const detail = state.detail;
 
+  useEffect(() => {
+    setSideChatOpen(false);
+    setSideChatAgent(null);
+  }, [detail?.summary.runId]);
+
   const selectedAgent = useMemo(() => {
     if (!detail || state.liveAgentId === null) return null;
     return detail.agents.find((agent) => agent.agentId === state.liveAgentId) ?? leadNode(detail);
@@ -248,7 +253,8 @@ export function LiveView() {
   const tree = (
     <AgentTree
       detail={detail}
-      selectedId={state.liveAgentId}
+      selectedId={state.liveCenterTab === "stream" ? agent.agentId : null}
+      timelineActive={state.liveAgentId === null && state.liveCenterTab === "timeline"}
       eventCount={state.timeline.length}
       onSelect={selectAgent}
     />
@@ -259,7 +265,7 @@ export function LiveView() {
       <RunStatusBar
         detail={detail}
         onOpenSideChat={() => {
-          setSideChatAgent(contextAgent);
+          setSideChatAgent(state.liveCenterTab === "stream" ? agent : null);
           setSideChatOpen(true);
         }}
       />
@@ -280,13 +286,7 @@ export function LiveView() {
         </div>
       )}
 
-      <SteerComposer
-        detail={detail}
-        onOpenSideChat={() => {
-          setSideChatAgent(contextAgent);
-          setSideChatOpen(true);
-        }}
-      />
+      {live ? <SteerComposer detail={detail} focusedAgentId={state.liveAgentId} /> : null}
 
       <SideChatDrawer
         open={sideChatOpen}

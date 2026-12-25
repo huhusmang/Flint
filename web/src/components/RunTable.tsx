@@ -1,7 +1,5 @@
 import { useState } from "react";
-import { api } from "../lib/api";
 import { isRunLive } from "../lib/derive";
-import { errorMessage } from "../lib/errors";
 import {
   formatDateTime,
   formatDuration,
@@ -14,6 +12,7 @@ import { runProjectName } from "../lib/projectDisplay";
 import { useApp } from "../lib/store";
 import { useNow } from "../lib/useNow";
 import type { RunSummary } from "../types/contract";
+import { ResumeFollowUpDrawer } from "./ResumeFollowUpDrawer";
 import { Button, LeadStatePill, Pill, ProgressBar, cx } from "./ui/primitives";
 
 function computeRunDuration(run: RunSummary, now: number): number {
@@ -38,26 +37,12 @@ export function RunTable({
   onFreshRound: (run: RunSummary) => void;
 }) {
   const { state, actions } = useApp();
-  const [pendingId, setPendingId] = useState<string | null>(null);
+  const [resumeRunId, setResumeRunId] = useState<string | null>(null);
   const anyLive = runs.some(isRunLive);
   const now = useNow(anyLive, 1000);
 
-  const resume = async (run: RunSummary) => {
-    setPendingId(run.runId);
-    try {
-      const result = await api.resumeRun(run.runId);
-      actions.notify("ok", "已继续运行");
-      await actions.refreshRuns();
-      actions.openRun(result.runId, "live");
-      actions.refreshDetail();
-    } catch (cause) {
-      actions.notify("danger", "继续运行失败", errorMessage(cause));
-    } finally {
-      setPendingId(null);
-    }
-  };
-
   return (
+    <>
     <div className="overflow-x-auto">
       <table className="w-full min-w-[760px] border-collapse text-left text-[13px]">
         <thead>
@@ -172,11 +157,10 @@ export function RunTable({
                     <Button
                       size="xs"
                       variant="ghost"
-                      loading={pendingId === run.runId}
                       disabled={live}
                       onClick={(event) => {
                         event.stopPropagation();
-                        void resume(run);
+                        setResumeRunId(run.runId);
                       }}
                     >
                       继续运行
@@ -210,5 +194,13 @@ export function RunTable({
         </tbody>
       </table>
     </div>
+    {resumeRunId ? (
+      <ResumeFollowUpDrawer
+        open
+        runId={resumeRunId}
+        onClose={() => setResumeRunId(null)}
+      />
+    ) : null}
+    </>
   );
 }

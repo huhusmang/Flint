@@ -98,6 +98,8 @@ export interface ProjectRecord {
   id: string;
   name: string;
   repoPath: string;
+  aliasRepoPaths?: string[];
+  aliasProjectIds?: string[];
   sourceType?: ProjectSourceType;
   sourceLabel?: string;
   repoUrl?: string;
@@ -113,6 +115,7 @@ export interface ProjectRecord {
   isGitRepo?: boolean;
   gitBranch?: string;
   gitCommit?: string;
+  cachedBranches?: string[];
   runsCount?: number;
   lastRunId?: string;
   lastRunAt?: string;
@@ -140,12 +143,54 @@ export interface ImportGitProjectRequest {
   businessContextText?: string;
 }
 
+export interface ImportGitProjectResponse {
+  project: ProjectRecord;
+  alreadyExisted?: boolean;
+  branch?: string;
+  switched?: boolean;
+  updated?: boolean;
+  previousCommit?: string;
+  currentCommit?: string;
+}
+
+export interface ProjectCommitSnapshot {
+  commit: string;
+  fullCommit?: string;
+  branch?: string;
+  cached: boolean;
+  lastRunAt?: string;
+}
+
+export interface ProjectBranchesResponse {
+  currentBranch?: string;
+  currentCommit?: string;
+  branches: string[];
+  cachedBranches: string[];
+  branchCommits: Record<string, string>;
+  commits: ProjectCommitSnapshot[];
+  remoteReachable: boolean;
+}
+
+export interface SyncGitProjectRequest {
+  branch?: string;
+  token?: string;
+}
+
+export interface SyncGitProjectResponse {
+  project: ProjectRecord;
+  branch?: string;
+  switched?: boolean;
+  updated: boolean;
+  previousCommit?: string;
+  currentCommit?: string;
+}
+
 export interface UpdateProjectRequest {
   name?: string;
   description?: string;
   businessContextText?: string;
-  defaultBudgetUsd?: number;
-  defaultWallClockMinutes?: number;
+  defaultBudgetUsd?: number | null;
+  defaultWallClockMinutes?: number | null;
   defaultEnableDynamicVerification?: boolean;
 }
 
@@ -264,7 +309,6 @@ export interface FlintSavedConfig {
 }
 
 export interface ConfigResponse {
-  configPath: string;
   config: FlintSavedConfig;
   availableProviders: ProviderCatalogItem[];
   detectedSkills: SkillInfo[];
@@ -273,6 +317,8 @@ export interface ConfigResponse {
 export interface StartRunRequest {
   repoPath?: string;
   projectId?: string;
+  branch?: string;
+  ref?: string;
   auditDir?: string;
   budgetUsd?: number;
   wallClockMinutes?: number;
@@ -300,6 +346,7 @@ export interface RunSummary {
   runId: string;
   repoPath: string;
   repoGitHead?: string;
+  repoGitBranch?: string;
   auditDir: string;
   status: LeadWorkState;
   startedAt: string;

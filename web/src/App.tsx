@@ -21,9 +21,9 @@ function ViewRouter() {
     case "chat":
       return <ChatView />;
     case "live":
-      return <LiveView />;
+      return <LiveView key={state.activeRunId} />;
     case "findings":
-      return <FindingsView />;
+      return <FindingsView key={state.activeRunId} />;
     case "providers":
       return <ProvidersView />;
     case "roles":

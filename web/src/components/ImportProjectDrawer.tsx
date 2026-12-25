@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import { errorMessage } from "../lib/errors";
-import { formatBytes } from "../lib/format";
+import { formatBytes, shortId } from "../lib/format";
 import { useApp } from "../lib/store";
 import {
   buildZipFromEntries,
@@ -78,12 +78,12 @@ export function ImportProjectDrawer({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    setToken("");
+    setRepoUrl("");
     if (!open) return;
     setTab(defaultTab);
     setProjectName("");
-    setRepoUrl("");
     setBranch("");
-    setToken("");
     setShowToken(false);
     setArchiveFile(null);
     setFolderSelection(null);
@@ -163,6 +163,8 @@ export function ImportProjectDrawer({
     setUploadPercent(null);
     try {
       let project: ProjectRecord;
+      let toastTitle = "项目已导入";
+      let toastDetail: string | undefined;
       if (tab === "git") {
         const cleanUrl = repoUrl.trim();
         if (!cleanUrl) {
@@ -171,12 +173,32 @@ export function ImportProjectDrawer({
           return;
         }
         setStageLabel("正在拉取仓库…");
-        project = await api.importGitProject({
+        const result = await api.importGitProject({
           repoUrl: cleanUrl,
           branch: branch.trim() || undefined,
           name: projectName.trim() || undefined,
           token: token.trim() || undefined,
         });
+        project = result.project;
+        if (result.alreadyExisted) {
+          if (result.switched && result.branch) {
+            toastTitle = `项目已存在，已切换并同步分支 ${result.branch}`;
+            toastDetail = result.currentCommit ? shortId(result.currentCommit, 8) : undefined;
+          } else {
+            toastTitle = result.updated
+              ? project.gitBranch
+                ? `项目已存在，已同步分支 ${project.gitBranch}`
+                : "项目已存在，已同步至最新提交"
+              : project.gitBranch
+                ? `项目已存在，分支 ${project.gitBranch} 已是最新提交`
+                : "项目已存在，已是最新提交";
+            if (result.updated && result.previousCommit && result.currentCommit) {
+              toastDetail = `${shortId(result.previousCommit, 8)} → ${shortId(result.currentCommit, 8)}`;
+            } else if (result.currentCommit) {
+              toastDetail = shortId(result.currentCommit, 8);
+            }
+          }
+        }
       } else if (tab === "archive") {
         if (!archiveFile) {
           setError("请选择要上传的源码压缩包");
@@ -217,7 +239,7 @@ export function ImportProjectDrawer({
         });
       }
 
-      actions.notify("ok", "项目已导入", project.name);
+      actions.notify("ok", toastTitle, toastDetail ?? project.name);
       await actions.refreshProjects();
       onImported(project);
       onClose();
@@ -233,9 +255,8 @@ export function ImportProjectDrawer({
   return (
     <Drawer
       open={open}
-      onClose={() => {
-        if (!submitting) onClose();
-      }}
+      busy={submitting}
+      onClose={onClose}
       title="导入项目"
       widthClass="max-w-lg"
       footer={

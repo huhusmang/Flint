@@ -179,6 +179,7 @@ export function SideChatDrawer({
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
+    setSession(null);
     setLoadingSession(true);
     setError(null);
 
@@ -292,7 +293,7 @@ export function SideChatDrawer({
 
   const sendMessage = async (rawText?: string) => {
     const text = (rawText ?? draft).trim();
-    if (!text || sending) return;
+    if (!text || sending || loadingSession) return;
 
     setSending(true);
     setPendingUser(text);
@@ -361,6 +362,7 @@ export function SideChatDrawer({
                 <button
                   type="button"
                   aria-pressed={scope === "focused"}
+                  disabled={sending}
                   onClick={() => setScope("focused")}
                   className={cx(
                     "flint-focus max-w-[200px] truncate rounded-md px-2 py-1 text-[12px] transition-colors duration-150",
@@ -375,6 +377,7 @@ export function SideChatDrawer({
                 <button
                   type="button"
                   aria-pressed={scope === "run"}
+                  disabled={sending}
                   onClick={() => setScope("run")}
                   className={cx(
                     "flint-focus shrink-0 rounded-md px-2 py-1 text-[12px] transition-colors duration-150",
@@ -397,6 +400,7 @@ export function SideChatDrawer({
             {messages.length > 0 ? (
               <button
                 type="button"
+                disabled={sending}
                 onClick={startFreshSession}
                 className="flint-focus inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[12px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
               >
@@ -417,7 +421,7 @@ export function SideChatDrawer({
 
         {error ? (
           <div className="shrink-0 px-5 pt-3">
-            <ErrorNotice message={error} onRetry={() => setError(null)} />
+            <ErrorNotice message={error} />
           </div>
         ) : null}
 
@@ -554,7 +558,7 @@ export function SideChatDrawer({
               <button
                 type="button"
                 aria-label="发送追问"
-                disabled={draft.trim().length === 0 || sending}
+                disabled={draft.trim().length === 0 || sending || loadingSession}
                 onClick={() => void sendMessage()}
                 className={cx(
                   "flint-focus flex size-7 shrink-0 items-center justify-center rounded-full bg-cta text-cta-ink",

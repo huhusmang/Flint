@@ -502,7 +502,9 @@ describe("Flint V1.4 Resilience & Macro Orchestration Regression Tests", () => {
       expect(status).toBe("completed");
 
       // Seed a prior fact to verify blackboard continuity across follow-up resume
-      const store = new BlackboardStore(started.auditDir);
+      expect(started.auditDir).toBe("/audit");
+      const fixtureDir = path.join(runsDir, started.runId);
+      const store = new BlackboardStore(fixtureDir);
       await store.init();
       await store.writeFact({
         authorId: "inv-1",
@@ -535,7 +537,7 @@ describe("Flint V1.4 Resilience & Macro Orchestration Regression Tests", () => {
       expect(factsAfter.some((f) => f.title === "JWT Auth Boundary")).toBe(true);
 
       // Events log recorded the follow-up directive
-      const eventsText = await fs.readFile(path.join(started.auditDir, "events.jsonl"), "utf8");
+      const eventsText = await fs.readFile(path.join(fixtureDir, "events.jsonl"), "utf8");
       expect(eventsText).toContain("[Follow-up Resume] 深挖 src/plugins/loader.ts 的插件加载鉴权旁路");
 
       // 3. Backwards compatibility: empty-body POST /api/runs/:runId/resume still works

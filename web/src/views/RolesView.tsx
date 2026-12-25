@@ -235,20 +235,19 @@ function RoleRow({
             searchThreshold={6}
             searchPlaceholder="搜索模型…"
             emptyLabel="该服务商尚未添加模型"
-            footer={
-              <div className="flex items-center gap-1.5 p-1">
+            footer={(close) => (
+              <form className="flex items-center gap-1.5 p-1" onSubmit={(event) => {
+                event.preventDefault();
+                const value = customModel.trim();
+                if (!value) return;
+                patchModel({ model: value });
+                setCustomModel("");
+                close();
+              }}>
                 <input
                   aria-label={`${ROLE_LABELS[role]} 自定义模型 ID`}
                   value={customModel}
                   onChange={(event) => setCustomModel(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key !== "Enter") return;
-                    event.preventDefault();
-                    const value = customModel.trim();
-                    if (!value) return;
-                    patchModel({ model: value });
-                    setCustomModel("");
-                  }}
                   placeholder="输入自定义模型 ID"
                   className="h-7 min-w-0 flex-1 rounded-md bg-transparent px-2 font-mono text-[12px] text-ink outline-none placeholder:text-faint"
                 />
@@ -257,17 +256,12 @@ function RoleRow({
                   variant="ghost"
                   icon={<Plus className="size-3" />}
                   disabled={!customModel.trim()}
-                  onClick={() => {
-                    const value = customModel.trim();
-                    if (!value) return;
-                    patchModel({ model: value });
-                    setCustomModel("");
-                  }}
+                  type="submit"
                 >
                   使用
                 </Button>
-              </div>
-            }
+              </form>
+            )}
           >
             {({ ref, open, toggle }) => (
               <PopoverPill
@@ -508,6 +502,8 @@ export function RolesView() {
               size="sm"
               variant="ghost"
               icon={<RefreshCw className="size-3.5" />}
+              disabled={dirty || saving}
+              title={dirty ? "请先保存或放弃修改" : undefined}
               onClick={() => {
                 reload();
                 setToken((current) => current + 1);
@@ -519,7 +515,7 @@ export function RolesView() {
               size="sm"
               variant="ghost"
               icon={<Undo2 className="size-3.5" />}
-              disabled={!dirty}
+              disabled={!dirty || saving}
               onClick={() => setDraft(config.config)}
             >
               放弃

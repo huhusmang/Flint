@@ -400,6 +400,8 @@ export class RunManager {
     return {
       runId: entry.runId,
       repoPath: meta?.repoPath ?? config.repoPath ?? "",
+      repoGitBranch: meta?.repoGitBranch,
+      repoGitHead: meta?.repoGitHead,
       auditDir: entry.auditDir,
       status,
       startedAt: meta?.startedAt ?? entry.startedAt,

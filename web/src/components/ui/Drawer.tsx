@@ -12,6 +12,7 @@ export function Drawer({
   children,
   footer,
   widthClass = "max-w-xl",
+  busy = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -19,6 +20,7 @@ export function Drawer({
   children: ReactNode;
   footer?: ReactNode;
   widthClass?: string;
+  busy?: boolean;
 }) {
   const [mounted, setMounted] = useState(open);
   const [entered, setEntered] = useState(false);
@@ -44,10 +46,13 @@ export function Drawer({
   }, [open]);
 
   useEffect(() => {
-    if (!mounted) return;
+    if (!mounted || !open) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]:not([inert])');
+      if (event.defaultPrevented || dialogs[dialogs.length - 1] !== panelRef.current) return;
       if (event.key === "Escape") {
-        onClose();
+        event.preventDefault();
+        if (!busy) onClose();
         return;
       }
       if (event.key !== "Tab") return;
@@ -67,14 +72,9 @@ export function Drawer({
         first.focus();
       }
     };
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
     document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      document.body.style.overflow = previousOverflow;
-    };
-  }, [mounted, onClose]);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [mounted, open, busy, onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -95,13 +95,15 @@ export function Drawer({
       <div
         data-state={state}
         className="flint-backdrop absolute inset-0 bg-backdrop"
-        onClick={onClose}
+        onClick={busy ? undefined : onClose}
         aria-hidden="true"
       />
       <aside
         ref={panelRef}
         role="dialog"
         aria-modal="true"
+        inert={!open}
+        aria-busy={busy}
         aria-label={title}
         data-state={state}
         className={cx(
@@ -111,7 +113,7 @@ export function Drawer({
       >
         <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line px-5">
           <h2 className="truncate text-[15px] font-semibold text-ink">{title}</h2>
-          <IconButton ref={closeRef} label="关闭" size="sm" onClick={onClose}>
+          <IconButton ref={closeRef} label="关闭" size="sm" disabled={busy} onClick={onClose}>
             <X className="size-4" />
           </IconButton>
         </header>

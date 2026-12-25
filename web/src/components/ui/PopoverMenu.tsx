@@ -51,7 +51,7 @@ export interface PopoverMenuProps {
   searchThreshold?: number;
   searchPlaceholder?: string;
   emptyLabel?: string;
-  footer?: ReactNode;
+  footer?: ReactNode | ((close: () => void) => ReactNode);
   className?: string;
 }
 
@@ -211,7 +211,7 @@ export function PopoverMenu({
       const foreignField =
         target instanceof HTMLElement &&
         target !== searchRef.current &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA") &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.closest("form")) &&
         panelRef.current?.contains(target);
       if (foreignField) {
         if (event.key === "Escape") {
@@ -392,7 +392,7 @@ export function PopoverMenu({
                 ))}
               </div>
 
-              {footer ? <div className="shrink-0 border-t border-line p-1">{footer}</div> : null}
+              {footer ? <div className="shrink-0 border-t border-line p-1">{typeof footer === "function" ? footer(() => close(true)) : footer}</div> : null}
             </div>,
             document.body,
           )

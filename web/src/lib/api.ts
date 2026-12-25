@@ -24,8 +24,10 @@ import type {
   CreateChatRequest,
   FlintSavedConfig,
   ImportGitProjectRequest,
+  ImportGitProjectResponse,
   ImportSkillUrlRequest,
   PricingCatalogStatus,
+  ProjectBranchesResponse,
   ProjectRecord,
   ProviderFetchModelsRequest,
   ProviderFetchModelsResponse,
@@ -45,6 +47,8 @@ import type {
   StartRunResponse,
   SteerRequest,
   SteerResponse,
+  SyncGitProjectRequest,
+  SyncGitProjectResponse,
   UpdateProjectRequest,
   UpdateSkillsSettingsRequest,
 } from "../types/contract";
@@ -265,7 +269,6 @@ function normalizeConfig(raw: unknown, path: string): ConfigResponse {
     }
   }
   return {
-    configPath: typeof record.configPath === "string" ? record.configPath : "",
     config: config as unknown as FlintSavedConfig,
     availableProviders: Array.isArray(record.availableProviders)
       ? (record.availableProviders as ConfigResponse["availableProviders"])
@@ -469,11 +472,54 @@ export const api = {
     return asArray<ProjectRecord>(record.projects).filter(isRecord) as ProjectRecord[];
   },
 
-  async importGitProject(body: ImportGitProjectRequest): Promise<ProjectRecord> {
+  async importGitProject(body: ImportGitProjectRequest): Promise<ImportGitProjectResponse> {
     const path = "/projects/import-git";
     const record = expectRecord(await request(path, { method: "POST", body }), path);
     if (!isRecord(record.project)) throw new ApiError(200, path, "项目响应缺少 project", record);
-    return record.project as unknown as ProjectRecord;
+    return {
+      project: record.project as unknown as ProjectRecord,
+      alreadyExisted: record.alreadyExisted === true,
+      branch: typeof record.branch === "string" ? record.branch : undefined,
+      switched: record.switched === true,
+      updated: typeof record.updated === "boolean" ? record.updated : undefined,
+      previousCommit: typeof record.previousCommit === "string" ? record.previousCommit : undefined,
+      currentCommit: typeof record.currentCommit === "string" ? record.currentCommit : undefined,
+    };
+  },
+
+  async listProjectBranches(id: string, signal?: AbortSignal): Promise<ProjectBranchesResponse> {
+    const path = `/projects/${encodeURIComponent(id)}/branches`;
+    const record = expectRecord(await request(path, { signal }), path);
+    const rawBranchCommits = isRecord(record.branchCommits) ? record.branchCommits : {};
+    const branchCommits: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawBranchCommits)) {
+      if (typeof v === "string") branchCommits[k] = v;
+    }
+    return {
+      currentBranch: typeof record.currentBranch === "string" ? record.currentBranch : undefined,
+      currentCommit: typeof record.currentCommit === "string" ? record.currentCommit : undefined,
+      branches: asArray<string>(record.branches).filter((b): b is string => typeof b === "string"),
+      cachedBranches: asArray<string>(record.cachedBranches).filter((b): b is string => typeof b === "string"),
+      branchCommits,
+      commits: asArray<ProjectBranchesResponse["commits"][number]>(record.commits).filter(
+        isRecord,
+      ) as ProjectBranchesResponse["commits"],
+      remoteReachable: record.remoteReachable === true,
+    };
+  },
+
+  async syncProject(id: string, body: SyncGitProjectRequest = {}): Promise<SyncGitProjectResponse> {
+    const path = `/projects/${encodeURIComponent(id)}/sync`;
+    const record = expectRecord(await request(path, { method: "POST", body }), path);
+    if (!isRecord(record.project)) throw new ApiError(200, path, "同步响应缺少 project", record);
+    return {
+      project: record.project as unknown as ProjectRecord,
+      branch: typeof record.branch === "string" ? record.branch : undefined,
+      switched: record.switched === true,
+      updated: record.updated === true,
+      previousCommit: typeof record.previousCommit === "string" ? record.previousCommit : undefined,
+      currentCommit: typeof record.currentCommit === "string" ? record.currentCommit : undefined,
+    };
   },
 
   async importArchiveProject(input: {

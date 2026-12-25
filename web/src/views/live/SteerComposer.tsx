@@ -1,8 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, Loader2, Lock, MessageSquare, Target } from "lucide-react";
-import { ResumeFollowUpDrawer } from "../../components/ResumeFollowUpDrawer";
+import { ArrowUp, Loader2, Lock, Target } from "lucide-react";
 import { PopoverMenu, PopoverPill, type PopoverGroup } from "../../components/ui/PopoverMenu";
-import { Button, Kbd, Pill, cx } from "../../components/ui/primitives";
+import { Kbd, Pill, cx } from "../../components/ui/primitives";
 import { api } from "../../lib/api";
 import {
   CHILD_STATUS_LABELS,
@@ -12,7 +11,6 @@ import {
   ROLE_LABELS,
   childAgents,
   isAdversary,
-  isRunLive,
   leadNode,
   sortAgents,
 } from "../../lib/derive";
@@ -34,10 +32,10 @@ interface Feedback {
 
 export function SteerComposer({
   detail,
-  onOpenSideChat,
+  focusedAgentId = null,
 }: {
   detail: RunDetail;
-  onOpenSideChat?: () => void;
+  focusedAgentId?: string | null;
 }) {
   const { actions } = useApp();
   const [targetId, setTargetId] = useState<string>("");
@@ -45,10 +43,7 @@ export function SteerComposer({
   const [message, setMessage] = useState("");
   const [sending, setSending] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
-  const [resumeOpen, setResumeOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-
-  const live = isRunLive(detail.summary);
 
   const targets = useMemo<AgentTaskRecord[]>(() => {
     const children = sortAgents(childAgents(detail)).filter(
@@ -59,6 +54,23 @@ export function SteerComposer({
 
   const target = targets.find((agent) => agent.agentId === targetId) ?? targets[0];
   const adversaryTarget = isAdversary(target);
+
+  useEffect(() => {
+    setFeedback(null);
+  }, [detail.summary.runId]);
+
+  useEffect(() => {
+    if (!focusedAgentId) {
+      setTargetId(targets[0]?.agentId ?? "");
+      return;
+    }
+    const matched = targets.find((agent) => agent.agentId === focusedAgentId);
+    if (matched && !isAdversary(matched)) {
+      setTargetId(matched.agentId);
+    } else {
+      setTargetId(targets[0]?.agentId ?? "");
+    }
+  }, [focusedAgentId, detail.summary.runId]);
 
   useEffect(() => {
     if (!targets.some((agent) => agent.agentId === targetId)) {
@@ -96,33 +108,6 @@ export function SteerComposer({
       setSending(false);
     }
   };
-
-  if (!live) {
-    return (
-      <>
-        <div className="flex h-11 shrink-0 items-center gap-2 border-t border-line px-6 text-[12px] text-faint">
-          <MessageSquare className="size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">运行已结束；继续运行后可再次下达指令。</span>
-          <Button size="sm" onClick={() => setResumeOpen(true)}>
-            继续运行
-          </Button>
-          <Button
-            size="sm"
-            onClick={() =>
-              onOpenSideChat ? onOpenSideChat() : actions.openChat({ runId: detail.summary.runId })
-            }
-          >
-            {onOpenSideChat ? "侧边追问" : "对话分析"}
-          </Button>
-        </div>
-        <ResumeFollowUpDrawer
-          runId={detail.summary.runId}
-          open={resumeOpen}
-          onClose={() => setResumeOpen(false)}
-        />
-      </>
-    );
-  }
 
   const targetGroups: PopoverGroup[] = [
     {

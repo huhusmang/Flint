@@ -13,11 +13,13 @@ import type {
   ImportSkillUrlRequest,
   ProviderFetchModelsRequest,
   ProviderTestRequest,
+  RunSummary,
   SaveProviderProfileInput,
   SaveSkillRequest,
   SendChatMessageRequest,
   StartRunRequest,
   SteerRequest,
+  SyncGitProjectRequest,
   UpdateProjectRequest,
   UpdateSkillsSettingsRequest,
 } from "../api/contract.js";
@@ -32,6 +34,7 @@ import type { IFlintRunner } from "../core-interfaces.js";
 import { getPricingCatalogStatus, syncModelsCatalog } from "../pricing.js";
 import type { RoleName, SkillInfo, ThinkingLevel } from "../types.js";
 import { RunManager, RunManagerError } from "./run-manager.js";
+import { directoryRef, skillRef, webJson } from "./web-json.js";
 import { WorkspaceStore } from "./workspace-store.js";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -171,7 +174,8 @@ export function createApiHandler(opts: ApiHandlerOptions) {
         const merged: FlintSavedConfig = {
           ...body,
           providers: body.providers ?? existing.config.providers,
-          disabledSkills: body.disabledSkills ?? existing.config.disabledSkills,
+          skillsDirs: resolveDirectories(body.skillsDirs, existing.config.skillsDirs),
+          disabledSkills: existing.config.disabledSkills,
         };
         const saved = await runner.saveConfig(merged);
         sendJson(res, 200, await buildConfigResponse(options, saved));
@@ -188,13 +192,22 @@ export function createApiHandler(opts: ApiHandlerOptions) {
         const body = await readJsonObject(req);
         let repoPath: string;
         const projectId = optionalString(body.projectId, "projectId");
+        const branch = optionalString(body.branch, "branch");
+        const ref = optionalString(body.ref, "ref");
         if (projectId) {
           const { configPath } = await runner.getSavedConfig();
           const ws = new WorkspaceStore(() => path.dirname(path.resolve(configPath)));
-          const allProjects = await ws.listProjects(await runManager.listRuns());
-          const matched = allProjects.find((p) => p.id === projectId);
-          if (!matched) throw new HttpError("Project not found", 404);
-          repoPath = await validateRepoPath(matched.repoPath);
+          const currentRuns = await runManager.listRuns();
+          if (ref) {
+            repoPath = await validateRepoPath(await ws.prepareRefForRun(projectId, ref, currentRuns));
+          } else if (branch) {
+            repoPath = await validateRepoPath(await ws.prepareBranchForRun(projectId, branch, currentRuns));
+          } else {
+            const allProjects = await ws.listProjects(currentRuns);
+            const matched = allProjects.find((p) => p.id === projectId || p.aliasProjectIds?.includes(projectId));
+            if (!matched) throw new HttpError("Project not found", 404);
+            repoPath = await validateRepoPath(matched.repoPath);
+          }
         } else {
           repoPath = await validateRepoPath(body.repoPath);
         }
@@ -210,7 +223,7 @@ export function createApiHandler(opts: ApiHandlerOptions) {
       if (segments.length === 3 && method === "GET") {
         const detail = await runManager.getRunDetail(runId);
         if (!detail) throw new HttpError("Run not found", 404);
-        sendJson(res, 200, detail);
+        sendJson(res, 200, detail, detail.summary);
         return true;
       }
       if (segments.length === 4 && segments[3] === "events" && method === "GET") {
@@ -320,7 +333,7 @@ export function createApiHandler(opts: ApiHandlerOptions) {
       if (segments.length === 4 && segments[3] === "report" && method === "GET") {
         const detail = await runManager.getRunDetail(runId);
         if (!detail) throw new HttpError("Run not found", 404);
-        sendJson(res, 200, { markdown: detail.reportMarkdown });
+        sendJson(res, 200, { markdown: detail.reportMarkdown }, detail.summary);
         return true;
       }
     }
@@ -336,7 +349,7 @@ export function createApiHandler(opts: ApiHandlerOptions) {
       }
       if (segments.length === 3 && segments[2] === "import-git" && method === "POST") {
         const body = await readJsonObject(req);
-        const project = await ws.importGitProject(
+        const result = await ws.importGitProject(
           {
             repoUrl: requiredString(body.repoUrl, "repoUrl"),
             branch: optionalString(body.branch, "branch"),
@@ -347,7 +360,7 @@ export function createApiHandler(opts: ApiHandlerOptions) {
           } satisfies ImportGitProjectRequest,
           runs,
         );
-        sendJson(res, 201, { project });
+        sendJson(res, 201, result);
         return true;
       }
       if (segments.length === 3 && segments[2] === "import-archive" && method === "POST") {
@@ -409,6 +422,25 @@ export function createApiHandler(opts: ApiHandlerOptions) {
         sendJson(res, 201, { project });
         return true;
       }
+      if (segments.length === 4 && segments[3] === "branches" && method === "GET") {
+        const id = requiredSegment(segments[2], "projectId");
+        sendJson(res, 200, await ws.listProjectBranches(id, runs));
+        return true;
+      }
+      if (segments.length === 4 && segments[3] === "sync" && method === "POST") {
+        const id = requiredSegment(segments[2], "projectId");
+        const body = await readOptionalJsonObject(req);
+        const result = await ws.syncGitProject(
+          id,
+          {
+            branch: optionalString(body.branch, "branch"),
+            token: optionalString(body.token, "token"),
+          } satisfies SyncGitProjectRequest,
+          runs,
+        );
+        sendJson(res, 200, result);
+        return true;
+      }
       if (segments.length === 3) {
         const id = requiredSegment(segments[2], "projectId");
         if (method === "PUT") {
@@ -419,12 +451,8 @@ export function createApiHandler(opts: ApiHandlerOptions) {
               name: optionalString(body.name, "name"),
               description: optionalString(body.description, "description"),
               businessContextText: optionalString(body.businessContextText, "businessContextText"),
-              defaultBudgetUsd:
-                typeof body.defaultBudgetUsd === "number" ? body.defaultBudgetUsd : undefined,
-              defaultWallClockMinutes:
-                typeof body.defaultWallClockMinutes === "number"
-                  ? body.defaultWallClockMinutes
-                  : undefined,
+              defaultBudgetUsd: projectLimit(body.defaultBudgetUsd),
+              defaultWallClockMinutes: projectLimit(body.defaultWallClockMinutes),
               defaultEnableDynamicVerification:
                 typeof body.defaultEnableDynamicVerification === "boolean"
                   ? body.defaultEnableDynamicVerification
@@ -548,10 +576,15 @@ export function createApiHandler(opts: ApiHandlerOptions) {
             ? body.disabledSkills.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
             : undefined,
         };
+        const ids = new Map<string, string>();
+        if (patch.disabledSkills) {
+          for (const { id } of (await ws.listSkills(config)).skills) ids.set(skillRef(id), id);
+          for (const id of config.disabledSkills ?? []) if (path.isAbsolute(id)) ids.set(skillRef(id), id);
+        }
         const nextSaved = await runner.saveConfig({
           ...config,
-          skillsDirs: patch.skillsDirs ?? config.skillsDirs,
-          disabledSkills: patch.disabledSkills ?? config.disabledSkills ?? [],
+          skillsDirs: patch.skillsDirs ? resolveDirectories(patch.skillsDirs, config.skillsDirs) : config.skillsDirs,
+          disabledSkills: patch.disabledSkills?.map((id) => ids.get(id) ?? id) ?? config.disabledSkills ?? [],
         });
         sendJson(res, 200, await ws.listSkills(nextSaved));
         return true;
@@ -647,12 +680,10 @@ async function buildConfigResponse(
   opts: ApiHandlerOptions,
   savedConfig?: FlintSavedConfig,
 ): Promise<ConfigResponse> {
-  const loaded = savedConfig
-    ? { configPath: (await opts.runner.getSavedConfig()).configPath, config: savedConfig }
-    : await opts.runner.getSavedConfig();
-  const detectedSkills = opts.skillsDetector ? await opts.skillsDetector(loaded.config.skillsDirs) : [];
+  const config = savedConfig ?? (await opts.runner.getSavedConfig()).config;
+  const detectedSkills = opts.skillsDetector ? await opts.skillsDetector(config.skillsDirs) : [];
   return {
-    ...loaded,
+    config,
     availableProviders: getProviderCatalog(),
     detectedSkills,
   };
@@ -669,8 +700,8 @@ function setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
   res.setHeader("Access-Control-Max-Age", "600");
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const data = JSON.stringify(body);
+function sendJson(res: ServerResponse, status: number, body: unknown, run?: RunSummary): void {
+  const data = webJson(body, run);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(data),
@@ -751,6 +782,24 @@ async function validateRepoPath(value: unknown): Promise<string> {
 
 function requiredString(value: unknown, name: string): string {
   if (typeof value !== "string" || !value.trim()) throw new HttpError(`${name} is required`, 400);
+  return value;
+}
+
+function resolveDirectories(values: string[], configured: string[]): string[] {
+  const known = new Map(configured.map((dir) => [directoryRef(dir), dir]));
+  return [...new Set(values.map((value) => {
+    if (!value.startsWith("directory:")) return value;
+    const dir = known.get(value);
+    if (!dir) throw new HttpError("目录配置已变化，请刷新后重试", 409);
+    return dir;
+  }))];
+}
+
+function projectLimit(value: unknown): number | null | undefined {
+  if (value === null || value === undefined) return value;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new HttpError("预算和时长必须为非负数或留空", 400);
+  }
   return value;
 }
 

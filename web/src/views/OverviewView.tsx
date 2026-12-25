@@ -45,7 +45,7 @@ import {
   formatUsd,
   shortId,
 } from "../lib/format";
-import { projectSourceSummary, runProjectName } from "../lib/projectDisplay";
+import { latestProjectRuns, projectHasRun, projectSourceSummary, runProjectName } from "../lib/projectDisplay";
 import { useApp } from "../lib/store";
 import { useNow } from "../lib/useNow";
 import { useProjects } from "../lib/useProjects";
@@ -108,7 +108,9 @@ function MetricCell({
   live = false,
   loading = false,
   onClick,
+  title,
 }: {
+  title?: string;
   label: string;
   value: string | number;
   meta?: string;
@@ -151,6 +153,7 @@ function MetricCell({
     <button
       type="button"
       onClick={onClick}
+      title={title}
       aria-label={`${label} ${value}`}
       className={cx(
         base,
@@ -167,7 +170,7 @@ export function OverviewView() {
   const [selectedRunOverride, setSelectedRunOverride] = useState<string | null>(null);
   const [freshRoundRun, setFreshRoundRun] = useState<RunSummary | null>(null);
   const [recentChats, setRecentChats] = useState<ChatSessionSummary[]>([]);
-  const { projects, loading: projectsLoading } = useProjects();
+  const { projects, loading: projectsLoading, reload: reloadProjects } = useProjects();
 
   useEffect(() => {
     const controller = new AbortController();
@@ -189,33 +192,30 @@ export function OverviewView() {
   );
 
   const liveRuns = useMemo(() => runs.filter(isRunLive), [runs]);
+  const snapshots = useMemo(
+    () => latestProjectRuns(runs, projectsLoading ? state.projects : projects),
+    [runs, projectsLoading, projects, state.projects],
+  );
   const now = useNow(liveRuns.length > 0, 1000);
 
   const selectedRunId = useMemo(() => {
     if (selectedRunOverride && runs.some((run) => run.runId === selectedRunOverride)) {
       return selectedRunOverride;
     }
-    const latestWithClaims = runs.find((run) => run.claimsCount > 0);
-    return latestWithClaims?.runId ?? runs[0]?.runId ?? null;
-  }, [runs, selectedRunOverride]);
+    const latestWithClaims = snapshots.find((run) => run.claimsCount > 0);
+    return latestWithClaims?.runId ?? snapshots[0]?.runId ?? runs[0]?.runId ?? null;
+  }, [runs, snapshots, selectedRunOverride]);
 
   const { detail, loading: detailLoading, error: detailError, reload } = useRunDetail(selectedRunId);
 
-  const totals = useMemo(
-    () =>
-      runs.reduce(
-        (acc, run) => ({
-          runs: acc.runs + 1,
-          confirmed: acc.confirmed + run.confirmedCount,
-          envBlocked: acc.envBlocked + run.envBlockedCount,
-          staticPass: acc.staticPass + (run.staticPassCount ?? 0),
-          costUsd: acc.costUsd + (run.totalCostUsd > 0 ? run.totalCostUsd : 0),
-          tokens: acc.tokens + (run.totalTokens ?? 0),
-        }),
-        { runs: 0, confirmed: 0, envBlocked: 0, staticPass: 0, costUsd: 0, tokens: 0 },
-      ),
-    [runs],
-  );
+  const totals = useMemo(() => ({
+    runs: runs.length,
+    confirmed: snapshots.reduce((sum, run) => sum + run.confirmedCount, 0),
+    envBlocked: snapshots.reduce((sum, run) => sum + run.envBlockedCount, 0),
+    staticPass: snapshots.reduce((sum, run) => sum + (run.staticPassCount ?? 0), 0),
+    costUsd: runs.reduce((sum, run) => sum + Math.max(0, run.totalCostUsd), 0),
+    tokens: runs.reduce((sum, run) => sum + (run.totalTokens ?? 0), 0),
+  }), [runs, snapshots]);
 
   const pendingActionTotal = totals.staticPass + totals.envBlocked;
 
@@ -257,11 +257,11 @@ export function OverviewView() {
   ) => {
     const target =
       (tier === "confirmed"
-        ? runs.find((run) => run.confirmedCount > 0)
+        ? snapshots.find((run) => run.confirmedCount > 0)
         : tier === "env_blocked"
-          ? runs.find((run) => run.envBlockedCount > 0)
+          ? snapshots.find((run) => run.envBlockedCount > 0)
           : tier === "static_pass"
-            ? runs.find((run) => (run.staticPassCount ?? 0) > 0)
+            ? snapshots.find((run) => (run.staticPassCount ?? 0) > 0)
             : runs.find((run) => run.runId === selectedRunId)) ?? runs[0];
     if (!target) {
       actions.navigate("findings");
@@ -334,17 +334,20 @@ export function OverviewView() {
               size="sm"
               variant="ghost"
               icon={<RefreshCw className="size-3.5" />}
-              loading={state.runsLoading}
+              loading={state.runsLoading || projectsLoading}
               onClick={() => {
+                reloadProjects();
                 void actions.refreshRuns();
                 void actions.refreshProjects();
               }}
             >
               刷新
             </Button>
-            <Button size="sm" variant="primary" onClick={() => actions.openNewAudit()}>
-              新建审计
-            </Button>
+            {!completelyEmpty ? (
+              <Button size="sm" variant="primary" onClick={() => actions.openNewAudit()}>
+                新建审计
+              </Button>
+            ) : null}
           </>
         }
       />
@@ -376,7 +379,7 @@ export function OverviewView() {
             action={
               <div className="flex items-center justify-center gap-2">
                 <Button variant="primary" onClick={() => actions.navigate("projects")}>
-                  导入项目
+                  前往项目
                 </Button>
                 <Button onClick={() => actions.navigate("doctor")}>环境检查</Button>
               </div>
@@ -426,12 +429,14 @@ export function OverviewView() {
             <section className="grid grid-cols-2 lg:grid-cols-4">
               <MetricCell
                 label="已确认漏洞"
+                title="各项目最近一次已完成或进行中的运行"
                 value={totals.confirmed}
                 dot={totals.confirmed > 0 ? "ok" : undefined}
                 onClick={() => openFindingsTier("confirmed")}
               />
               <MetricCell
                 label={totals.envBlocked > 0 ? "待处理漏洞" : "待验证漏洞"}
+                title="各项目最近一次已完成或进行中的运行"
                 value={pendingActionTotal}
                 dot={totals.envBlocked > 0 ? "warn" : undefined}
                 onClick={() =>
@@ -449,7 +454,6 @@ export function OverviewView() {
                 label="累计花费"
                 value={costValue}
                 meta={costMeta}
-                onClick={() => actions.navigate("providers")}
               />
             </section>
 
@@ -506,12 +510,7 @@ export function OverviewView() {
                     <Skeleton className="h-12 w-full" />
                   </div>
                 ) : runs.length === 0 ? (
-                  <div className="mt-4 flex items-center justify-between gap-3 border-t border-line pt-5 text-[13px] text-muted">
-                    <span>选择右侧项目即可发起首次安全审计</span>
-                    <Button size="xs" variant="primary" onClick={() => actions.openNewAudit()}>
-                      新建审计
-                    </Button>
-                  </div>
+                  <p className="mt-4 border-t border-line pt-5 text-[13px] text-muted">还没有审计记录</p>
                 ) : actionableClaims.length === 0 ? (
                   <div className="mt-4 flex items-center justify-between gap-3 border-t border-line pt-5">
                     <div className="flex items-center gap-2 text-[13px] text-muted">
@@ -688,9 +687,10 @@ export function OverviewView() {
                   ) : (
                     <div className="-mx-6 mt-4 divide-y divide-line border-t border-line">
                       {recentProjects.map((project) => {
-                        const projectLive = liveRuns.some((run) => run.repoPath === project.repoPath);
-                        const confirmed = project.confirmedCount ?? 0;
-                        const envBlocked = project.envBlockedCount ?? 0;
+                        const projectLive = liveRuns.some((run) => projectHasRun(project, run));
+                        const current = snapshots.find((run) => projectHasRun(project, run));
+                        const confirmed = current?.confirmedCount ?? 0;
+                        const envBlocked = current?.envBlockedCount ?? 0;
                         const audited = (project.runsCount ?? 0) > 0;
                         const source = projectSourceSummary(project);
                         return (

@@ -179,6 +179,7 @@ export function FreshRoundDrawer({
   return (
     <Drawer
       open={open}
+      busy={submitting}
       onClose={onClose}
       title="重新扫描"
       widthClass="max-w-md"
@@ -187,7 +188,7 @@ export function FreshRoundDrawer({
           <Button variant="ghost" onClick={onClose} disabled={submitting}>
             取消
           </Button>
-          <Button variant="primary" loading={submitting} onClick={submit}>
+          <Button variant="primary" loading={submitting} disabled={busy} onClick={submit}>
             开始扫描
           </Button>
         </div>

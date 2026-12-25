@@ -12,7 +12,10 @@ import type {
   CreateChatRequest,
   CreateProjectRequest,
   ImportGitProjectRequest,
+  ImportGitProjectResponse,
   ImportSkillUrlRequest,
+  ProjectBranchesResponse,
+  ProjectCommitSnapshot,
   ProjectRecord,
   ProjectSourceType,
   RunDetail,
@@ -22,6 +25,8 @@ import type {
   SendChatMessageResponse,
   SkillDetailItem,
   SkillsResponse,
+  SyncGitProjectRequest,
+  SyncGitProjectResponse,
   UpdateProjectRequest,
 } from "../api/contract.js";
 import type { FlintSavedConfig } from "../api/contract.js";
@@ -42,6 +47,7 @@ import type { SessionStreamEvent } from "../session/types.js";
 import { detectStaticSandboxBackend } from "../sandbox/static.js";
 import { DockerVerifierRuntime } from "../sandbox/docker.js";
 import { createVerifierPrepareHandler } from "../tools/handlers.js";
+import { skillRef } from "./web-json.js";
 import { RunManagerError } from "./run-manager.js";
 
 const execFileAsync = promisify(execFile);
@@ -52,6 +58,131 @@ const CHAT_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
 interface PersistedProjectsFile {
   projects: ProjectRecord[];
   dismissedRepoPaths?: string[];
+}
+
+function gitIdentity(raw: string | undefined): URL | undefined {
+  if (!raw || !URL.canParse(raw)) return;
+  const url = new URL(raw);
+  if (url.protocol !== "http:" && url.protocol !== "https:") return;
+  url.username = url.password = url.search = url.hash = "";
+  url.pathname = url.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+  return url;
+}
+
+function projectPaths(project: ProjectRecord): string[] {
+  return [
+    ...new Set(
+      [
+        project.repoPath,
+        ...(project.aliasRepoPaths ?? []),
+        ...Object.values(project.branchWorkspaces ?? {}),
+        ...Object.values(project.refWorkspaces ?? {}),
+      ].filter(Boolean),
+    ),
+  ];
+}
+
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+function commitsMatch(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  const x = a.trim().toLowerCase();
+  const y = b.trim().toLowerCase();
+  if (x.length < 7 || y.length < 7) return false;
+  return x === y || x.startsWith(y) || y.startsWith(x);
+}
+
+function assertValidGitRef(raw: string, label = "版本标识"): string {
+  const ref = raw.trim();
+  if (
+    !ref ||
+    ref === "HEAD" ||
+    ref.startsWith("-") ||
+    ref.startsWith("/") ||
+    ref.endsWith("/") ||
+    ref.endsWith(".lock") ||
+    ref.includes("..") ||
+    ref.includes("@{") ||
+    /[\s\0~^:?*[\]\\]/.test(ref)
+  ) {
+    throw new RunManagerError(`${label}不合法`, 400);
+  }
+  return ref;
+}
+
+function assertValidBranchName(raw: string): string {
+  return assertValidGitRef(raw, "分支名称");
+}
+
+function mergeGitRecords(records: ProjectRecord[], runs: RunSummary[]): ProjectRecord[] {
+  const latest = new Map<string, string>();
+  for (const run of runs) {
+    if (run.startedAt > (latest.get(run.repoPath) ?? "")) latest.set(run.repoPath, run.startedAt);
+  }
+  const activity = (record: ProjectRecord) => projectPaths(record).reduce((date, dir) => {
+    const last = latest.get(dir);
+    return last && last > date ? last : date;
+  }, record.createdAt);
+  const groups = new Map<string, ProjectRecord>();
+  for (const record of records.sort((a, b) => activity(b).localeCompare(activity(a)))) {
+    const url = record.sourceType === "git" ? gitIdentity(record.repoUrl) : undefined;
+    if (url) {
+      record.repoUrl = url.href;
+      record.sourceLabel = url.host + url.pathname;
+    }
+    const key = url ? url.href : record.repoPath;
+    const primary = groups.get(key);
+    if (!primary) {
+      if (url && record.gitBranch && record.gitBranch !== "HEAD") {
+        record.branchWorkspaces = {
+          ...(record.branchWorkspaces ?? {}),
+          [record.gitBranch]: record.branchWorkspaces?.[record.gitBranch] ?? record.repoPath,
+        };
+      }
+      groups.set(key, record);
+      continue;
+    }
+    const mergedBranches: Record<string, string> = { ...(primary.branchWorkspaces ?? {}) };
+    if (primary.gitBranch && primary.gitBranch !== "HEAD") {
+      mergedBranches[primary.gitBranch] ??= primary.repoPath;
+    }
+    for (const [bName, bDir] of Object.entries(record.branchWorkspaces ?? {})) {
+      if (bName && bName !== "HEAD" && bDir && !mergedBranches[bName]) {
+        mergedBranches[bName] = bDir;
+      }
+    }
+    if (record.gitBranch && record.gitBranch !== "HEAD" && !mergedBranches[record.gitBranch]) {
+      mergedBranches[record.gitBranch] = record.repoPath;
+    }
+    if (Object.keys(mergedBranches).length > 0) {
+      primary.branchWorkspaces = mergedBranches;
+    }
+    const mergedRefs: Record<string, string> = { ...(primary.refWorkspaces ?? {}) };
+    for (const [rName, rDir] of Object.entries(record.refWorkspaces ?? {})) {
+      if (rName && rDir && !mergedRefs[rName]) mergedRefs[rName] = rDir;
+    }
+    if (Object.keys(mergedRefs).length > 0) {
+      primary.refWorkspaces = mergedRefs;
+    }
+    primary.aliasRepoPaths = [...new Set([...projectPaths(primary), ...projectPaths(record)])]
+      .filter((dir) => dir !== primary.repoPath);
+    primary.aliasProjectIds = [...new Set([...(primary.aliasProjectIds ?? []), record.id, ...(record.aliasProjectIds ?? [])])]
+      .filter((id) => id !== primary.id);
+    if (!primary.businessContextText?.trim()) primary.businessContextText = record.businessContextText;
+    if (!primary.description?.trim()) primary.description = record.description;
+    primary.defaultBudgetUsd ??= record.defaultBudgetUsd;
+    primary.defaultWallClockMinutes ??= record.defaultWallClockMinutes;
+    primary.defaultEnableDynamicVerification ??= record.defaultEnableDynamicVerification;
+  }
+  return [...groups.values()];
+}
+
+// Route handlers create separate stores; serialize read-modify-write across requests.
+let projectWrites: Promise<void> = Promise.resolve();
+function serializeProjectWrite<T>(operation: () => Promise<T>): Promise<T> {
+  const result = projectWrites.then(operation);
+  projectWrites = result.then(() => {}, () => {});
+  return result;
 }
 
 export class WorkspaceStore {
@@ -78,9 +209,10 @@ export class WorkspaceStore {
    * --------------------------------------------------------------------- */
 
   async listProjects(runs: RunSummary[]): Promise<ProjectRecord[]> {
-    const data = await this.readProjectsFile();
+    const data = await this.readProjectsFile(runs);
     const dismissed = new Set(data.dismissedRepoPaths ?? []);
     const byPath = new Map<string, ProjectRecord>();
+    const registered = new Set(data.projects.flatMap(projectPaths));
 
     for (const p of data.projects) {
       const normalized = await safeRealpath(p.repoPath);
@@ -91,7 +223,7 @@ export class WorkspaceStore {
     for (const run of runs) {
       if (!run.repoPath) continue;
       const normalized = await safeRealpath(run.repoPath);
-      if (byPath.has(normalized) || dismissed.has(normalized)) continue;
+      if (registered.has(normalized) || byPath.has(normalized) || dismissed.has(normalized)) continue;
       const exists = await isExistingDir(normalized);
       if (!exists) continue;
       const now = run.startedAt || new Date().toISOString();
@@ -118,147 +250,856 @@ export class WorkspaceStore {
   }
 
   async createProject(req: CreateProjectRequest, runs: RunSummary[]): Promise<ProjectRecord> {
-    const repoPath = await requireDirectory(req.repoPath, "repoPath");
-    const data = await this.readProjectsFile();
-    const existingIdx = data.projects.findIndex((p) => path.resolve(p.repoPath) === repoPath);
-    const now = new Date().toISOString();
+    return serializeProjectWrite(async () => {
+      const repoPath = await requireDirectory(req.repoPath, "repoPath");
+      const data = await this.readProjectsFile(runs);
+      const existingIdx = data.projects.findIndex((p) => projectPaths(p).includes(repoPath));
+      const now = new Date().toISOString();
 
-    const record: ProjectRecord =
-      existingIdx >= 0
-        ? {
-            ...data.projects[existingIdx],
-            name: req.name?.trim() || data.projects[existingIdx].name,
-            description: req.description !== undefined ? req.description.trim() || undefined : data.projects[existingIdx].description,
-            businessContextText:
-              req.businessContextText !== undefined
-                ? req.businessContextText
-                : data.projects[existingIdx].businessContextText,
-            defaultBudgetUsd: req.defaultBudgetUsd ?? data.projects[existingIdx].defaultBudgetUsd,
-            defaultWallClockMinutes:
-              req.defaultWallClockMinutes ?? data.projects[existingIdx].defaultWallClockMinutes,
-            defaultEnableDynamicVerification:
-              req.defaultEnableDynamicVerification ??
-              data.projects[existingIdx].defaultEnableDynamicVerification,
-            updatedAt: now,
-          }
-        : {
-            id: makeStableProjectId(repoPath),
-            name: req.name?.trim() || path.basename(repoPath) || repoPath,
-            repoPath,
-            sourceType: "local",
-            sourceLabel: path.basename(repoPath) || "本地仓库",
-            description: req.description?.trim() || undefined,
-            businessContextText: req.businessContextText || undefined,
-            defaultBudgetUsd: req.defaultBudgetUsd,
-            defaultWallClockMinutes: req.defaultWallClockMinutes,
-            defaultEnableDynamicVerification: req.defaultEnableDynamicVerification,
-            createdAt: now,
-            updatedAt: now,
-          };
+      const record: ProjectRecord =
+        existingIdx >= 0
+          ? {
+              ...data.projects[existingIdx],
+              name: req.name?.trim() || data.projects[existingIdx].name,
+              description: req.description !== undefined ? req.description.trim() || undefined : data.projects[existingIdx].description,
+              businessContextText:
+                req.businessContextText !== undefined
+                  ? req.businessContextText
+                  : data.projects[existingIdx].businessContextText,
+              defaultBudgetUsd: req.defaultBudgetUsd ?? data.projects[existingIdx].defaultBudgetUsd,
+              defaultWallClockMinutes:
+                req.defaultWallClockMinutes ?? data.projects[existingIdx].defaultWallClockMinutes,
+              defaultEnableDynamicVerification:
+                req.defaultEnableDynamicVerification ??
+                data.projects[existingIdx].defaultEnableDynamicVerification,
+              updatedAt: now,
+            }
+          : {
+              id: makeStableProjectId(repoPath),
+              name: req.name?.trim() || path.basename(repoPath) || repoPath,
+              repoPath,
+              sourceType: "local",
+              sourceLabel: path.basename(repoPath) || "本地仓库",
+              description: req.description?.trim() || undefined,
+              businessContextText: req.businessContextText || undefined,
+              defaultBudgetUsd: req.defaultBudgetUsd,
+              defaultWallClockMinutes: req.defaultWallClockMinutes,
+              defaultEnableDynamicVerification: req.defaultEnableDynamicVerification,
+              createdAt: now,
+              updatedAt: now,
+            };
 
-    if (existingIdx >= 0) data.projects[existingIdx] = record;
-    else data.projects.push(record);
-    data.dismissedRepoPaths = (data.dismissedRepoPaths ?? []).filter((p) => p !== repoPath);
-    await this.writeProjectsFile(data);
-    return this.enrichProject(record, runs);
+      if (existingIdx >= 0) data.projects[existingIdx] = record;
+      else data.projects.push(record);
+      data.dismissedRepoPaths = (data.dismissedRepoPaths ?? []).filter((p) => p !== repoPath);
+      await this.writeProjectsFile(data);
+      return this.enrichProject(record, runs);
+    });
   }
 
   async importGitProject(
     req: ImportGitProjectRequest,
     runs: RunSummary[],
-  ): Promise<ProjectRecord> {
-    const rawUrl = (req.repoUrl ?? "").trim();
-    if (!rawUrl || rawUrl.startsWith("-") || /[\s\0]/.test(rawUrl)) {
-      throw new RunManagerError("请输入有效的 HTTPS Git 仓库地址", 400);
+  ): Promise<ImportGitProjectResponse> {
+    return serializeProjectWrite(async () => {
+      const rawUrl = (req.repoUrl ?? "").trim();
+      if (!rawUrl || rawUrl.startsWith("-") || /[\s\0]/.test(rawUrl)) {
+        throw new RunManagerError("请输入有效的 HTTPS Git 仓库地址", 400);
+      }
+
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        throw new RunManagerError("请输入有效的 HTTPS Git 仓库地址（例如 https://github.com/owner/repo）", 400);
+      }
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        throw new RunManagerError("仅支持通过 HTTPS/HTTP 协议导入 Git 仓库", 400);
+      }
+
+      const branch = req.branch?.trim() ? assertValidBranchName(req.branch) : undefined;
+
+      // Never persist embedded credentials in URL or .git/config
+      const embeddedPassword = parsed.password || parsed.username;
+      const token = req.token?.trim() || (embeddedPassword ? decodeURIComponent(embeddedPassword) : undefined);
+      parsed.username = "";
+      parsed.password = "";
+      parsed.search = parsed.hash = "";
+      const cleanUrl = parsed.toString();
+      const canonicalUrl = gitIdentity(cleanUrl)!.href;
+      const cleanPath = parsed.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+      const derivedName = path.basename(cleanPath) || parsed.hostname || "git-repo";
+      const sourceLabel = `${parsed.host}${cleanPath}` || cleanUrl;
+
+      const data = await this.readProjectsFile(runs);
+      const existing = data.projects.find((p) => p.sourceType === "git" && p.repoUrl === canonicalUrl);
+      if (existing) {
+        const targetBranch =
+          branch ?? (await resolveRemoteDefaultBranch(parsed, cleanUrl, token)) ?? existing.gitBranch;
+        const previousBranch = existing.gitBranch;
+        const synced = targetBranch
+          ? await this.ensureManagedBranchWorkspace(existing, targetBranch, token, runs, {
+              syncIfExists: true,
+              overrideRepoUrl: cleanUrl,
+            })
+          : await this.syncProjectRootWorkspace(existing, cleanUrl, undefined, token, runs);
+        const now = new Date().toISOString();
+        const switched = Boolean(synced.branch && previousBranch && synced.branch !== previousBranch);
+        this.applyActiveBranchWorkspace(existing, synced.repoDir, synced.branch, synced.currentCommit, synced.fileCount);
+        if (req.name?.trim()) existing.name = req.name.trim();
+        if (req.description?.trim()) existing.description = req.description.trim();
+        if (req.businessContextText?.trim()) existing.businessContextText = req.businessContextText;
+        if (
+          synced.updated ||
+          switched ||
+          req.name?.trim() ||
+          req.description?.trim() ||
+          req.businessContextText?.trim()
+        ) {
+          existing.updatedAt = now;
+        }
+        await this.writeProjectsFile(data);
+        return {
+          project: await this.enrichProject(existing, runs),
+          alreadyExisted: true,
+          branch: existing.gitBranch,
+          switched,
+          updated: synced.updated,
+          previousCommit: synced.previousCommit,
+          currentCommit: synced.currentCommit,
+        };
+      }
+
+      await fs.mkdir(this.workspacesDir, { recursive: true });
+      const id = `proj-${crypto.randomBytes(5).toString("hex")}`;
+      const destDir = path.join(this.workspacesDir, id);
+
+      const { args: gitArgs, env } = buildSafeGitExec(parsed, token);
+      gitArgs.push("clone", "--depth", "1");
+      if (branch) {
+        gitArgs.push("--branch", branch);
+      }
+      gitArgs.push("--", cleanUrl, destDir);
+
+      try {
+        await execFileAsync("git", gitArgs, {
+          timeout: 180_000,
+          maxBuffer: 10 * 1024 * 1024,
+          env,
+        });
+      } catch {
+        await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+        throw new RunManagerError("克隆 Git 仓库失败，请检查地址、分支和访问权限", 400);
+      }
+
+      const fileCount = await countWorkspaceFiles(destDir);
+      const realDest = await safeRealpath(destDir);
+      const gitInfo = await inspectGitRepo(realDest);
+      const activeBranch = gitInfo.branch && gitInfo.branch !== "HEAD" ? gitInfo.branch : branch;
+      const now = new Date().toISOString();
+      const record: ProjectRecord = {
+        id,
+        name: req.name?.trim() || derivedName,
+        repoPath: realDest,
+        branchWorkspaces: activeBranch ? { [activeBranch]: realDest } : undefined,
+        sourceType: "git",
+        sourceLabel,
+        repoUrl: canonicalUrl,
+        gitBranch: activeBranch,
+        gitCommit: gitInfo.commit,
+        fileCount,
+        description: req.description?.trim() || undefined,
+        businessContextText: req.businessContextText || undefined,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      data.projects.push(record);
+      data.dismissedRepoPaths = (data.dismissedRepoPaths ?? []).filter((p) => p !== realDest);
+      await this.writeProjectsFile(data);
+      return {
+        project: await this.enrichProject(record, runs),
+        alreadyExisted: false,
+        branch: activeBranch,
+        switched: false,
+        updated: true,
+        currentCommit: gitInfo.commit,
+      };
+    });
+  }
+
+  async listProjectBranches(id: string, runs: RunSummary[]): Promise<ProjectBranchesResponse> {
+    const data = await this.readProjectsFile(runs);
+    const project = data.projects.find((p) => p.id === id || p.aliasProjectIds?.includes(id));
+    if (!project) throw new RunManagerError("Project not found", 404);
+    const enriched = await this.enrichProject(project, runs);
+    const currentBranch = enriched.gitBranch && enriched.gitBranch !== "HEAD" ? enriched.gitBranch : undefined;
+    const currentCommit = enriched.gitCommit;
+
+    const allDirs = await Promise.all(projectPaths(project).map(safeRealpath));
+    const uniqueDirs = [...new Set(allDirs)];
+    const dirSet = new Set(uniqueDirs);
+    const matchingRuns = (
+      await Promise.all(
+        runs.map(async (run) => ({
+          run,
+          matched: Boolean(run.repoPath && dirSet.has(await safeRealpath(run.repoPath))),
+        })),
+      )
+    )
+      .filter((entry) => entry.matched)
+      .map((entry) => entry.run)
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+
+    const branchCommits: Record<string, string> = {};
+    const branchDirEntries = new Map<string, string>();
+    if (currentBranch) branchDirEntries.set(currentBranch, enriched.repoPath);
+    for (const [bName, bDir] of Object.entries(project.branchWorkspaces ?? {})) {
+      if (bName && bName !== "HEAD" && bDir && !branchDirEntries.has(bName)) {
+        branchDirEntries.set(bName, await safeRealpath(bDir));
+      }
+    }
+
+    const dirGitInfo = new Map<string, Awaited<ReturnType<typeof inspectGitRepo>>>();
+    await Promise.all(
+      uniqueDirs.map(async (dir) => {
+        if (!(await isExistingDir(dir))) return;
+        const info = await inspectGitRepo(dir);
+        if (info.isGitRepo) dirGitInfo.set(dir, info);
+      }),
+    );
+
+    for (const [bName, bDir] of branchDirEntries.entries()) {
+      const info = dirGitInfo.get(bDir);
+      if (info?.commit) branchCommits[bName] = info.commit;
+    }
+
+    // Build deduplicated commit snapshots (locally cached directories + historical audited commits)
+    const commits: ProjectCommitSnapshot[] = [];
+    const upsertCommit = (entry: ProjectCommitSnapshot) => {
+      const existing = commits.find(
+        (item) =>
+          commitsMatch(item.fullCommit ?? item.commit, entry.fullCommit ?? entry.commit),
+      );
+      if (!existing) {
+        commits.push(entry);
+        return;
+      }
+      if (!existing.fullCommit && entry.fullCommit) existing.fullCommit = entry.fullCommit;
+      if (entry.cached) existing.cached = true;
+      if (!existing.branch && entry.branch) existing.branch = entry.branch;
+      if (entry.lastRunAt && (!existing.lastRunAt || entry.lastRunAt > existing.lastRunAt)) {
+        existing.lastRunAt = entry.lastRunAt;
+      }
+      if (entry.commit.length > existing.commit.length && entry.commit.length <= 8) {
+        existing.commit = entry.commit;
+      }
+    };
+
+    // Active repoPath commit first, then other cached local dirs
+    const orderedDirs = [
+      enriched.repoPath,
+      ...uniqueDirs.filter((d) => d !== enriched.repoPath),
+    ];
+    for (const dir of orderedDirs) {
+      const info = dirGitInfo.get(dir);
+      if (!info?.commit) continue;
+      upsertCommit({
+        commit: info.commit,
+        fullCommit: info.fullCommit,
+        branch: info.branch && info.branch !== "HEAD" ? info.branch : undefined,
+        cached: true,
+      });
+    }
+    for (const run of matchingRuns) {
+      if (!run.repoGitHead) continue;
+      const head = run.repoGitHead.trim();
+      if (head.length < 7) continue;
+      upsertCommit({
+        commit: head.slice(0, 8),
+        fullCommit: head.length >= 40 ? head : undefined,
+        branch: run.repoGitBranch && run.repoGitBranch !== "HEAD" ? run.repoGitBranch : undefined,
+        cached: false,
+        lastRunAt: run.startedAt,
+      });
+    }
+
+    // Sort: current commit first, then cached before uncached, then newest run
+    commits.sort((a, b) => {
+      const aCurrent = commitsMatch(a.fullCommit ?? a.commit, currentCommit) ? 1 : 0;
+      const bCurrent = commitsMatch(b.fullCommit ?? b.commit, currentCommit) ? 1 : 0;
+      if (aCurrent !== bCurrent) return bCurrent - aCurrent;
+      if (a.cached !== b.cached) return a.cached ? -1 : 1;
+      return (b.lastRunAt ?? "").localeCompare(a.lastRunAt ?? "");
+    });
+
+    const runBranches = matchingRuns.flatMap((run) => (run.repoGitBranch ? [run.repoGitBranch] : []));
+    const cachedBranches = [
+      ...new Set(
+        [
+          ...(currentBranch ? [currentBranch] : []),
+          ...Object.keys(project.branchWorkspaces ?? {}),
+          ...runBranches,
+        ].filter((b) => b && b !== "HEAD"),
+      ),
+    ];
+
+    if (project.sourceType !== "git" || !project.repoUrl) {
+      return {
+        currentBranch,
+        currentCommit,
+        branches: cachedBranches,
+        cachedBranches,
+        branchCommits,
+        commits,
+        remoteReachable: false,
+      };
     }
 
     let parsed: URL;
     try {
-      parsed = new URL(rawUrl);
+      parsed = new URL(project.repoUrl);
     } catch {
-      throw new RunManagerError("请输入有效的 HTTPS Git 仓库地址（例如 https://github.com/owner/repo）", 400);
+      return {
+        currentBranch,
+        currentCommit,
+        branches: cachedBranches,
+        cachedBranches,
+        branchCommits,
+        commits,
+        remoteReachable: false,
+      };
     }
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      throw new RunManagerError("仅支持通过 HTTPS/HTTP 协议导入 Git 仓库", 400);
+      return {
+        currentBranch,
+        currentCommit,
+        branches: cachedBranches,
+        cachedBranches,
+        branchCommits,
+        commits,
+        remoteReachable: false,
+      };
+    }
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = parsed.hash = "";
+    const cleanUrl = parsed.toString();
+
+    const remote = await listRemoteHeads(parsed, cleanUrl);
+    const merged = [
+      ...new Set([
+        ...(currentBranch ? [currentBranch] : []),
+        ...cachedBranches,
+        ...(remote.ok ? remote.branches : []),
+      ]),
+    ];
+    return {
+      currentBranch,
+      currentCommit,
+      branches: merged,
+      cachedBranches,
+      branchCommits,
+      commits,
+      remoteReachable: remote.ok,
+    };
+  }
+
+  async syncGitProject(
+    id: string,
+    req: SyncGitProjectRequest,
+    runs: RunSummary[],
+  ): Promise<SyncGitProjectResponse> {
+    return serializeProjectWrite(async () => {
+      const data = await this.readProjectsFile(runs);
+      const project = data.projects.find((p) => p.id === id || p.aliasProjectIds?.includes(id));
+      if (!project) throw new RunManagerError("Project not found", 404);
+      if (project.sourceType !== "git" || !project.repoUrl) {
+        throw new RunManagerError("仅 Git 仓库项目支持同步最新代码", 400);
+      }
+
+      const token = req.token?.trim() || undefined;
+      const requestedBranch = req.branch?.trim() ? assertValidBranchName(req.branch) : undefined;
+      const previousBranch = project.gitBranch;
+      const targetBranch = requestedBranch ?? project.gitBranch;
+      const synced = targetBranch
+        ? await this.ensureManagedBranchWorkspace(project, targetBranch, token, runs, {
+            syncIfExists: true,
+          })
+        : await this.syncProjectRootWorkspace(project, project.repoUrl, undefined, token, runs);
+
+      const switched = Boolean(synced.branch && previousBranch && synced.branch !== previousBranch);
+      this.applyActiveBranchWorkspace(
+        project,
+        synced.repoDir,
+        synced.branch ?? targetBranch,
+        synced.currentCommit,
+        synced.fileCount,
+      );
+      if (synced.updated || switched) {
+        project.updatedAt = new Date().toISOString();
+      }
+      await this.writeProjectsFile(data);
+
+      return {
+        project: await this.enrichProject(project, runs),
+        branch: project.gitBranch,
+        switched,
+        updated: synced.updated,
+        previousCommit: synced.previousCommit,
+        currentCommit: synced.currentCommit,
+      };
+    });
+  }
+
+  async prepareBranchForRun(
+    id: string,
+    branch: string | undefined,
+    runs: RunSummary[],
+  ): Promise<string> {
+    return serializeProjectWrite(async () => {
+      const data = await this.readProjectsFile(runs);
+      const project = data.projects.find((p) => p.id === id || p.aliasProjectIds?.includes(id));
+      if (!project) throw new RunManagerError("Project not found", 404);
+      const requested = branch?.trim();
+      if (!requested) return project.repoPath;
+
+      const validBranch = assertValidBranchName(requested);
+      if (project.sourceType !== "git" || !project.repoUrl) {
+        if (project.gitBranch === validBranch) return project.repoPath;
+        throw new RunManagerError("仅 Git 仓库项目支持按分支启动审计", 400);
+      }
+
+      const beforeWorkspaces = JSON.stringify(project.branchWorkspaces ?? {});
+      const beforeAliases = JSON.stringify(project.aliasRepoPaths ?? []);
+      const ensured = await this.ensureManagedBranchWorkspace(project, validBranch, undefined, runs, {
+        syncIfExists: false,
+      });
+
+      const afterWorkspaces = JSON.stringify(project.branchWorkspaces ?? {});
+      const afterAliases = JSON.stringify(project.aliasRepoPaths ?? []);
+      if (afterWorkspaces !== beforeWorkspaces || afterAliases !== beforeAliases) {
+        await this.writeProjectsFile(data);
+      }
+      return ensured.repoDir;
+    });
+  }
+
+  async prepareRefForRun(
+    id: string,
+    rawRef: string | undefined,
+    runs: RunSummary[],
+  ): Promise<string> {
+    return serializeProjectWrite(async () => {
+      const data = await this.readProjectsFile(runs);
+      const project = data.projects.find((p) => p.id === id || p.aliasProjectIds?.includes(id));
+      if (!project) throw new RunManagerError("Project not found", 404);
+      const requested = rawRef?.trim();
+      if (!requested) return project.repoPath;
+
+      const validRef = assertValidGitRef(requested, "目标版本");
+      const allDirs = [...new Set(await Promise.all(projectPaths(project).map(safeRealpath)))];
+
+      // 1. Instant 0ms reuse if an existing local workspace directory is already at this exact commit
+      if (HEX_SHA_RE.test(validRef)) {
+        const matches: string[] = [];
+        for (const dir of allDirs) {
+          if (!(await isExistingDir(dir))) continue;
+          const info = await inspectGitRepo(dir);
+          if (info.isGitRepo && commitsMatch(info.fullCommit ?? info.commit, validRef)) {
+            matches.push(dir);
+          }
+        }
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) {
+          return matches.includes(project.repoPath) ? project.repoPath : matches[0];
+        }
+      }
+
+      // 2. Reuse if it matches an already-cached branch workspace
+      const branchDir =
+        project.branchWorkspaces?.[validRef] ??
+        (project.gitBranch === validRef ? project.repoPath : undefined);
+      if (branchDir && (await isExistingDir(branchDir))) {
+        const realBranchDir = await safeRealpath(branchDir);
+        if ((await inspectGitRepo(realBranchDir)).isGitRepo) return realBranchDir;
+      }
+
+      // 3. Reuse if it matches an already-cached ref (tag/commit) workspace
+      const existingRefDir = project.refWorkspaces?.[validRef];
+      if (existingRefDir && (await isExistingDir(existingRefDir))) {
+        const realRefDir = await this.assertManagedWorkspaceDir(existingRefDir);
+        if ((await inspectGitRepo(realRefDir)).isGitRepo) return realRefDir;
+      }
+
+      if (project.sourceType !== "git" || !project.repoUrl) {
+        throw new RunManagerError("仅 Git 仓库项目支持按指定版本（Tag / Commit）启动审计", 400);
+      }
+
+      let parsed: URL;
+      try {
+        parsed = new URL(project.repoUrl);
+      } catch {
+        throw new RunManagerError("项目的 Git 仓库地址无效", 400);
+      }
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        throw new RunManagerError("仅支持通过 HTTPS/HTTP 协议拉取目标版本", 400);
+      }
+      parsed.username = "";
+      parsed.password = "";
+      parsed.search = parsed.hash = "";
+      const cleanUrl = parsed.toString();
+
+      await fs.mkdir(this.workspacesDir, { recursive: true });
+      const refHash = crypto.createHash("sha256").update(validRef).digest("hex").slice(0, 8);
+      const basePrefix = project.id.startsWith("proj-") ? project.id : `proj-${project.id}`;
+      let destDir = path.join(this.workspacesDir, `${basePrefix}-ref-${refHash}`);
+      if (await isExistingDir(destDir)) {
+        destDir = path.join(
+          this.workspacesDir,
+          `${basePrefix}-ref-${refHash}-${crypto.randomBytes(3).toString("hex")}`,
+        );
+      }
+
+      const { args: baseArgs, env } = buildSafeGitExec(parsed);
+      let checkedOut = false;
+
+      // 4a. Fast path for tags and branches: shallow clone --branch <ref>
+      try {
+        await execFileAsync(
+          "git",
+          [...baseArgs, "clone", "--depth", "1", "--branch", validRef, "--", cleanUrl, destDir],
+          { timeout: 180_000, maxBuffer: 10 * 1024 * 1024, env },
+        );
+        checkedOut = true;
+      } catch {
+        await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+      }
+
+      // 4b. Commit SHA path: try shallow single-commit fetch first, then fall back to full clone + detached checkout
+      if (!checkedOut && HEX_SHA_RE.test(validRef)) {
+        if (validRef.length === 40) {
+          try {
+            await fs.mkdir(destDir, { recursive: true });
+            await execFileAsync("git", ["-C", destDir, "init"], { timeout: 15_000, env });
+            await execFileAsync(
+              "git",
+              [...baseArgs, "-C", destDir, "fetch", "--depth", "1", "--no-tags", "--", cleanUrl, validRef],
+              { timeout: 180_000, maxBuffer: 10 * 1024 * 1024, env },
+            );
+            await execFileAsync(
+              "git",
+              ["-c", "core.symlinks=false", "-C", destDir, "checkout", "--detach", "FETCH_HEAD"],
+              { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, env },
+            );
+            checkedOut = true;
+          } catch {
+            await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+        if (!checkedOut) {
+          try {
+            await execFileAsync(
+              "git",
+              [...baseArgs, "clone", "--no-checkout", "--", cleanUrl, destDir],
+              { timeout: 180_000, maxBuffer: 10 * 1024 * 1024, env },
+            );
+            await execFileAsync(
+              "git",
+              ["-c", "core.symlinks=false", "-C", destDir, "checkout", "--detach", validRef],
+              { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, env },
+            );
+            checkedOut = true;
+          } catch {
+            await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+      }
+
+      if (!checkedOut) {
+        throw new RunManagerError(`拉取目标版本 ${validRef} 失败，请检查分支、Tag 或 Commit 是否存在`, 400);
+      }
+
+      const realDest = await safeRealpath(destDir);
+      project.refWorkspaces = { ...(project.refWorkspaces ?? {}), [validRef]: realDest };
+      if (realDest !== project.repoPath) {
+        project.aliasRepoPaths = [...new Set([...(project.aliasRepoPaths ?? []), realDest])];
+      }
+      await this.writeProjectsFile(data);
+      return realDest;
+    });
+  }
+
+  private applyActiveBranchWorkspace(
+    project: ProjectRecord,
+    nextRepoDir: string,
+    nextBranch: string | undefined,
+    nextCommit: string | undefined,
+    fileCount: number,
+  ): void {
+    const previousDir = project.repoPath;
+    const previousBranch = project.gitBranch;
+    const map: Record<string, string> = { ...(project.branchWorkspaces ?? {}) };
+    if (previousBranch && previousBranch !== "HEAD" && previousDir) {
+      map[previousBranch] ??= previousDir;
+    }
+    if (nextBranch && nextBranch !== "HEAD") {
+      map[nextBranch] = nextRepoDir;
+    }
+    if (Object.keys(map).length > 0) {
+      project.branchWorkspaces = map;
+    }
+    const allDirs = new Set([
+      ...(project.aliasRepoPaths ?? []),
+      ...(previousDir ? [previousDir] : []),
+      ...Object.values(map),
+    ]);
+    allDirs.delete(nextRepoDir);
+    project.repoPath = nextRepoDir;
+    project.aliasRepoPaths = allDirs.size > 0 ? [...allDirs] : undefined;
+    project.fileCount = fileCount;
+    project.gitBranch = nextBranch ?? project.gitBranch;
+    project.gitCommit = nextCommit ?? project.gitCommit;
+  }
+
+  private async syncProjectRootWorkspace(
+    project: ProjectRecord,
+    repoUrl: string,
+    branch: string | undefined,
+    token: string | undefined,
+    runs: RunSummary[],
+  ): Promise<{
+    repoDir: string;
+    previousCommit?: string;
+    currentCommit?: string;
+    branch?: string;
+    updated: boolean;
+    fileCount: number;
+  }> {
+    if (await this.hasLiveRunOnDir(project.repoPath, runs)) {
+      throw new RunManagerError("该项目正在审计运行中，请等待运行结束后再同步代码", 409);
+    }
+    const synced = await this.syncManagedGitWorkspace(project.repoPath, repoUrl, branch, token);
+    return { repoDir: await safeRealpath(project.repoPath), ...synced };
+  }
+
+  private async ensureManagedBranchWorkspace(
+    project: ProjectRecord,
+    branch: string,
+    token: string | undefined,
+    runs: RunSummary[],
+    opts: { syncIfExists: boolean; overrideRepoUrl?: string },
+  ): Promise<{
+    repoDir: string;
+    previousCommit?: string;
+    currentCommit?: string;
+    branch: string;
+    updated: boolean;
+    fileCount: number;
+  }> {
+    const validBranch = assertValidBranchName(branch);
+    const repoUrl = opts.overrideRepoUrl ?? project.repoUrl;
+    if (!repoUrl) {
+      throw new RunManagerError("项目缺少 Git 仓库地址", 400);
     }
 
-    const branch = req.branch?.trim() || undefined;
-    if (branch && (branch.startsWith("-") || /[\s\0]/.test(branch))) {
+    const map: Record<string, string> = { ...(project.branchWorkspaces ?? {}) };
+    if (project.gitBranch && project.gitBranch !== "HEAD" && project.repoPath) {
+      map[project.gitBranch] ??= project.repoPath;
+    }
+
+    const candidateDir =
+      map[validBranch] ?? (project.gitBranch === validBranch ? project.repoPath : undefined);
+
+    if (candidateDir && (await isExistingDir(candidateDir))) {
+      const realDir = await this.assertManagedWorkspaceDir(candidateDir);
+      const gitInfo = await inspectGitRepo(realDir);
+      if (gitInfo.isGitRepo) {
+        map[validBranch] = realDir;
+        project.branchWorkspaces = map;
+        if (realDir !== project.repoPath) {
+          project.aliasRepoPaths = [...new Set([...(project.aliasRepoPaths ?? []), realDir])];
+        }
+        if (!opts.syncIfExists) {
+          return {
+            repoDir: realDir,
+            previousCommit: gitInfo.commit,
+            currentCommit: gitInfo.commit,
+            branch: gitInfo.branch && gitInfo.branch !== "HEAD" ? gitInfo.branch : validBranch,
+            updated: false,
+            fileCount: await countWorkspaceFiles(realDir),
+          };
+        }
+        if (await this.hasLiveRunOnDir(realDir, runs)) {
+          throw new RunManagerError(`分支 ${validBranch} 正在审计运行中，请等待运行结束后再同步代码`, 409);
+        }
+        const synced = await this.syncManagedGitWorkspace(realDir, repoUrl, validBranch, token);
+        return {
+          repoDir: realDir,
+          previousCommit: synced.previousCommit,
+          currentCommit: synced.currentCommit,
+          branch: synced.branch ?? validBranch,
+          updated: synced.updated,
+          fileCount: synced.fileCount,
+        };
+      }
+    }
+
+    // Clone this branch into a dedicated managed workspace directory under workspacesDir
+    let parsed: URL;
+    try {
+      parsed = new URL(repoUrl);
+    } catch {
+      throw new RunManagerError("项目的 Git 仓库地址无效", 400);
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new RunManagerError("仅支持通过 HTTPS/HTTP 协议拉取 Git 分支", 400);
+    }
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = parsed.hash = "";
+    const cleanUrl = parsed.toString();
+
+    await fs.mkdir(this.workspacesDir, { recursive: true });
+    const branchHash = crypto.createHash("sha256").update(validBranch).digest("hex").slice(0, 8);
+    const basePrefix = project.id.startsWith("proj-") ? project.id : `proj-${project.id}`;
+    let destDir = path.join(this.workspacesDir, `${basePrefix}-br-${branchHash}`);
+    if (await isExistingDir(destDir)) {
+      destDir = path.join(
+        this.workspacesDir,
+        `${basePrefix}-br-${branchHash}-${crypto.randomBytes(3).toString("hex")}`,
+      );
+    }
+
+    const { args: cloneArgs, env } = buildSafeGitExec(parsed, token);
+    cloneArgs.push("clone", "--depth", "1", "--branch", validBranch, "--", cleanUrl, destDir);
+
+    try {
+      await execFileAsync("git", cloneArgs, {
+        timeout: 180_000,
+        maxBuffer: 10 * 1024 * 1024,
+        env,
+      });
+    } catch {
+      await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+      throw new RunManagerError(`拉取分支 ${validBranch} 失败，请检查分支名称和仓库访问权限`, 400);
+    }
+
+    const realDest = await safeRealpath(destDir);
+    const gitInfo = await inspectGitRepo(realDest);
+    const fileCount = await countWorkspaceFiles(realDest);
+    map[validBranch] = realDest;
+    project.branchWorkspaces = map;
+    if (realDest !== project.repoPath) {
+      project.aliasRepoPaths = [...new Set([...(project.aliasRepoPaths ?? []), realDest])];
+    }
+    return {
+      repoDir: realDest,
+      previousCommit: undefined,
+      currentCommit: gitInfo.commit,
+      branch: gitInfo.branch && gitInfo.branch !== "HEAD" ? gitInfo.branch : validBranch,
+      updated: true,
+      fileCount,
+    };
+  }
+
+  private async hasLiveRunOnDir(targetDir: string, runs: RunSummary[]): Promise<boolean> {
+    const normTarget = await safeRealpath(targetDir);
+    for (const run of runs) {
+      if (!run.isLive || !run.repoPath) continue;
+      if ((await safeRealpath(run.repoPath)) === normTarget) return true;
+    }
+    return false;
+  }
+
+  private async assertManagedWorkspaceDir(repoPath: string): Promise<string> {
+    const root = await fs.realpath(this.workspacesDir).catch(() => null);
+    const realRepo = await fs.realpath(repoPath).catch(() => null);
+    if (
+      !root ||
+      !realRepo ||
+      path.dirname(realRepo) !== root ||
+      !path.basename(realRepo).startsWith("proj-")
+    ) {
+      throw new RunManagerError("仅支持同步由 Flint 托管导入的 Git 项目，外部本地目录请自行管理", 400);
+    }
+    return realRepo;
+  }
+
+  private async syncManagedGitWorkspace(
+    repoDir: string,
+    repoUrl: string,
+    branch: string | undefined,
+    token: string | undefined,
+  ): Promise<{
+    previousCommit?: string;
+    currentCommit?: string;
+    branch?: string;
+    updated: boolean;
+    fileCount: number;
+  }> {
+    const realDir = await this.assertManagedWorkspaceDir(repoDir);
+    let parsed: URL;
+    try {
+      parsed = new URL(repoUrl);
+    } catch {
+      throw new RunManagerError("项目的 Git 仓库地址无效", 400);
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new RunManagerError("仅支持通过 HTTPS/HTTP 协议同步 Git 仓库", 400);
+    }
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = parsed.hash = "";
+    const cleanUrl = parsed.toString();
+
+    const before = await inspectGitRepo(realDir);
+    if (!before.isGitRepo) {
+      throw new RunManagerError("项目工作区不是有效的 Git 仓库，无法同步", 400);
+    }
+
+    const targetBranch =
+      branch && branch !== "HEAD"
+        ? branch
+        : before.branch && before.branch !== "HEAD"
+          ? before.branch
+          : undefined;
+    if (targetBranch && (targetBranch.startsWith("-") || /[\s\0]/.test(targetBranch))) {
       throw new RunManagerError("分支名称不合法", 400);
     }
 
-    // Never persist embedded credentials in URL or .git/config
-    const embeddedPassword = parsed.password || parsed.username;
-    const token = req.token?.trim() || (embeddedPassword ? decodeURIComponent(embeddedPassword) : undefined);
-    parsed.username = "";
-    parsed.password = "";
-    const cleanUrl = parsed.toString();
-    const cleanPath = parsed.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
-    const derivedName = path.basename(cleanPath) || parsed.hostname || "git-repo";
-    const sourceLabel = `${parsed.host}${cleanPath}` || cleanUrl;
-
-    await fs.mkdir(this.workspacesDir, { recursive: true });
-    const id = `proj-${crypto.randomBytes(5).toString("hex")}`;
-    const destDir = path.join(this.workspacesDir, id);
-
-    const gitArgs: string[] = [
-      "-c",
-      "protocol.allow=never",
-      "-c",
-      "protocol.http.allow=always",
-      "-c",
-      "protocol.https.allow=always",
-      "-c",
-      "core.symlinks=false",
-    ];
-    if (token) {
-      const auth = Buffer.from(`x-access-token:${token}`).toString("base64");
-      gitArgs.push("-c", `http.extraheader=Authorization: Basic ${auth}`);
-    }
-    gitArgs.push("clone", "--depth", "1");
-    if (branch) {
-      gitArgs.push("--branch", branch);
-    }
-    gitArgs.push("--", cleanUrl, destDir);
+    const { args: fetchArgs, env } = buildSafeGitExec(parsed, token);
+    fetchArgs.push("-C", realDir, "fetch", "--depth", "1", "--no-tags", "--", cleanUrl, targetBranch ?? "HEAD");
 
     try {
-      await execFileAsync("git", gitArgs, {
+      await execFileAsync("git", fetchArgs, {
         timeout: 180_000,
         maxBuffer: 10 * 1024 * 1024,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        env,
       });
-    } catch (err) {
-      await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
-      const rawMsg =
-        (err as { stderr?: string; message?: string })?.stderr ||
-        (err instanceof Error ? err.message : String(err));
-      const sanitized = token ? rawMsg.split(token).join("••••") : rawMsg;
-      const summary = sanitized.replace(/\s+/g, " ").trim().slice(0, 260);
-      throw new RunManagerError(`克隆 Git 仓库失败：${summary || "请检查地址、分支或访问令牌"}`, 400);
+      await execFileAsync("git", ["-c", "core.symlinks=false", "-C", realDir, "reset", "--hard", "FETCH_HEAD"], {
+        timeout: 30_000,
+        maxBuffer: 4 * 1024 * 1024,
+        env,
+      });
+      await execFileAsync("git", ["-C", realDir, "clean", "-fd"], {
+        timeout: 30_000,
+        maxBuffer: 4 * 1024 * 1024,
+        env,
+      });
+    } catch {
+      throw new RunManagerError("同步 Git 仓库失败，请检查网络连接、分支名称或访问权限", 400);
     }
 
-    const fileCount = await countWorkspaceFiles(destDir);
-    const realDest = await safeRealpath(destDir);
-    const now = new Date().toISOString();
-    const record: ProjectRecord = {
-      id,
-      name: req.name?.trim() || derivedName,
-      repoPath: realDest,
-      sourceType: "git",
-      sourceLabel,
-      repoUrl: cleanUrl,
+    const after = await inspectGitRepo(realDir);
+    const fileCount = await countWorkspaceFiles(realDir);
+    return {
+      previousCommit: before.commit,
+      currentCommit: after.commit,
+      branch: after.branch && after.branch !== "HEAD" ? after.branch : targetBranch,
+      updated: Boolean(after.commit && after.commit !== before.commit),
       fileCount,
-      description: req.description?.trim() || undefined,
-      businessContextText: req.businessContextText || undefined,
-      createdAt: now,
-      updatedAt: now,
     };
-
-    const data = await this.readProjectsFile();
-    data.projects.push(record);
-    data.dismissedRepoPaths = (data.dismissedRepoPaths ?? []).filter((p) => p !== realDest);
-    await this.writeProjectsFile(data);
-    return this.enrichProject(record, runs);
   }
 
   async importArchiveProject(
@@ -272,54 +1113,56 @@ export class WorkspaceStore {
     },
     runs: RunSummary[],
   ): Promise<ProjectRecord> {
-    await fs.mkdir(this.workspacesDir, { recursive: true });
-    const id = `proj-${crypto.randomBytes(5).toString("hex")}`;
-    const destDir = path.join(this.workspacesDir, id);
-    await fs.mkdir(destDir, { recursive: true });
+    return serializeProjectWrite(async () => {
+      await fs.mkdir(this.workspacesDir, { recursive: true });
+      const id = `proj-${crypto.randomBytes(5).toString("hex")}`;
+      const destDir = path.join(this.workspacesDir, id);
+      await fs.mkdir(destDir, { recursive: true });
 
-    try {
-      await extractArchiveSafely(input.archiveFilePath, destDir, input.filename);
-      await unwrapSingleRootDirectory(destDir, input.sourceType === "upload");
+      try {
+        await extractArchiveSafely(input.archiveFilePath, destDir, input.filename);
+        await unwrapSingleRootDirectory(destDir, input.sourceType === "upload");
 
-      const fileCount = await countWorkspaceFiles(destDir);
-      if (fileCount === 0) {
-        throw new RunManagerError("上传的内容中未检测到有效源码文件", 400);
+        const fileCount = await countWorkspaceFiles(destDir);
+        if (fileCount === 0) {
+          throw new RunManagerError("上传的内容中未检测到有效源码文件", 400);
+        }
+
+        const realDest = await safeRealpath(destDir);
+        const cleanFilename = path.basename(input.filename || "project.zip").trim() || "project.zip";
+        const derivedName =
+          cleanFilename.replace(/\.(tar\.gz|tgz|tar|zip)$/i, "").trim() || "导入项目";
+        const sourceType: ProjectSourceType = input.sourceType === "upload" ? "upload" : "archive";
+        const sourceLabel = sourceType === "upload" ? `${derivedName}/` : cleanFilename;
+
+        const now = new Date().toISOString();
+        const record: ProjectRecord = {
+          id,
+          name: input.name?.trim() || derivedName,
+          repoPath: realDest,
+          sourceType,
+          sourceLabel,
+          fileCount,
+          description: input.description?.trim() || undefined,
+          businessContextText: input.businessContextText || undefined,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        const data = await this.readProjectsFile(runs);
+        data.projects.push(record);
+        data.dismissedRepoPaths = (data.dismissedRepoPaths ?? []).filter((p) => p !== realDest);
+        await this.writeProjectsFile(data);
+        return this.enrichProject(record, runs);
+      } catch (err) {
+        await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+        if (err instanceof RunManagerError) throw err;
+        throw new RunManagerError(
+          `解压导入失败：${err instanceof Error ? err.message : String(err)}`,
+          400,
+        );
       }
-
-      const realDest = await safeRealpath(destDir);
-      const cleanFilename = path.basename(input.filename || "project.zip").trim() || "project.zip";
-      const derivedName =
-        cleanFilename.replace(/\.(tar\.gz|tgz|tar|zip)$/i, "").trim() || "导入项目";
-      const sourceType: ProjectSourceType = input.sourceType === "upload" ? "upload" : "archive";
-      const sourceLabel = sourceType === "upload" ? `${derivedName}/` : cleanFilename;
-
-      const now = new Date().toISOString();
-      const record: ProjectRecord = {
-        id,
-        name: input.name?.trim() || derivedName,
-        repoPath: realDest,
-        sourceType,
-        sourceLabel,
-        fileCount,
-        description: input.description?.trim() || undefined,
-        businessContextText: input.businessContextText || undefined,
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      const data = await this.readProjectsFile();
-      data.projects.push(record);
-      data.dismissedRepoPaths = (data.dismissedRepoPaths ?? []).filter((p) => p !== realDest);
-      await this.writeProjectsFile(data);
-      return this.enrichProject(record, runs);
-    } catch (err) {
-      await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
-      if (err instanceof RunManagerError) throw err;
-      throw new RunManagerError(
-        `解压导入失败：${err instanceof Error ? err.message : String(err)}`,
-        400,
-      );
-    }
+    });
   }
 
   async updateProject(
@@ -327,119 +1170,158 @@ export class WorkspaceStore {
     req: UpdateProjectRequest,
     runs: RunSummary[],
   ): Promise<ProjectRecord> {
-    const data = await this.readProjectsFile();
-    let idx = data.projects.findIndex((p) => p.id === id);
+    return serializeProjectWrite(async () => {
+      const data = await this.readProjectsFile(runs);
+      let idx = data.projects.findIndex((p) => p.id === id || p.aliasProjectIds?.includes(id));
 
-    // If it was auto-surfaced from runs, materialize it on first update
-    if (idx < 0) {
-      const all = await this.listProjects(runs);
-      const found = all.find((p) => p.id === id);
-      if (!found) throw new RunManagerError("Project not found", 404);
-      data.projects.push({
-        id: found.id,
-        name: found.name,
-        repoPath: found.repoPath,
-        createdAt: found.createdAt,
-        updatedAt: found.updatedAt,
-      });
-      idx = data.projects.length - 1;
-    }
+      // If it was auto-surfaced from runs, materialize it on first update
+      if (idx < 0) {
+        const all = await this.listProjects(runs);
+        const found = all.find((p) => p.id === id);
+        if (!found) throw new RunManagerError("Project not found", 404);
+        data.projects.push({
+          id: found.id,
+          name: found.name,
+          repoPath: found.repoPath,
+          createdAt: found.createdAt,
+          updatedAt: found.updatedAt,
+        });
+        idx = data.projects.length - 1;
+      }
 
-    const cur = data.projects[idx];
-    const updated: ProjectRecord = {
-      ...cur,
-      name: req.name !== undefined ? req.name.trim() || cur.name : cur.name,
-      description: req.description !== undefined ? req.description.trim() || undefined : cur.description,
-      businessContextText:
-        req.businessContextText !== undefined ? req.businessContextText : cur.businessContextText,
-      defaultBudgetUsd: req.defaultBudgetUsd !== undefined ? req.defaultBudgetUsd : cur.defaultBudgetUsd,
-      defaultWallClockMinutes:
-        req.defaultWallClockMinutes !== undefined
-          ? req.defaultWallClockMinutes
-          : cur.defaultWallClockMinutes,
-      defaultEnableDynamicVerification:
-        req.defaultEnableDynamicVerification !== undefined
-          ? req.defaultEnableDynamicVerification
-          : cur.defaultEnableDynamicVerification,
-      updatedAt: new Date().toISOString(),
-    };
-    data.projects[idx] = updated;
-    await this.writeProjectsFile(data);
-    return this.enrichProject(updated, runs);
+      const cur = data.projects[idx];
+      const updated: ProjectRecord = {
+        ...cur,
+        name: req.name !== undefined ? req.name.trim() || cur.name : cur.name,
+        description: req.description !== undefined ? req.description.trim() || undefined : cur.description,
+        businessContextText:
+          req.businessContextText !== undefined ? req.businessContextText : cur.businessContextText,
+        defaultBudgetUsd: req.defaultBudgetUsd === undefined ? cur.defaultBudgetUsd : req.defaultBudgetUsd ?? undefined,
+        defaultWallClockMinutes:
+          req.defaultWallClockMinutes !== undefined
+            ? req.defaultWallClockMinutes ?? undefined
+            : cur.defaultWallClockMinutes,
+        defaultEnableDynamicVerification:
+          req.defaultEnableDynamicVerification !== undefined
+            ? req.defaultEnableDynamicVerification
+            : cur.defaultEnableDynamicVerification,
+        updatedAt: new Date().toISOString(),
+      };
+      data.projects[idx] = updated;
+      await this.writeProjectsFile(data);
+      return this.enrichProject(updated, runs);
+    });
   }
 
   async deleteProject(id: string, runs: RunSummary[]): Promise<boolean> {
-    const data = await this.readProjectsFile();
-    const existing = data.projects.find((p) => p.id === id);
-    let targetPath = existing?.repoPath;
+    return serializeProjectWrite(async () => {
+      const data = await this.readProjectsFile(runs);
+      const existing = data.projects.find((p) => p.id === id || p.aliasProjectIds?.includes(id))
+        ?? (await this.listProjects(runs)).find((p) => p.id === id);
+      if (!existing) return false;
+      const paths = projectPaths(existing);
+      data.projects = data.projects.filter((p) => p.id !== existing.id);
+      data.dismissedRepoPaths = [...new Set([...(data.dismissedRepoPaths ?? []), ...paths])];
+      await this.writeProjectsFile(data);
 
-    if (!targetPath) {
-      const all = await this.listProjects(runs);
-      targetPath = all.find((p) => p.id === id)?.repoPath;
-    }
-    if (!targetPath) return false;
-
-    data.projects = data.projects.filter((p) => p.id !== id);
-    const realTarget = await safeRealpath(targetPath);
-    const dismissed = new Set(data.dismissedRepoPaths ?? []);
-    dismissed.add(realTarget);
-    data.dismissedRepoPaths = [...dismissed];
-    await this.writeProjectsFile(data);
-
-    // Clean up Flint-managed workspace clone/upload on disk (never touches user external local repos)
-    try {
-      const workspacesReal = await fs.realpath(this.workspacesDir);
-      if (realTarget.startsWith(`${workspacesReal}${path.sep}`)) {
-        await fs.rm(realTarget, { recursive: true, force: true });
+      const root = await fs.realpath(this.workspacesDir).catch(() => null);
+      if (root && existing.sourceType && existing.sourceType !== "local") {
+        const retained = new Set(data.projects.flatMap(projectPaths));
+        for (const dir of paths) {
+          if (retained.has(dir) || path.dirname(dir) !== root || !path.basename(dir).startsWith("proj-")) continue;
+          if (await fs.realpath(dir).catch(() => null) !== dir) continue;
+          await fs.rm(dir, { recursive: true, force: true });
+        }
       }
-    } catch {
-      // workspacesDir doesn't exist yet or already cleaned
-    }
-    return true;
+      return true;
+    });
   }
 
   private async enrichProject(project: ProjectRecord, runs: RunSummary[]): Promise<ProjectRecord> {
     const normPath = await safeRealpath(project.repoPath);
+    const paths = new Set(projectPaths(project));
     const matching: RunSummary[] = [];
     for (const r of runs) {
       if (!r.repoPath) continue;
-      if ((await safeRealpath(r.repoPath)) === normPath) matching.push(r);
+      if (paths.has(await safeRealpath(r.repoPath))) matching.push(r);
     }
     matching.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
     const latest = matching[0];
+    const snapshot = matching.find((run) => run.isLive || run.status === "completed");
     const git = await inspectGitRepo(normPath);
+    const activeBranch = git.branch && git.branch !== "HEAD" ? git.branch : project.gitBranch;
+    const cachedBranches = [
+      ...new Set(
+        [
+          ...(activeBranch && activeBranch !== "HEAD" ? [activeBranch] : []),
+          ...Object.keys(project.branchWorkspaces ?? {}),
+        ].filter((b) => b && b !== "HEAD"),
+      ),
+    ];
 
     return {
       ...project,
       repoPath: normPath,
       isGitRepo: git.isGitRepo,
-      gitBranch: git.branch,
-      gitCommit: git.commit,
+      gitBranch: activeBranch,
+      gitCommit: git.commit ?? project.gitCommit,
+      cachedBranches: cachedBranches.length > 0 ? cachedBranches : undefined,
       runsCount: matching.length,
       lastRunId: latest?.runId,
       lastRunAt: latest?.startedAt,
       lastStatus: latest?.status,
-      confirmedCount: latest?.confirmedCount ?? 0,
-      envBlockedCount: latest?.envBlockedCount ?? 0,
+      confirmedCount: snapshot?.confirmedCount ?? 0,
+      envBlockedCount: snapshot?.envBlockedCount ?? 0,
     };
   }
 
-  private async readProjectsFile(): Promise<PersistedProjectsFile> {
+  private async readProjectsFile(runs: RunSummary[]): Promise<PersistedProjectsFile> {
+    let data: PersistedProjectsFile;
     try {
-      const raw = await fs.readFile(this.projectsFile, "utf8");
-      const parsed = JSON.parse(raw) as Partial<PersistedProjectsFile>;
-      return {
-        projects: Array.isArray(parsed.projects) ? parsed.projects : [],
-        dismissedRepoPaths: Array.isArray(parsed.dismissedRepoPaths) ? parsed.dismissedRepoPaths : [],
-      };
-    } catch {
-      return { projects: [], dismissedRepoPaths: [] };
+      data = JSON.parse(await fs.readFile(this.projectsFile, "utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { projects: [] };
+      throw new RunManagerError("无法读取项目列表，未修改原始数据", 500);
     }
+    if (!Array.isArray(data?.projects)) throw new RunManagerError("项目列表格式错误", 500);
+    await Promise.all(data.projects.map(async (project) => {
+      project.repoPath = await safeRealpath(project.repoPath);
+      if (project.aliasRepoPaths) project.aliasRepoPaths = await Promise.all(project.aliasRepoPaths.map(safeRealpath));
+      if (project.branchWorkspaces) {
+        const normalized: Record<string, string> = {};
+        for (const [bName, bDir] of Object.entries(project.branchWorkspaces)) {
+          if (bName && bName !== "HEAD" && typeof bDir === "string" && bDir.trim()) {
+            normalized[bName] = await safeRealpath(bDir);
+          }
+        }
+        project.branchWorkspaces = Object.keys(normalized).length > 0 ? normalized : undefined;
+      }
+      if (project.refWorkspaces) {
+        const normalizedRefs: Record<string, string> = {};
+        for (const [rName, rDir] of Object.entries(project.refWorkspaces)) {
+          if (rName && typeof rDir === "string" && rDir.trim()) {
+            normalizedRefs[rName] = await safeRealpath(rDir);
+          }
+        }
+        project.refWorkspaces = Object.keys(normalizedRefs).length > 0 ? normalizedRefs : undefined;
+      }
+      if (project.sourceType === "git" && !project.gitBranch) {
+        project.gitBranch = (await inspectGitRepo(project.repoPath)).branch;
+      }
+    }));
+    data.projects = mergeGitRecords(data.projects, runs);
+    return data;
   }
 
   private async writeProjectsFile(data: PersistedProjectsFile): Promise<void> {
     await fs.mkdir(path.dirname(this.projectsFile), { recursive: true });
-    await fs.writeFile(this.projectsFile, JSON.stringify(data, null, 2), "utf8");
+    const temp = `${this.projectsFile}.${crypto.randomUUID()}`;
+    try {
+      await fs.writeFile(temp, JSON.stringify(data, null, 2), { flag: "wx", mode: 0o600 });
+      await fs.rename(temp, this.projectsFile);
+    } finally {
+      await fs.rm(temp, { force: true });
+    }
   }
 
   /* -----------------------------------------------------------------------
@@ -488,35 +1370,21 @@ export class WorkspaceStore {
     if (!filePath || filePath.includes("\0")) {
       throw new RunManagerError("Invalid skill file path", 400);
     }
-    await fs.mkdir(this.managedSkillsDir, { recursive: true });
-    const allowedRoots: string[] = [await fs.realpath(this.managedSkillsDir)];
-    for (const dir of config.skillsDirs ?? []) {
-      try {
-        allowedRoots.push(await fs.realpath(path.resolve(dir)));
-      } catch {
-        // Ignore non-existent configured dir
-      }
-    }
-
-    let realTarget: string;
-    try {
-      realTarget = await fs.realpath(path.resolve(filePath));
-    } catch {
-      throw new RunManagerError("Skill file not found", 404);
-    }
-
-    const contained = allowedRoots.some(
-      (root) => realTarget === root || realTarget.startsWith(`${root}${path.sep}`),
-    );
-    if (!contained) {
-      throw new RunManagerError("Skill file path escapes configured skills directories", 403);
+    const { skills } = await this.listSkills(config);
+    const skill = skills.find((item) => filePath.startsWith(`${skillRef(item.id)}/`));
+    if (!skill) throw new RunManagerError("无权读取该技能文件", 403);
+    const relative = filePath.slice(skillRef(skill.id).length + 1);
+    const realTarget = await fs.realpath(path.resolve(skill.dirPath, relative)).catch(() => null);
+    if (!realTarget) throw new RunManagerError("技能文件不存在", 404);
+    if (!realTarget.startsWith(`${skill.dirPath}${path.sep}`)) {
+      throw new RunManagerError("无权读取该技能文件", 403);
     }
 
     const stat = await fs.stat(realTarget);
     if (!stat.isFile()) throw new RunManagerError("Target is not a file", 400);
     if (stat.size > 1024 * 1024) throw new RunManagerError("Skill file exceeds 1MB limit", 413);
     const content = await fs.readFile(realTarget, "utf8");
-    return { path: realTarget, content };
+    return { path: filePath, content };
   }
 
   async saveManagedSkill(req: SaveSkillRequest, config: FlintSavedConfig): Promise<SkillsResponse> {
@@ -722,7 +1590,7 @@ export class WorkspaceStore {
     // Resolve project & run context
     const projects = await this.listProjects(ctx.runs);
     const boundProject = session.projectId
-      ? projects.find((p) => p.id === session.projectId)
+      ? projects.find((p) => p.id === session.projectId || p.aliasProjectIds?.includes(session.projectId!))
       : undefined;
     const effectiveRunId = session.runId || boundProject?.lastRunId;
     const boundRun = effectiveRunId ? await ctx.getRunDetail(effectiveRunId) : null;
@@ -785,7 +1653,7 @@ export class WorkspaceStore {
       ];
       if (boundProject) {
         parts.push(
-          `## 当前绑定项目\n- 名称: ${boundProject.name}\n- 路径: ${boundProject.repoPath}${boundProject.gitBranch ? `\n- 分支: ${boundProject.gitBranch}` : ""}${boundProject.businessContextText ? `\n- 业务边界:\n${boundProject.businessContextText}` : ""}`,
+          `## 当前绑定项目\n- 名称: ${boundProject.name}\n- 路径: /repo${boundProject.gitBranch ? `\n- 分支: ${boundProject.gitBranch}` : ""}${boundProject.businessContextText ? `\n- 业务边界:\n${boundProject.businessContextText}` : ""}`,
         );
       }
       if (boundRun) {
@@ -802,7 +1670,7 @@ export class WorkspaceStore {
           )
           .join("\n");
         parts.push(
-          `## 当前绑定审计运行 (${boundRun.summary.runId})\n- 状态: ${boundRun.summary.status}\n- 仓库: ${boundRun.summary.repoPath}\n- 统计: 已确认 ${boundRun.summary.confirmedCount} · 环境受限 ${boundRun.summary.envBlockedCount} · 候选 ${boundRun.summary.claimsCount} · 发现 ${boundRun.summary.factsCount}\n\n### 候选与确认漏洞\n${claimsBrief || "无"}\n\n### 关键发现\n${factsBrief || "无"}`,
+          `## 当前绑定审计运行 (${boundRun.summary.runId})\n- 状态: ${boundRun.summary.status}\n- 仓库: /repo\n- 统计: 已确认 ${boundRun.summary.confirmedCount} · 环境受限 ${boundRun.summary.envBlockedCount} · 候选 ${boundRun.summary.claimsCount} · 发现 ${boundRun.summary.factsCount}\n\n### 候选与确认漏洞\n${claimsBrief || "无"}\n\n### 关键发现\n${factsBrief || "无"}`,
         );
 
         if (session.focusAgentId) {
@@ -1178,16 +2046,92 @@ async function requireDirectory(value: string, field: string): Promise<string> {
   }
 }
 
-async function inspectGitRepo(dir: string): Promise<{ isGitRepo: boolean; branch?: string; commit?: string }> {
+function buildSafeGitExec(parsed: URL, token?: string): { args: string[]; env: NodeJS.ProcessEnv } {
+  const args: string[] = [
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.http.allow=always",
+    "-c",
+    "protocol.https.allow=always",
+    "-c",
+    "core.symlinks=false",
+  ];
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+  };
+  if (token) {
+    if (parsed.protocol !== "https:") {
+      throw new RunManagerError("使用访问令牌时必须通过 HTTPS 连接", 400);
+    }
+    env.FLINT_GIT_AUTH = `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
+    args.push("--config-env=http.extraHeader=FLINT_GIT_AUTH", "-c", "http.followRedirects=false");
+  }
+  return { args, env };
+}
+
+async function resolveRemoteDefaultBranch(
+  parsed: URL,
+  cleanUrl: string,
+  token?: string,
+): Promise<string | undefined> {
+  const { args, env } = buildSafeGitExec(parsed, token);
+  args.push("ls-remote", "--symref", "--", cleanUrl, "HEAD");
   try {
-    const [branchRes, commitRes] = await Promise.all([
+    const { stdout } = await execFileAsync("git", args, {
+      timeout: 15_000,
+      maxBuffer: 1024 * 1024,
+      env,
+    });
+    const match = /^ref:\s+refs\/heads\/([^\s]+)\tHEAD$/m.exec(stdout);
+    return match?.[1]?.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function listRemoteHeads(
+  parsed: URL,
+  cleanUrl: string,
+  token?: string,
+): Promise<{ ok: boolean; branches: string[] }> {
+  const { args, env } = buildSafeGitExec(parsed, token);
+  args.push("ls-remote", "--heads", "--", cleanUrl);
+  try {
+    const { stdout } = await execFileAsync("git", args, {
+      timeout: 15_000,
+      maxBuffer: 2 * 1024 * 1024,
+      env,
+    });
+    const branches: string[] = [];
+    for (const line of stdout.split(/\r?\n/)) {
+      const m = /\trefs\/heads\/(.+)$/.exec(line.trim());
+      if (m?.[1]) branches.push(m[1].trim());
+    }
+    branches.sort((a, b) => a.localeCompare(b));
+    return { ok: true, branches };
+  } catch {
+    return { ok: false, branches: [] };
+  }
+}
+
+async function inspectGitRepo(
+  dir: string,
+): Promise<{ isGitRepo: boolean; branch?: string; commit?: string; fullCommit?: string }> {
+  try {
+    const [branchRes, fullCommitRes] = await Promise.all([
       execFileAsync("git", ["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"], { timeout: 2500 }),
-      execFileAsync("git", ["-C", dir, "rev-parse", "--short", "HEAD"], { timeout: 2500 }),
+      execFileAsync("git", ["-C", dir, "rev-parse", "HEAD"], { timeout: 2500 }),
     ]);
+    const fullCommit = fullCommitRes.stdout.trim() || undefined;
     return {
       isGitRepo: true,
       branch: branchRes.stdout.trim() || undefined,
-      commit: commitRes.stdout.trim() || undefined,
+      commit: fullCommit ? fullCommit.slice(0, 8) : undefined,
+      fullCommit,
     };
   } catch {
     return { isGitRepo: false };

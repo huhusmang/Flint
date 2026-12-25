@@ -21,13 +21,13 @@ import { AnchorList } from "../components/AnchorList";
 import { MarkdownView } from "../components/MarkdownView";
 import { PageHeader } from "../components/ui/PageHeader";
 import { PopoverMenu, type PopoverGroup } from "../components/ui/PopoverMenu";
-import { ErrorNotice, IconButton, LeadStatePill, Pill, Spinner, cx } from "../components/ui/primitives";
+import { Button, ErrorNotice, IconButton, LeadStatePill, Pill, Spinner, cx } from "../components/ui/primitives";
 import { api } from "../lib/api";
 import { ROLE_LABELS } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { formatRelative, formatUsd, shortId } from "../lib/format";
 import { compactHostPaths } from "../lib/paths";
-import { projectSourceSummary, runProjectName } from "../lib/projectDisplay";
+import { findProjectForRun, projectHasRun, projectSourceSummary, runProjectName } from "../lib/projectDisplay";
 import { useApp } from "../lib/store";
 import { useConfig } from "../lib/useConfig";
 import { useMediaQuery } from "../lib/useMediaQuery";
@@ -196,6 +196,8 @@ export function ChatView() {
   const activeId = state.activeChatId;
   const activeIdRef = useRef<string | null>(activeId);
   activeIdRef.current = activeId;
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [session, setSession] = useState<ChatSessionDetail | null>(null);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [providers, setProviders] = useState<ProviderProfileWithStatus[]>([]);
@@ -204,11 +206,22 @@ export function ChatView() {
   const [agentRole, setAgentRole] = useState<RoleName>("investigator");
   const [modelKey, setModelKey] = useState("");
   const [thinkingOverride, setThinkingOverride] = useState<ThinkingLevel | null>(null);
-  const [draft, setDraft] = useState("");
+  const [drafts, setDrafts] = useState(new Map<string | null, string>());
+  const draft = drafts.get(activeId) ?? "";
+  const setDraft = useCallback((text: string, id: string | null) => {
+    setDrafts((current) => {
+      const next = new Map(current);
+      if (text) next.set(id, text);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
   const [sidebarQuery, setSidebarQuery] = useState("");
   const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [pendingUser, setPendingUser] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
+  const [pending, setPending] = useState<{ id: string | null; text: string } | null>(null);
+  const pendingUser = pending?.id === activeId ? pending.text : null;
+  const sending = pendingUser !== null;
+  const canSend = !pending && (!activeId || session?.id === activeId);
   const [loading, setLoading] = useState(true);
   const [listReady, setListReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -267,14 +280,19 @@ export function ChatView() {
   }, [loadList, token]);
 
   useEffect(() => {
+    setConfirmDelete(null);
+    setSession(null);
+    setProjectId("");
+    setRunId("");
+    setThinkingOverride(null);
     if (!activeId) {
-      setSession(null);
       return;
     }
     const controller = new AbortController();
     api
       .getChat(activeId, controller.signal)
       .then((detail) => {
+        if (controller.signal.aborted) return;
         setSession(detail);
         setProjectId(detail.projectId ?? "");
         setRunId(detail.runId ?? "");
@@ -282,7 +300,7 @@ export function ChatView() {
         intentRole.current = null;
         setAgentRole(pendingRole ?? detail.agentRole ?? "investigator");
         setModelKey("");
-        setThinkingOverride(null);
+        setThinkingOverride(detail.thinkingLevel ?? null);
       })
       .catch((cause: unknown) => {
         if (isAbortError(cause)) return;
@@ -300,7 +318,6 @@ export function ChatView() {
     consumedIntentNonce = intent.nonce;
     if (intent.projectId) setProjectId(intent.projectId);
     if (intent.runId) setRunId(intent.runId);
-    if (intent.draft) setDraft(intent.draft);
     const role = intent.agentRole ?? agentRole;
     if (intent.agentRole) {
       setAgentRole(intent.agentRole);
@@ -309,14 +326,16 @@ export function ChatView() {
     }
     void (async () => {
       try {
+        const standalone = sessions.filter((item) => !item.focusAgentId && !item.focusClaimId);
         const existing = intent.runId
-          ? sessions.find((item) => item.runId === intent.runId)
+          ? standalone.find((item) => item.runId === intent.runId)
           : intent.projectId
-            ? sessions.find((item) => item.projectId === intent.projectId)
+            ? standalone.find((item) => item.projectId === intent.projectId && !item.runId)
             : undefined;
         if (existing) {
           // The detail load owns the role when the active session actually changes.
           intentRole.current = existing.id === activeId ? null : role;
+          if (intent.draft) setDraft(intent.draft, existing.id);
           actions.selectChat(existing.id);
           return;
         }
@@ -328,13 +347,14 @@ export function ChatView() {
           runId: intent.runId,
         });
         setSessions((current) => [created, ...current]);
+        if (intent.draft) setDraft(intent.draft, created.id);
         actions.selectChat(created.id);
         setSession(created);
       } catch (cause) {
         actions.notify("danger", "无法创建对话", errorMessage(cause));
       }
     })();
-  }, [state.chatIntent, sessions, listReady, actions, agentRole, activeId, thinkingForRole]);
+  }, [state.chatIntent, sessions, listReady, actions, agentRole, activeId, thinkingForRole, setDraft]);
 
   useEffect(() => {
     const node = scrollRef.current;
@@ -350,25 +370,20 @@ export function ChatView() {
     node.style.height = `${Math.min(node.scrollHeight, 200)}px`;
   }, [draft, hasThreadMessages, inspectorOpen, wide]);
 
-  const boundProject = useMemo(
-    () => projects.find((project) => project.id === projectId),
-    [projects, projectId],
-  );
   const boundRun = useMemo(
     () => state.runs.find((run) => run.runId === runId),
     [state.runs, runId],
   );
-
-  const availableRuns = useMemo(() => {
-    if (!boundProject) return state.runs;
-    return state.runs.filter((run) => run.repoPath === boundProject.repoPath);
-  }, [state.runs, boundProject]);
-
+  const boundProject = boundRun
+    ? findProjectForRun(boundRun, projects)
+    : projects.find((project) => project.id === projectId || project.aliasProjectIds?.includes(projectId));
+  const availableRuns = useMemo(
+    () => boundProject ? state.runs.filter((run) => projectHasRun(boundProject, run)) : state.runs,
+    [state.runs, boundProject],
+  );
   useEffect(() => {
-    if (!runId) return;
-    if (availableRuns.some((run) => run.runId === runId)) return;
-    setRunId("");
-  }, [availableRuns, runId]);
+    if (boundProject && boundProject.id !== projectId) setProjectId(boundProject.id);
+  }, [boundProject, projectId]);
 
   const agentSpec = roleModel(agentRole);
   const agentDefaultModel = agentSpec?.model ?? "";
@@ -392,7 +407,7 @@ export function ChatView() {
             id: "none",
             label: "不绑定项目",
             selected: !projectId,
-            onSelect: () => setProjectId(""),
+            onSelect: () => { setProjectId(""); setRunId(""); },
           },
           ...projects.map((project) => ({
             id: project.id,
@@ -400,7 +415,10 @@ export function ChatView() {
             description: projectSourceSummary(project),
             icon: <Folder className="size-3.5" />,
             selected: project.id === projectId,
-            onSelect: () => setProjectId(project.id),
+            onSelect: () => {
+              setProjectId(project.id);
+              if (project.id !== projectId) setRunId("");
+            },
           })),
         ],
       },
@@ -426,7 +444,10 @@ export function ChatView() {
             description: `${formatRelative(run.startedAt)} · ${shortId(run.runId, 8)}`,
             hint: run.confirmedCount > 0 ? `${run.confirmedCount} 已确认` : undefined,
             selected: run.runId === runId,
-            onSelect: () => setRunId(run.runId),
+            onSelect: () => {
+              setRunId(run.runId);
+              setProjectId(findProjectForRun(run, projects)?.id ?? "");
+            },
           })),
         ],
       },
@@ -530,7 +551,10 @@ export function ChatView() {
 
     const buckets = new Map<string, ChatSessionSummary[]>();
     for (const item of visible) {
-      const key = item.projectId ?? "";
+      const run = item.runId ? state.runs.find((r) => r.runId === item.runId) : undefined;
+      const owner = run ? findProjectForRun(run, projects)
+        : projects.find((p) => p.id === item.projectId || (item.projectId && p.aliasProjectIds?.includes(item.projectId)));
+      const key = owner?.id ?? "";
       const list = buckets.get(key) ?? [];
       list.push(item);
       buckets.set(key, list);
@@ -544,7 +568,7 @@ export function ChatView() {
         latest: items.reduce((max, item) => (item.updatedAt > max ? item.updatedAt : max), ""),
       }))
       .sort((a, b) => b.latest.localeCompare(a.latest));
-  }, [sessions, projects, sidebarQuery]);
+  }, [sessions, projects, sidebarQuery, state.runs]);
 
   const createSession = async (bindProjectId?: string) => {
     const nextProjectId = bindProjectId ?? projectId;
@@ -556,6 +580,7 @@ export function ChatView() {
         projectId: nextProjectId || undefined,
         runId: nextProjectId === projectId && runId ? runId : undefined,
       });
+      setSidebarQuery("");
       setSessions((current) => [created, ...current]);
       actions.selectChat(created.id);
       setSession(created);
@@ -567,26 +592,28 @@ export function ChatView() {
   };
 
   const removeSession = async (id: string) => {
+    setDeleting(true);
     try {
       await api.deleteChat(id);
-      setSessions((current) => {
-        const next = current.filter((item) => item.id !== id);
-        if (activeId === id) actions.selectChat(next[0]?.id ?? null, { replace: true });
-        return next;
-      });
+      setDraft("", id);
+      setSessions((current) => current.filter((item) => item.id !== id));
+      if (activeIdRef.current === id) actions.selectChat(sessions.find((item) => item.id !== id)?.id ?? null, { replace: true });
+      actions.notify("ok", "对话已删除");
     } catch (cause) {
       actions.notify("danger", "删除失败", errorMessage(cause));
+    } finally {
+      setDeleting(false);
+      setConfirmDelete(null);
     }
   };
 
   const send = async (content: string) => {
     const text = content.trim();
-    if (!text || sending) return;
-    setSending(true);
-    setPendingUser(text);
-    setDraft("");
+    if (!text || !canSend) return;
+    let targetId = activeId;
+    setPending({ id: targetId, text });
+    setDraft("", targetId);
     try {
-      let targetId = activeId;
       if (!targetId) {
         const created = await api.createChat({
           agentRole,
@@ -595,40 +622,42 @@ export function ChatView() {
           runId: runId || undefined,
         });
         targetId = created.id;
+        setPending({ id: targetId, text });
         setSessions((current) => [created, ...current]);
-        actions.selectChat(created.id);
-        setSession(created);
+        if (!activeIdRef.current) {
+          actions.selectChat(created.id);
+          setSession(created);
+        }
       }
       const [provider, model] = modelKey ? modelKey.split("::") : [undefined, undefined];
       const response = await api.sendChatMessage(targetId, {
         content: text,
         agentRole,
         thinkingLevel: effectiveThinking,
-        projectId: projectId || undefined,
-        runId: runId || undefined,
+        projectId: boundProject?.id ?? "",
+        runId,
         provider,
         model,
       });
-      setSession(response.session);
+      if (activeIdRef.current === targetId) setSession(response.session);
       setSessions((current) => {
         const rest = current.filter((item) => item.id !== response.session.id);
         return [response.session, ...rest];
       });
     } catch (cause) {
       actions.notify("danger", "发送失败", errorMessage(cause));
-      setDraft(text);
+      setDrafts((current) => new Map(current).set(targetId, [text, current.get(targetId)].filter(Boolean).join("\n")));
     } finally {
-      setPendingUser(null);
-      setSending(false);
+      setPending(null);
     }
   };
 
   const fillDraft = (text: string) => {
-    setDraft(text);
+    setDraft(text, activeId);
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
-  const messages = session?.messages ?? [];
+  const messages = session?.id === activeId ? session.messages : [];
   const prompts = starterPrompts(agentRole, boundProject, boundRun);
   const showInspector = inspectorOpen && wide;
 
@@ -640,7 +669,7 @@ export function ChatView() {
           aria-label="输入消息"
           rows={1}
           value={draft}
-          onChange={(event) => setDraft(event.target.value)}
+          onChange={(event) => setDraft(event.target.value, activeId)}
           onKeyDown={(event) => {
             if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
             event.preventDefault();
@@ -744,7 +773,7 @@ export function ChatView() {
             <button
               type="button"
               aria-label="发送"
-              disabled={!draft.trim() || sending}
+              disabled={!draft.trim() || !canSend}
               onClick={() => void send(draft)}
               className={cx(
                 "flint-focus flex size-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-ink",
@@ -767,7 +796,7 @@ export function ChatView() {
           <div className="flex min-w-0 items-center gap-1.5 text-[13.5px]">
             {boundProject ? (
               <>
-                <span className="shrink-0 text-muted">{boundProject.name}</span>
+                <span className="min-w-0 truncate text-muted" title={boundProject.name}>{boundProject.name}</span>
                 <span aria-hidden="true" className="shrink-0 text-faint">
                   /
                 </span>
@@ -879,19 +908,29 @@ export function ChatView() {
                             >
                               <span className="truncate pr-6 text-[13px] text-ink">{item.title}</span>
                               <span className="truncate text-[11.5px] text-faint">
-                                {AGENT_PROFILES[item.agentRole ?? "investigator"].label} ·{" "}
+                                {item.focusClaimId || item.focusAgentId
+                                  ? `侧边追问 · ${item.focusClaimId ?? item.focusAgentId}`
+                                  : AGENT_PROFILES[item.agentRole ?? "investigator"].label} ·{" "}
                                 {formatRelative(item.updatedAt)}
                               </span>
                             </button>
-                            <button
-                              type="button"
-                              aria-label={`删除 ${item.title}`}
-                              title="删除对话"
-                              onClick={() => void removeSession(item.id)}
-                              className="flint-focus absolute top-1.5 right-1.5 hidden size-6 items-center justify-center rounded-md text-faint transition-colors duration-150 hover:bg-hover hover:text-danger group-hover/row:flex focus-visible:flex"
-                            >
-                              <Trash2 className="size-3.5" />
-                            </button>
+                            {confirmDelete === item.id ? (
+                              <div className="flex items-center gap-1 px-2 pb-1">
+                                <Button size="xs" variant="danger" loading={deleting} disabled={pending?.id === item.id} onClick={() => void removeSession(item.id)}>确认删除</Button>
+                                <Button size="xs" variant="ghost" disabled={deleting} onClick={() => setConfirmDelete(null)}>取消</Button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                aria-label={`删除 ${item.title}`}
+                                title="删除对话"
+                                disabled={deleting || pending?.id === item.id}
+                                onClick={() => setConfirmDelete(item.id)}
+                                className="flint-focus absolute top-1.5 right-1.5 flex size-6 items-center justify-center rounded-md text-faint opacity-0 transition-colors duration-150 group-hover/row:opacity-100 hover:bg-hover hover:text-danger focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+                              >
+                                <Trash2 className="size-3.5" />
+                              </button>
+                            )}
                           </li>
                         );
                       })}

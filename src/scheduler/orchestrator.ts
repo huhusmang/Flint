@@ -201,15 +201,18 @@ function seedChildCounterFromEvents(eventsFilePath: string): number {
 
 const execFileAsync = promisify(execFile);
 
-async function readRepoGitHead(repoPath: string): Promise<string | undefined> {
+async function readRepoRevision(repoPath: string): Promise<{ repoGitHead?: string; repoGitBranch?: string }> {
   try {
-    const { stdout } = await execFileAsync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+    const { stdout } = await execFileAsync("git", ["-C", repoPath, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"], {
       timeout: 2000,
     });
-    const sha = stdout.trim();
-    return /^[0-9a-f]{7,40}$/i.test(sha) ? sha : undefined;
+    const [sha, branch] = stdout.trim().split("\n");
+    return {
+      repoGitHead: /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(sha) ? sha : undefined,
+      repoGitBranch: branch && branch !== "HEAD" ? branch : undefined,
+    };
   } catch {
-    return undefined;
+    return { repoGitHead: undefined, repoGitBranch: undefined };
   }
 }
 
@@ -1899,11 +1902,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     await this.refreshBoardCache();
 
     // P1-7 + V1.3 FIX: Strip plaintext apiKeys and record current target git HEAD for cross-round drift checks!
-    const repoGitHead = await readRepoGitHead(this.deps.config.repoPath);
+    const revision = await readRepoRevision(this.deps.config.repoPath);
     await this.deps.blackboard.saveRunMeta({
       runId: this.runId,
       repoPath: this.deps.config.repoPath,
-      repoGitHead,
+      ...revision,
       auditDir: this.deps.config.auditDir,
       status: "working",
       startedAt: new Date().toISOString(),

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { api } from "./api";
 import { errorMessage, isAbortError } from "./errors";
 import type { ProjectRecord } from "../types/contract";
@@ -8,7 +8,7 @@ export function useProjects(enabled = true): {
   loading: boolean;
   error: string | null;
   reload: () => void;
-  setProjects: (next: ProjectRecord[]) => void;
+  setProjects: Dispatch<SetStateAction<ProjectRecord[]>>;
 } {
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [loading, setLoading] = useState(enabled);

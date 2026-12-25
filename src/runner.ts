@@ -873,6 +873,8 @@ export class FlintRunner implements IFlintRunner {
     const summary: RunSummary = {
       runId,
       repoPath: meta?.repoPath ?? "",
+      repoGitHead: meta?.repoGitHead,
+      repoGitBranch: meta?.repoGitBranch,
       auditDir,
       status: meta?.status ?? "completed",
       startedAt: meta?.startedAt ?? firstEventTs ?? new Date().toISOString(),

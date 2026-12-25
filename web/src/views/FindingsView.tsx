@@ -439,6 +439,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
   const [question, setQuestion] = useState("");
   const [askRole, setAskRole] = useState<"adversary" | "verifier">("adversary");
   const [asking, setAsking] = useState(false);
+  const [askComposerOpen, setAskComposerOpen] = useState(false);
   const [sideChatOpen, setSideChatOpen] = useState(false);
   const askRef = useRef<HTMLTextAreaElement>(null);
 
@@ -532,21 +533,10 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
   ) : (
     <div className="rounded-lg border border-line bg-subtle px-3 py-2.5">
       <p className="text-[12.5px] leading-relaxed text-muted">
-        {dynamicEnabled ? "尚未动态验证。" : "本次运行未开启动态验证。"}
+        {dynamicEnabled
+          ? "尚未执行动态验证，可点击顶部「动态验证」在断网容器内独立复现。"
+          : "本轮为静态审计模式；仍可点击顶部「动态验证」单独拉起断网容器复现此漏洞。"}
       </p>
-      {dynamicEnabled ? (
-        <Button
-          size="xs"
-          variant="ghost"
-          icon={<FlaskConical className="size-3.5" />}
-          loading={verifying}
-          disabled={claim.status === "verifying"}
-          className="mt-2"
-          onClick={() => void verify()}
-        >
-          动态验证
-        </Button>
-      ) : null}
     </div>
   );
 
@@ -566,7 +556,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                   icon={<MessageSquare className="size-3.5" />}
                   onClick={digInChat}
                 >
-                  对话深挖
+                  侧边追问
                 </Button>
                 <Button
                   size="sm"
@@ -574,7 +564,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                   icon={<FlaskConical className="size-3.5" />}
                   loading={verifying}
                   disabled={claim.status === "verifying"}
-                  title={dynamicEnabled ? "在断网容器内生成可独立重跑的 PoC" : "本次运行未开启动态验证"}
+                  title="在断网容器内独立复现并生成可重跑 PoC"
                   onClick={() => void verify()}
                 >
                   {verification ? "重新验证" : "动态验证"}
@@ -604,10 +594,6 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                   查看 {claim.duplicateOf}
                 </button>
               </div>
-            ) : null}
-
-            {!dynamicEnabled ? (
-              <p className="mt-3 text-[12px] leading-relaxed text-warn">本次运行未开启动态验证。</p>
             ) : null}
           </header>
 
@@ -686,7 +672,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
             )}
           </Section>
 
-          <Section title="围绕此漏洞提问">
+          <Section title="漏洞问答记录">
             {claim.askHistory.length > 0 ? (
               <ol className="space-y-4">
                 {claim.askHistory.map((entry) => (
@@ -707,62 +693,85 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                   </li>
                 ))}
               </ol>
+            ) : !askComposerOpen ? (
+              <p className="text-[12.5px] text-faint">暂无保存的单次问答记录。</p>
             ) : null}
 
-            <div className="rounded-2xl border border-line-control bg-elevated shadow-card transition-colors duration-150 focus-within:border-line-hover">
-              <textarea
-                ref={askRef}
-                aria-label="提问内容"
-                rows={1}
-                value={question}
-                placeholder="就这个漏洞继续提问…"
-                onChange={(event) => setQuestion(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
-                  event.preventDefault();
-                  void ask();
-                }}
-                className="flint-scrollbar-none block max-h-[200px] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-ink outline-none placeholder:text-faint"
-              />
+            {askComposerOpen ? (
+              <div className="rounded-2xl border border-line-control bg-elevated shadow-card transition-colors duration-150 focus-within:border-line-hover">
+                <textarea
+                  ref={askRef}
+                  aria-label="提问内容"
+                  rows={1}
+                  value={question}
+                  autoFocus
+                  placeholder="单次提问，答复将保存在此记录中…"
+                  onChange={(event) => setQuestion(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                    event.preventDefault();
+                    void ask();
+                  }}
+                  className="flint-scrollbar-none block max-h-[200px] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-ink outline-none placeholder:text-faint"
+                />
 
-              <div className="flex items-center gap-1 px-2 pb-2">
-                <PopoverMenu label="选择提问对象" groups={roleGroups} side="top" align="start" width={240}>
-                  {({ ref, open, toggle }) => (
-                    <PopoverPill
-                      triggerRef={ref}
-                      open={open}
-                      onToggle={toggle}
-                      label="选择提问对象"
-                      icon={
-                        askRole === "adversary" ? (
-                          <Scale className="size-3.5" />
-                        ) : (
-                          <FlaskConical className="size-3.5" />
-                        )
-                      }
-                    >
-                      {ROLE_LABELS[askRole]}
-                    </PopoverPill>
-                  )}
-                </PopoverMenu>
+                <div className="flex items-center gap-1 px-2 pb-2">
+                  <PopoverMenu label="选择提问对象" groups={roleGroups} side="top" align="start" width={240}>
+                    {({ ref, open, toggle }) => (
+                      <PopoverPill
+                        triggerRef={ref}
+                        open={open}
+                        onToggle={toggle}
+                        label="选择提问对象"
+                        icon={
+                          askRole === "adversary" ? (
+                            <Scale className="size-3.5" />
+                          ) : (
+                            <FlaskConical className="size-3.5" />
+                          )
+                        }
+                      >
+                        {ROLE_LABELS[askRole]}
+                      </PopoverPill>
+                    )}
+                  </PopoverMenu>
 
-                <span className="flex-1" />
+                  <span className="flex-1" />
 
-                <button
-                  type="button"
-                  aria-label="发送提问"
-                  disabled={question.trim().length === 0 || asking}
-                  onClick={() => void ask()}
-                  className={cx(
-                    "flint-focus flex size-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-ink",
-                    "transition-[background-color,transform,opacity] duration-150 hover:bg-cta-hover active:scale-[0.96]",
-                    "disabled:pointer-events-none disabled:opacity-40",
-                  )}
-                >
-                  {asking ? <Loader2 className="size-3.5 animate-spin" /> : <ArrowUp className="size-4" />}
-                </button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={asking}
+                    onClick={() => {
+                      setQuestion("");
+                      setAskComposerOpen(false);
+                    }}
+                  >
+                    收起
+                  </Button>
+
+                  <button
+                    type="button"
+                    aria-label="发送提问"
+                    disabled={question.trim().length === 0 || asking}
+                    onClick={() => void ask()}
+                    className={cx(
+                      "flint-focus flex size-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-ink",
+                      "transition-[background-color,transform,opacity] duration-150 hover:bg-cta-hover active:scale-[0.96]",
+                      "disabled:pointer-events-none disabled:opacity-40",
+                    )}
+                  >
+                    {asking ? <Loader2 className="size-3.5 animate-spin" /> : <ArrowUp className="size-4" />}
+                  </button>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div>
+                <Button size="xs" variant="ghost" onClick={() => setAskComposerOpen(true)}>
+                  {claim.askHistory.length > 0 ? "继续单次提问" : "添加单次问答"}
+                </Button>
+              </div>
+            )}
           </Section>
         </div>
       </div>
@@ -855,10 +864,13 @@ export function FindingsView() {
     );
   }, [claims, state.inbox]);
 
-  const selected = useMemo(() => {
-    if (!state.inbox.claimId) return filtered[0] ?? null;
-    return findClaim(claims, state.inbox.claimId) ?? filtered[0] ?? null;
-  }, [claims, filtered, state.inbox.claimId]);
+  const requested = state.inbox.claimId ? findClaim(claims, state.inbox.claimId) : undefined;
+  const selected = requested ?? (wide ? filtered[0] : null);
+
+  useEffect(() => {
+    if (!requested || filtered.includes(requested)) return;
+    actions.setInbox({ tab: evidenceTier(requested), severity: "all", query: "" }, { replace: true });
+  }, [actions, filtered, requested]);
 
   const runs = state.runs.length > 0 ? state.runs : detail ? [detail.summary] : [];
   const runGroups: PopoverGroup[] = [
@@ -898,6 +910,36 @@ export function FindingsView() {
 
   const list = (
     <div className="flex h-full min-h-0 flex-col">
+      <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2.5">
+        <PopoverMenu label="严重度筛选" groups={severityGroups} align="start" width={200}>
+          {({ ref, open, toggle }) => (
+            <PopoverPill
+              triggerRef={ref}
+              open={open}
+              onToggle={toggle}
+              label="严重度筛选"
+              icon={<Filter className="size-3.5" />}
+            >
+              {state.inbox.severity === "all" ? "全部严重度" : SEVERITY_LABELS[state.inbox.severity]}
+            </PopoverPill>
+          )}
+        </PopoverMenu>
+
+        <div className="relative min-w-0 flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-faint" />
+          <Input
+            aria-label="搜索漏洞"
+            className="h-7 pl-7 text-[12px]"
+            value={state.inbox.query}
+            placeholder="搜索漏洞"
+            onChange={(event) => actions.setInbox({ query: event.target.value, claimId: null }, { replace: true })}
+          />
+        </div>
+
+        <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-faint">
+          {filtered.length} / {claims.length}
+        </span>
+      </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
         {filtered.length === 0 ? (
           <EmptyState icon={<ShieldAlert className="size-6" />} title="没有匹配的漏洞" />
@@ -910,6 +952,7 @@ export function FindingsView() {
                 <li key={claimKey(claim)}>
                   <button
                     type="button"
+                    aria-current={active ? "true" : undefined}
                     onClick={() => actions.setInbox({ claimId: claim.id })}
                     className={cx(
                       "flint-focus-inset block w-full rounded-lg px-3 py-2.5 text-left transition-colors duration-150",
@@ -951,7 +994,7 @@ export function FindingsView() {
     </div>
   );
 
-  const body = detail && selected ? <ClaimDetail claim={selected} detail={detail} /> : null;
+  const body = detail && selected ? <ClaimDetail key={`${detail.summary.runId}:${claimKey(selected)}`} claim={selected} detail={detail} /> : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -982,8 +1025,8 @@ export function FindingsView() {
             size="sm"
             variant="ghost"
             icon={<RefreshCw className="size-3.5" />}
-            loading={state.detailLoading}
-            onClick={actions.refreshDetail}
+            loading={state.detailLoading || state.runsLoading}
+            onClick={state.activeRunId ? actions.refreshDetail : () => void actions.refreshRuns()}
           >
             刷新
           </Button>
@@ -992,7 +1035,7 @@ export function FindingsView() {
 
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-line px-6">
         <Tabs
-          className="min-w-[420px] flex-1"
+          className="min-w-0 flex-1"
           items={INBOX_TABS.map((tab) => ({
             id: tab.id,
             label: tab.label,
@@ -1002,37 +1045,6 @@ export function FindingsView() {
           value={state.inbox.tab}
           onChange={(tab) => actions.setInbox({ tab, claimId: null })}
         />
-
-        <div className="flex shrink-0 items-center gap-2">
-          <PopoverMenu label="严重度筛选" groups={severityGroups} align="end" width={200}>
-            {({ ref, open, toggle }) => (
-              <PopoverPill
-                triggerRef={ref}
-                open={open}
-                onToggle={toggle}
-                label="严重度筛选"
-                icon={<Filter className="size-3.5" />}
-              >
-                {state.inbox.severity === "all" ? "全部严重度" : SEVERITY_LABELS[state.inbox.severity]}
-              </PopoverPill>
-            )}
-          </PopoverMenu>
-
-          <div className="relative w-[200px]">
-            <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-faint" />
-            <Input
-              aria-label="搜索漏洞"
-              className="h-7 pl-7 text-[12px]"
-              value={state.inbox.query}
-              placeholder="搜索标题、ID、锚点"
-              onChange={(event) => actions.setInbox({ query: event.target.value }, { replace: true })}
-            />
-          </div>
-
-          <span className="font-mono text-[11.5px] tabular-nums text-faint">
-            {filtered.length} / {claims.length}
-          </span>
-        </div>
       </div>
 
       {state.detailError ? (
@@ -1047,7 +1059,7 @@ export function FindingsView() {
             <Skeleton className="h-full min-h-[240px]" />
             <Skeleton className="h-full min-h-[240px]" />
           </div>
-        ) : (
+        ) : state.detailError ? null : (
           <EmptyState
             icon={<Scale className="size-6" />}
             title="还没有漏洞"
@@ -1067,7 +1079,7 @@ export function FindingsView() {
         <>
           <div className="min-h-0 flex-1 overflow-hidden">{list}</div>
           <Drawer
-            open={state.inbox.claimId !== null && selected !== null}
+            open={Boolean(requested)}
             onClose={() => actions.setInbox({ claimId: null })}
             title={selected ? `${selected.id} · 漏洞详情` : "漏洞详情"}
             widthClass="max-w-3xl"

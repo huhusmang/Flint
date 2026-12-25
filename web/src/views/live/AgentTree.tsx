@@ -130,12 +130,13 @@ function AgentRow({
 export function AgentTree({
   detail,
   selectedId,
+  timelineActive,
   eventCount,
   onSelect,
 }: {
   detail: RunDetail;
-  /** `null` selects the pinned global event stream. */
   selectedId: string | null;
+  timelineActive: boolean;
   eventCount: number;
   onSelect: (agentId: string | null) => void;
 }) {
@@ -167,7 +168,7 @@ export function AgentTree({
         title="执行节点"
         meta={
           <Pill tone="neutral" mono>
-            {children.length} 个节点
+            {children.length + 1} 个节点
           </Pill>
         }
       />
@@ -176,13 +177,13 @@ export function AgentTree({
         <button
           type="button"
           onClick={() => onSelect(null)}
-          aria-current={selectedId === null ? "true" : undefined}
+          aria-current={timelineActive ? "true" : undefined}
           className={cx(
             "flint-focus-inset flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors duration-150",
-            selectedId === null ? "bg-active" : "hover:bg-hover",
+            timelineActive ? "bg-active" : "hover:bg-hover",
           )}
         >
-          <Activity className={cx("size-3.5 shrink-0", selectedId === null ? "text-ink" : "text-faint")} />
+          <Activity className={cx("size-3.5 shrink-0", timelineActive ? "text-ink" : "text-faint")} />
           <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">全局事件流</span>
           <Pill tone="neutral" mono className="shrink-0">
             {eventCount}
@@ -201,7 +202,7 @@ export function AgentTree({
         </div>
 
         {children.length === 0 ? (
-          <EmptyState title="暂无执行节点" />
+          <EmptyState title="暂无子节点" />
         ) : (
           GROUP_ORDER.map((role) => {
             const group = children.filter((agent) => agent.role === role);

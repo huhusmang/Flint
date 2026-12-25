@@ -2,6 +2,7 @@ import type { Server as HttpServer } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import type { WsClientMessage, WsServerMessage } from "../api/contract.js";
 import type { RunManager } from "./run-manager.js";
+import { webJson } from "./web-json.js";
 import { isLoopbackHost, isLoopbackOrigin } from "./routes.js";
 
 export function attachWebSocketServer(httpServer: HttpServer, runManager: RunManager): WebSocketServer {
@@ -26,7 +27,9 @@ export function attachWebSocketServer(httpServer: HttpServer, runManager: RunMan
   const subscriptions = new Map<WebSocket, Set<string>>();
 
   const send = (socket: WebSocket, message: WsServerMessage): void => {
-    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(webJson(message, message.type === "snapshot" ? message.detail.summary : undefined));
+    }
   };
 
   const subscribe = async (socket: WebSocket, runId: string): Promise<void> => {

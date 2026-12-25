@@ -477,6 +477,9 @@ describe("Flint V1.3 Challenger, Fact Supersede, Cancel Guard, Salvage & Evidenc
     await run1.done;
     const savedMeta = await run1.blackboard.loadRunMeta();
     expect(savedMeta?.repoGitHead).toBe(head1);
+    const branch = (await execFileAsync("git", ["-C", repoDir, "branch", "--show-current"])).stdout.trim();
+    expect(savedMeta?.repoGitBranch).toBe(branch);
+    expect((await runner.inspectRunDir(auditDir))?.summary.repoGitBranch).toBe(branch);
 
     // Advance target repo to commit 2
     await fs.writeFile(path.join(repoDir, "src", "auth.ts"), "export function check() { return false; }\n", "utf8");

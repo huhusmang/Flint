@@ -22,6 +22,7 @@ import { api } from "../lib/api";
 import { ROLE_LABELS } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { formatDateTime } from "../lib/format";
+import { compactHostPaths } from "../lib/paths";
 import { useApp } from "../lib/store";
 import type { DoctorCheck, DoctorReport } from "../types/domain";
 
@@ -151,7 +152,7 @@ function localizeCheck(check: DoctorCheck, report: DoctorReport): LocalizedCheck
     }
 
     default:
-      return { title, detail: check.detail, remediation: check.remediation };
+      return { title: compactHostPaths(title), detail: compactHostPaths(check.detail), remediation: check.remediation && compactHostPaths(check.remediation) };
   }
 }
 
@@ -233,7 +234,7 @@ export function DoctorView() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         {error ? (
           <div className="px-6 py-5">
-            <ErrorNotice message={error} onRetry={recheck} />
+            <ErrorNotice message={error} />
           </div>
         ) : null}
 
@@ -244,11 +245,7 @@ export function DoctorView() {
             <Skeleton className="h-32 w-full" />
           </div>
         ) : !report ? (
-          <EmptyState
-            icon={<Stethoscope className="size-6" />}
-            title="没有检查结果"
-            action={<Button onClick={recheck}>重新检查</Button>}
-          />
+          error ? null : <EmptyState icon={<Stethoscope className="size-6" />} title="没有检查结果" />
         ) : (
           <>
             <div className="flex flex-wrap items-start gap-3 border-b border-line px-6 py-4">

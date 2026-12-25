@@ -92,6 +92,7 @@ export function ProvidersView() {
   const [modelQuery, setModelQuery] = useState("");
   const [modelDraft, setModelDraft] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  useEffect(() => setConfirmDelete(false), [activeId]);
   const [token, setToken] = useState(0);
   const [pricing, setPricing] = useState<PricingCatalogStatus | null>(null);
   const [syncingPricing, setSyncingPricing] = useState(false);
@@ -276,10 +277,8 @@ export function ProvidersView() {
     setDrafts(list);
     const ok = await persist(drafts, list, "已添加自定义服务商");
     if (ok) {
-      actions.selectProvider(id);
-      setTestResult(null);
-      setModelTests({});
-      setUpstream([]);
+      setProviderQuery("");
+      select(id);
       setAdvancedOpen(true);
     }
   };
@@ -298,6 +297,7 @@ export function ProvidersView() {
     if (scope === "connection") setTesting(true);
     else setTestingModel(model);
     const write = (state: TestState) => {
+      if (activeIdRef.current !== active.id) return;
       if (scope === "connection") setTestResult(state);
       else setModelTests((current) => ({ ...current, [model]: state }));
     };
@@ -338,10 +338,11 @@ export function ProvidersView() {
         apiKeyEnv: active.apiKeyEnv,
         apiKey: active.apiKey,
       });
+      if (activeIdRef.current !== active.id) return;
       if (result.ok) setUpstream(result.models);
       else setFetchError(upstreamDetail(result.detail, "拉取失败，请检查密钥与接口地址"));
     } catch (cause) {
-      setFetchError(errorMessage(cause));
+      if (activeIdRef.current === active.id) setFetchError(errorMessage(cause));
     } finally {
       setFetching(false);
     }
@@ -432,6 +433,7 @@ export function ProvidersView() {
           </span>
         </button>
         <SwitchControl
+          disabled={saving}
           checked={item.enabled}
           onChange={() => void toggleEnabled(item)}
           label={`启用 ${item.name}`}
@@ -525,7 +527,7 @@ export function ProvidersView() {
               variant="ghost"
               icon={<Plus className="size-3.5" />}
               className="w-full justify-start"
-              loading={saving}
+              disabled={saving || loading || Boolean(error)}
               onClick={() => void addCustomProvider()}
             >
               添加自定义服务商
@@ -580,9 +582,12 @@ export function ProvidersView() {
                   </Button>
                   {isCustom(active) ? (
                     confirmDelete ? (
-                      <Button size="sm" variant="danger" loading={saving} onClick={() => void removeProvider()}>
-                        确认删除
-                      </Button>
+                      <>
+                        <Button size="sm" variant="danger" loading={saving} onClick={() => void removeProvider()}>
+                          确认删除
+                        </Button>
+                        <Button size="sm" variant="ghost" disabled={saving} onClick={() => setConfirmDelete(false)}>取消</Button>
+                      </>
                     ) : (
                       <Button
                         size="sm"

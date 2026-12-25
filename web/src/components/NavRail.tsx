@@ -14,6 +14,7 @@ import {
   Users,
   type LucideIcon,
 } from "lucide-react";
+import { latestProjectRuns } from "../lib/projectDisplay";
 import { VIEW_PATHS } from "../lib/router";
 import { useApp, type ViewId } from "../lib/store";
 import { useTheme } from "../lib/theme";
@@ -79,7 +80,7 @@ export function NavRail({
   const { state, actions } = useApp();
   const { theme, setTheme } = useTheme();
 
-  const confirmedTotal = state.runs.reduce((total, run) => total + run.confirmedCount, 0);
+  const confirmedTotal = latestProjectRuns(state.runs, state.projects).reduce((total, run) => total + run.confirmedCount, 0);
   const degraded = state.connection === "reconnecting" || state.connection === "closed";
 
   const renderItem = (item: NavItem) => {
@@ -97,7 +98,7 @@ export function NavRail({
             event.preventDefault();
             actions.navigate(item.id);
           }}
-          title={collapsed ? `${item.label}（${item.shortcut}）` : undefined}
+          title={confirmed ? `漏洞：各项目最近一次已完成或进行中的运行，共 ${confirmed} 项已确认` : collapsed ? `${item.label}（${item.shortcut}）` : undefined}
           aria-current={active ? "page" : undefined}
           className={cx(
             "flint-focus group flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-[13px]",

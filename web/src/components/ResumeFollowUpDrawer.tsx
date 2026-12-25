@@ -29,6 +29,7 @@ export function ResumeFollowUpDrawer({
   return (
     <Drawer
       open={open}
+      busy={resuming}
       onClose={onClose}
       title="继续运行"
       widthClass="max-w-md"
@@ -44,7 +45,7 @@ export function ResumeFollowUpDrawer({
             loading={resuming}
             onClick={() => void submit()}
           >
-            开始续跑
+            继续运行
           </Button>
         </div>
       }
@@ -54,6 +55,7 @@ export function ResumeFollowUpDrawer({
           <textarea
             id={`resume-instruction-${runId}`}
             rows={5}
+            disabled={resuming}
             value={instruction}
             onChange={(event) => setInstruction(event.target.value)}
             onKeyDown={(event) => {
@@ -62,7 +64,7 @@ export function ResumeFollowUpDrawer({
                 void submit();
               }
             }}
-            placeholder="填写本轮追加关注的模块、攻击面或核查方向；留空则复用已有黑板直接续跑…"
+            placeholder="填写需要补充的内容，留空则沿用原有记录继续运行。"
             className="flint-focus block w-full resize-y rounded-lg border border-line-control bg-canvas px-3 py-2 text-[13px] leading-relaxed text-ink placeholder:text-faint hover:border-line-hover"
           />
         </Field>

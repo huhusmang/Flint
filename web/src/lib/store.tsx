@@ -48,6 +48,7 @@ export type ViewId =
 
 export interface NewAuditPrefill {
   projectId?: string;
+  branch?: string;
   businessContextText?: string;
   budgetUsd?: number;
   wallClockMinutes?: number;
