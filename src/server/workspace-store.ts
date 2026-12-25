@@ -37,12 +37,15 @@ import {
   resolveFlintHome,
   resolveProviderProfiles,
 } from "../config.js";
+import { completeSimple, type Message as PiMessage } from "@mariozechner/pi-ai";
+import { AuthStorage, ModelRegistry } from "@mariozechner/pi-coding-agent";
 import { buildRoleSystemPrompt } from "../roles/contracts.js";
-import { resolveModelPricing } from "../pricing.js";
+import { piClampThinkingLevel } from "../model-capabilities.js";
+import { calculateUsageCostUsd, resolveModelPricing } from "../pricing.js";
 import { readAgentTraceFromFile } from "../blackboard/events.js";
 import { discoverSkillsFromDirs } from "../roles/skills.js";
 import { extractAnchors } from "../blackboard/store.js";
-import { createPiAgentSessionFactory } from "../session/pi-session.js";
+import { createPiAgentSessionFactory, resolvePiModel } from "../session/pi-session.js";
 import type { SessionStreamEvent } from "../session/types.js";
 import { detectStaticSandboxBackend } from "../sandbox/static.js";
 import { DockerVerifierRuntime } from "../sandbox/docker.js";
@@ -374,7 +377,7 @@ export class WorkspaceStore {
       const id = `proj-${crypto.randomBytes(5).toString("hex")}`;
       const destDir = path.join(this.workspacesDir, id);
 
-      const { args: gitArgs, env } = buildSafeGitExec(parsed, token);
+      const { args: gitArgs, env } = await buildSafeGitExec(parsed, token);
       gitArgs.push("clone", "--depth", "1");
       if (branch) {
         gitArgs.push("--branch", branch);
@@ -383,13 +386,21 @@ export class WorkspaceStore {
 
       try {
         await execFileAsync("git", gitArgs, {
-          timeout: 180_000,
-          maxBuffer: 10 * 1024 * 1024,
+          timeout: 600_000,
+          maxBuffer: 32 * 1024 * 1024,
           env,
         });
-      } catch {
+      } catch (err) {
         await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
-        throw new RunManagerError("克隆 Git 仓库失败，请检查地址、分支和访问权限", 400);
+        throw new RunManagerError(
+          formatSafeGitError(err, {
+            prefix: "克隆 Git 仓库失败",
+            fallback: "克隆 Git 仓库失败，请检查地址、分支、网络代理和访问权限",
+            destDir,
+            token,
+          }),
+          400,
+        );
       }
 
       const fileCount = await countWorkspaceFiles(destDir);
@@ -761,18 +772,20 @@ export class WorkspaceStore {
         );
       }
 
-      const { args: baseArgs, env } = buildSafeGitExec(parsed);
+      const { args: baseArgs, env } = await buildSafeGitExec(parsed);
       let checkedOut = false;
+      let lastErr: unknown;
 
       // 4a. Fast path for tags and branches: shallow clone --branch <ref>
       try {
         await execFileAsync(
           "git",
           [...baseArgs, "clone", "--depth", "1", "--branch", validRef, "--", cleanUrl, destDir],
-          { timeout: 180_000, maxBuffer: 10 * 1024 * 1024, env },
+          { timeout: 600_000, maxBuffer: 32 * 1024 * 1024, env },
         );
         checkedOut = true;
-      } catch {
+      } catch (err) {
+        lastErr = err;
         await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
       }
 
@@ -785,15 +798,16 @@ export class WorkspaceStore {
             await execFileAsync(
               "git",
               [...baseArgs, "-C", destDir, "fetch", "--depth", "1", "--no-tags", "--", cleanUrl, validRef],
-              { timeout: 180_000, maxBuffer: 10 * 1024 * 1024, env },
+              { timeout: 600_000, maxBuffer: 32 * 1024 * 1024, env },
             );
             await execFileAsync(
               "git",
               ["-c", "core.symlinks=false", "-C", destDir, "checkout", "--detach", "FETCH_HEAD"],
-              { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, env },
+              { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env },
             );
             checkedOut = true;
-          } catch {
+          } catch (err) {
+            lastErr = err;
             await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
           }
         }
@@ -802,22 +816,30 @@ export class WorkspaceStore {
             await execFileAsync(
               "git",
               [...baseArgs, "clone", "--no-checkout", "--", cleanUrl, destDir],
-              { timeout: 180_000, maxBuffer: 10 * 1024 * 1024, env },
+              { timeout: 600_000, maxBuffer: 32 * 1024 * 1024, env },
             );
             await execFileAsync(
               "git",
               ["-c", "core.symlinks=false", "-C", destDir, "checkout", "--detach", validRef],
-              { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, env },
+              { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env },
             );
             checkedOut = true;
-          } catch {
+          } catch (err) {
+            lastErr = err;
             await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
           }
         }
       }
 
       if (!checkedOut) {
-        throw new RunManagerError(`拉取目标版本 ${validRef} 失败，请检查分支、Tag 或 Commit 是否存在`, 400);
+        throw new RunManagerError(
+          formatSafeGitError(lastErr, {
+            prefix: `拉取目标版本 ${validRef} 失败`,
+            fallback: `拉取目标版本 ${validRef} 失败，请检查分支、Tag 或 Commit 是否存在`,
+            destDir,
+          }),
+          400,
+        );
       }
 
       const realDest = await safeRealpath(destDir);
@@ -971,18 +993,26 @@ export class WorkspaceStore {
       );
     }
 
-    const { args: cloneArgs, env } = buildSafeGitExec(parsed, token);
+    const { args: cloneArgs, env } = await buildSafeGitExec(parsed, token);
     cloneArgs.push("clone", "--depth", "1", "--branch", validBranch, "--", cleanUrl, destDir);
 
     try {
       await execFileAsync("git", cloneArgs, {
-        timeout: 180_000,
-        maxBuffer: 10 * 1024 * 1024,
+        timeout: 600_000,
+        maxBuffer: 32 * 1024 * 1024,
         env,
       });
-    } catch {
+    } catch (err) {
       await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
-      throw new RunManagerError(`拉取分支 ${validBranch} 失败，请检查分支名称和仓库访问权限`, 400);
+      throw new RunManagerError(
+        formatSafeGitError(err, {
+          prefix: `拉取分支 ${validBranch} 失败`,
+          fallback: `拉取分支 ${validBranch} 失败，请检查分支名称、网络代理和仓库访问权限`,
+          destDir,
+          token,
+        }),
+        400,
+      );
     }
 
     const realDest = await safeRealpath(destDir);
@@ -1068,27 +1098,35 @@ export class WorkspaceStore {
       throw new RunManagerError("分支名称不合法", 400);
     }
 
-    const { args: fetchArgs, env } = buildSafeGitExec(parsed, token);
+    const { args: fetchArgs, env } = await buildSafeGitExec(parsed, token);
     fetchArgs.push("-C", realDir, "fetch", "--depth", "1", "--no-tags", "--", cleanUrl, targetBranch ?? "HEAD");
 
     try {
       await execFileAsync("git", fetchArgs, {
-        timeout: 180_000,
-        maxBuffer: 10 * 1024 * 1024,
+        timeout: 600_000,
+        maxBuffer: 32 * 1024 * 1024,
         env,
       });
       await execFileAsync("git", ["-c", "core.symlinks=false", "-C", realDir, "reset", "--hard", "FETCH_HEAD"], {
-        timeout: 30_000,
-        maxBuffer: 4 * 1024 * 1024,
+        timeout: 60_000,
+        maxBuffer: 8 * 1024 * 1024,
         env,
       });
       await execFileAsync("git", ["-C", realDir, "clean", "-fd"], {
-        timeout: 30_000,
-        maxBuffer: 4 * 1024 * 1024,
+        timeout: 60_000,
+        maxBuffer: 8 * 1024 * 1024,
         env,
       });
-    } catch {
-      throw new RunManagerError("同步 Git 仓库失败，请检查网络连接、分支名称或访问权限", 400);
+    } catch (err) {
+      throw new RunManagerError(
+        formatSafeGitError(err, {
+          prefix: "同步 Git 仓库失败",
+          fallback: "同步 Git 仓库失败，请检查网络连接、代理设置、分支名称或访问权限",
+          destDir: realDir,
+          token,
+        }),
+        400,
+      );
     }
 
     const after = await inspectGitRepo(realDir);
@@ -1868,10 +1906,16 @@ export class WorkspaceStore {
       const direct = await callDirectChatCompletion({
         spec: modelSpec,
         apiKey,
+        baseDir: this.getBaseDir(),
         systemPrompt: `${roleSystemPrompt}\n\n${extraContext}`,
-        messages: session.messages.map((m) => ({ role: m.role, content: m.content })),
+        messages: session.messages.map((m) => ({
+          role: m.role,
+          content: m.content,
+          createdAt: m.createdAt,
+        })),
       });
       replyText = direct.text;
+      costUsd += direct.costUsd;
     }
 
     const assistantMsg: ChatMessageRecord = {
@@ -1910,81 +1954,71 @@ export class WorkspaceStore {
 async function callDirectChatCompletion(opts: {
   spec: ModelSpec;
   apiKey: string;
+  baseDir: string;
   systemPrompt: string;
-  messages: Array<{ role: "user" | "assistant"; content: string }>;
-}): Promise<{ text: string }> {
-  const isAnthropic =
-    opts.spec.api === "anthropic-messages" ||
-    (opts.spec.provider.toLowerCase() === "anthropic" && !opts.spec.api);
-  const rawBase = (opts.spec.baseUrl || "").trim().replace(/\/+$/, "");
-  const base =
-    rawBase ||
-    (isAnthropic
-      ? "https://api.anthropic.com"
-      : opts.spec.provider.toLowerCase() === "deepseek"
-        ? "https://api.deepseek.com/v1"
-        : "https://api.openai.com/v1");
-  const endpoint = isAnthropic
-    ? base.endsWith("/v1")
-      ? `${base}/messages`
-      : `${base}/v1/messages`
-    : base.endsWith("/v1")
-      ? `${base}/chat/completions`
-      : `${base}/chat/completions`;
+  messages: Array<{ role: "user" | "assistant"; content: string; createdAt?: string }>;
+}): Promise<{ text: string; costUsd: number }> {
+  const authStorage = AuthStorage.inMemory();
+  const registry = ModelRegistry.inMemory(authStorage);
+  const { model, builtinCost } = resolvePiModel(registry, opts.spec, opts.apiKey, opts.baseDir);
+  const clampedLevel = piClampThinkingLevel(model, opts.spec.thinkingLevel ?? "high");
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 300_000);
-  try {
-    const res = await fetch(endpoint, {
-      method: "POST",
-      signal: controller.signal,
-      headers: isAnthropic
-        ? {
-            "Content-Type": "application/json",
-            "x-api-key": opts.apiKey,
-            "anthropic-version": "2023-06-01",
-          }
-        : {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${opts.apiKey}`,
-          },
-      body: JSON.stringify(
-        isAnthropic
-          ? {
-              model: opts.spec.model,
-              max_tokens: opts.spec.maxTokens ?? resolveModelPricing(opts.spec)?.maxOutput ?? 16384,
-              system: opts.systemPrompt,
-              messages: opts.messages,
-            }
-          : {
-              model: opts.spec.model,
-              messages: [{ role: "system", content: opts.systemPrompt }, ...opts.messages],
-            },
-      ),
-    });
-    const raw = await res.text();
-    if (!res.ok) {
-      throw new RunManagerError(`模型请求失败（HTTP ${res.status}）：${raw.slice(0, 220)}`, 502);
+  const zeroUsage = {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  const piMessages: PiMessage[] = opts.messages.map((m) => {
+    const timestamp = (m.createdAt ? Date.parse(m.createdAt) : NaN) || Date.now();
+    if (m.role === "user") {
+      return { role: "user", content: m.content, timestamp };
     }
-    const data = JSON.parse(raw) as {
-      choices?: Array<{ message?: { content?: string } }>;
-      content?: Array<{ type?: string; text?: string }>;
+    return {
+      role: "assistant",
+      content: [{ type: "text", text: m.content }],
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: zeroUsage,
+      stopReason: "stop",
+      timestamp,
     };
-    const text = isAnthropic
-      ? (data.content ?? [])
-          .filter((b) => b.type === "text" && typeof b.text === "string")
-          .map((b) => b.text)
-          .join("\n")
-      : data.choices?.[0]?.message?.content ?? "";
-    return { text };
+  });
+
+  try {
+    const response = await completeSimple(
+      model,
+      { systemPrompt: opts.systemPrompt, messages: piMessages },
+      {
+        apiKey: opts.apiKey,
+        reasoning: clampedLevel === "off" ? undefined : clampedLevel,
+        maxTokens: opts.spec.maxTokens ?? model.maxTokens,
+      },
+    );
+    if (response.stopReason === "error" || response.stopReason === "aborted") {
+      throw new RunManagerError(response.errorMessage || "模型请求失败", 502);
+    }
+    const text = response.content
+      .filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
+      .map((b) => b.text)
+      .join("\n");
+    const pricing = resolveModelPricing(opts.spec, builtinCost, new Date(), opts.baseDir);
+    const costUsd = calculateUsageCostUsd(pricing, {
+      inputTokens: response.usage.input,
+      outputTokens: response.usage.output,
+      cacheReadTokens: response.usage.cacheRead,
+      cacheWriteTokens: response.usage.cacheWrite,
+    });
+    return { text, costUsd };
   } catch (err) {
     if (err instanceof RunManagerError) throw err;
     throw new RunManagerError(
       `模型连接异常：${err instanceof Error ? err.message : String(err)}`,
       502,
     );
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -2046,7 +2080,85 @@ async function requireDirectory(value: string, field: string): Promise<string> {
   }
 }
 
-function buildSafeGitExec(parsed: URL, token?: string): { args: string[]; env: NodeJS.ProcessEnv } {
+const SAFE_GIT_PASSTHROUGH_ENV = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "GIT_SSL_CAINFO",
+  "GIT_SSL_CAPATH",
+] as const;
+
+const ALLOWED_PROXY_PROTOCOLS = new Set([
+  "http:",
+  "https:",
+  "socks4:",
+  "socks4a:",
+  "socks5:",
+  "socks5h:",
+]);
+
+function normalizeProxyUrl(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed || /[\s\0]/.test(trimmed)) return undefined;
+  try {
+    const u = new URL(trimmed);
+    if (!ALLOWED_PROXY_PROTOCOLS.has(u.protocol)) return undefined;
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readGlobalGitProxyFallback(parsed: URL): Promise<string | undefined> {
+  const probeEnv: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+  };
+  const probes: string[][] =
+    parsed.protocol === "https:"
+      ? [
+          ["config", "--global", "--get-urlmatch", "http.proxy", parsed.toString()],
+          ["config", "--global", "--get", "https.proxy"],
+          ["config", "--global", "--get", "http.proxy"],
+        ]
+      : [
+          ["config", "--global", "--get-urlmatch", "http.proxy", parsed.toString()],
+          ["config", "--global", "--get", "http.proxy"],
+        ];
+  for (const probeArgs of probes) {
+    try {
+      const { stdout } = await execFileAsync("git", probeArgs, {
+        timeout: 1500,
+        maxBuffer: 64 * 1024,
+        env: probeEnv,
+      });
+      const candidate = normalizeProxyUrl(stdout.split(/\r?\n/)[0]);
+      if (candidate) return candidate;
+    } catch {
+      // Missing ~/.gitconfig or key not set
+    }
+  }
+  return undefined;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+export async function buildSafeGitExec(
+  parsed: URL,
+  token?: string,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Promise<{ args: string[]; env: NodeJS.ProcessEnv }> {
   const args: string[] = [
     "-c",
     "protocol.allow=never",
@@ -2056,13 +2168,39 @@ function buildSafeGitExec(parsed: URL, token?: string): { args: string[]; env: N
     "protocol.https.allow=always",
     "-c",
     "core.symlinks=false",
+    "-c",
+    "core.hooksPath=/dev/null",
   ];
   const env: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH,
+    PATH: sourceEnv.PATH,
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
   };
+  // Preserve network proxy & TLS CA variables without leaking host API keys or running global git hooks/credential helpers
+  for (const key of SAFE_GIT_PASSTHROUGH_ENV) {
+    const val = sourceEnv[key];
+    if (typeof val === "string" && val.trim()) {
+      env[key] = val;
+    }
+  }
+  const hasEnvProxy = Boolean(
+    env.HTTPS_PROXY ||
+      env.https_proxy ||
+      env.HTTP_PROXY ||
+      env.http_proxy ||
+      env.ALL_PROXY ||
+      env.all_proxy,
+  );
+  if (!hasEnvProxy && sourceEnv === process.env && !isLoopbackHost(parsed.hostname)) {
+    const gitProxy = await readGlobalGitProxyFallback(parsed);
+    if (gitProxy) {
+      env.HTTPS_PROXY = gitProxy;
+      env.https_proxy = gitProxy;
+      env.HTTP_PROXY = gitProxy;
+      env.http_proxy = gitProxy;
+    }
+  }
   if (token) {
     if (parsed.protocol !== "https:") {
       throw new RunManagerError("使用访问令牌时必须通过 HTTPS 连接", 400);
@@ -2073,12 +2211,51 @@ function buildSafeGitExec(parsed: URL, token?: string): { args: string[]; env: N
   return { args, env };
 }
 
+export function formatSafeGitError(
+  err: unknown,
+  opts: { prefix: string; fallback: string; destDir?: string; token?: string },
+): string {
+  const e = err as { stderr?: string; message?: string; killed?: boolean; code?: string | number } | undefined;
+  const rawStderr = typeof e?.stderr === "string" ? e.stderr : "";
+  const lines = rawStderr
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !/^Cloning into /i.test(line));
+  const diagnosticLines = lines.filter((line) => /^(?:fatal|error):/i.test(line));
+  const picked = (diagnosticLines.length > 0 ? diagnosticLines : lines.slice(-3)).join("；");
+
+  let detail = picked;
+  if (!detail && (e?.killed || e?.code === "ETIMEDOUT")) {
+    detail = "网络请求超时";
+  }
+  if (!detail) return opts.fallback;
+
+  // Scrub secrets and host paths before surfacing diagnostics to clients
+  if (opts.token) {
+    detail = detail.split(opts.token).join("***");
+    const b64 = Buffer.from(`x-access-token:${opts.token}`).toString("base64");
+    detail = detail.split(b64).join("***");
+  }
+  detail = detail.replace(/(https?|socks[45]h?):\/\/[^@\s]+@/gi, "$1://***@");
+  if (opts.destDir) {
+    detail = detail.split(opts.destDir).join("<workspace>");
+  }
+  const home = os.homedir();
+  if (home) {
+    detail = detail.split(home).join("~");
+  }
+  detail = detail.replace(/(?:\/home|\/Users|\/root|\/tmp|\/var\/folders)\/[^\s'"]+/g, "<path>");
+
+  return `${opts.prefix}：${detail}`;
+}
+
 async function resolveRemoteDefaultBranch(
   parsed: URL,
   cleanUrl: string,
   token?: string,
 ): Promise<string | undefined> {
-  const { args, env } = buildSafeGitExec(parsed, token);
+  const { args, env } = await buildSafeGitExec(parsed, token);
   args.push("ls-remote", "--symref", "--", cleanUrl, "HEAD");
   try {
     const { stdout } = await execFileAsync("git", args, {
@@ -2098,7 +2275,7 @@ async function listRemoteHeads(
   cleanUrl: string,
   token?: string,
 ): Promise<{ ok: boolean; branches: string[] }> {
-  const { args, env } = buildSafeGitExec(parsed, token);
+  const { args, env } = await buildSafeGitExec(parsed, token);
   args.push("ls-remote", "--heads", "--", cleanUrl);
   try {
     const { stdout } = await execFileAsync("git", args, {

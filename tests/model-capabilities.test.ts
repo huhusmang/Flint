@@ -223,14 +223,51 @@ describe("Model thinking capabilities & Pi proxy metadata preservation", () => {
       unknownRegistry,
       {
         provider: "my-custom-relay",
-        model: "unlisted-reasoning-alias-v9",
+        model: "step-5",
         api: "openai-completions",
-        baseUrl: "https://custom.example.invalid/v1",
-        thinkingLevel: "high",
+        baseUrl: "https://api.stepfun.ai/v1",
+        thinkingLevel: "xhigh",
       },
       "sk-test",
     );
     expect(unknownModel.reasoning).toBe(true);
-    expect(piClampThinkingLevel(unknownModel, "high")).toBe("high");
+    expect(unknownModel.thinkingLevelMap?.xhigh).toBe("xhigh");
+    expect(getSupportedThinkingLevels(unknownModel)).toEqual([...ALL_THINKING_LEVELS]);
+    expect(piClampThinkingLevel(unknownModel, "xhigh")).toBe("xhigh");
+
+    // Explicit user thinkingLevelMap passthrough (e.g. mapping step-5 xhigh -> max)
+    const stepMaxRegistry = ModelRegistry.inMemory(AuthStorage.inMemory());
+    const { model: stepMaxModel } = resolvePiModel(
+      stepMaxRegistry,
+      {
+        provider: "my-custom-relay",
+        model: "step-5",
+        api: "openai-completions",
+        baseUrl: "https://api.stepfun.ai/v1",
+        thinkingLevel: "xhigh",
+        thinkingLevelMap: { xhigh: "max" },
+      },
+      "sk-test",
+    );
+    expect(stepMaxModel.reasoning).toBe(true);
+    expect(stepMaxModel.thinkingLevelMap?.xhigh).toBe("max");
+    expect(piClampThinkingLevel(stepMaxModel, "xhigh")).toBe("xhigh");
+
+    // Verify known Pi models without xhigh (e.g. claude-sonnet-4-6) do NOT falsely gain xhigh
+    const sonnetRegistry = ModelRegistry.inMemory(AuthStorage.inMemory());
+    const { model: sonnetModel } = resolvePiModel(
+      sonnetRegistry,
+      {
+        provider: "my-anthropic-relay",
+        model: "claude-sonnet-4-6",
+        api: "anthropic-messages",
+        baseUrl: "https://relay.example.invalid/v1",
+        thinkingLevel: "xhigh",
+      },
+      "sk-test",
+    );
+    expect(sonnetModel.reasoning).toBe(true);
+    expect(getSupportedThinkingLevels(sonnetModel)).not.toContain("xhigh");
+    expect(piClampThinkingLevel(sonnetModel, "xhigh")).toBe("high");
   });
 });

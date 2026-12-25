@@ -10,6 +10,7 @@ import { WebSocket } from "ws";
 import { createDefaultSavedConfig } from "../src/config.js";
 import { startFlintServer } from "../src/server/index.js";
 import { webJson } from "../src/server/web-json.js";
+import { buildSafeGitExec, formatSafeGitError } from "../src/server/workspace-store.js";
 import type {
   FlintSavedConfig,
   RunDetail,
@@ -1403,5 +1404,51 @@ with zipfile.ZipFile(sym_path, "w") as zf:
     } finally {
       await new Promise<void>((resolve) => gitServer.close(() => resolve()));
     }
+  });
+
+  it("preserves network proxy & CA env in buildSafeGitExec while stripping host secrets and formats sanitized git errors", async () => {
+    const parsed = new URL("https://github.com/SillyTavern/SillyTavern");
+    const { args, env } = await buildSafeGitExec(parsed, "ghp_super_secret_token", {
+      PATH: "/usr/bin:/bin",
+      HTTPS_PROXY: "http://127.0.0.1:17890",
+      HTTP_PROXY: "http://127.0.0.1:17890",
+      NO_PROXY: "localhost,127.0.0.1",
+      SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
+      OPENAI_API_KEY: "sk-must-not-leak",
+      ANTHROPIC_API_KEY: "sk-ant-must-not-leak",
+      AWS_SECRET_ACCESS_KEY: "aws-must-not-leak",
+    });
+
+    expect(env.HTTPS_PROXY).toBe("http://127.0.0.1:17890");
+    expect(env.HTTP_PROXY).toBe("http://127.0.0.1:17890");
+    expect(env.NO_PROXY).toBe("localhost,127.0.0.1");
+    expect(env.SSL_CERT_FILE).toBe("/etc/ssl/certs/ca-certificates.crt");
+    expect(env.GIT_CONFIG_GLOBAL).toBe("/dev/null");
+    expect(env.GIT_CONFIG_NOSYSTEM).toBe("1");
+    expect(args).toContain("core.hooksPath=/dev/null");
+    expect(args).toContain("core.symlinks=false");
+    expect(env.OPENAI_API_KEY).toBeUndefined();
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+
+    const errMsg = formatSafeGitError(
+      {
+        stderr:
+          "Cloning into '/home/huhu/.flint/workspaces/proj-abc'...\n" +
+          "error: RPC failed; curl 56 Recv failure: Connection reset by peer via http://user:pass@127.0.0.1:17890\n" +
+          "fatal: unable to access 'https://x-access-token:ghp_super_secret_token@github.com/org/repo': failed",
+      },
+      {
+        prefix: "克隆 Git 仓库失败",
+        fallback: "fallback",
+        destDir: "/home/huhu/.flint/workspaces/proj-abc",
+        token: "ghp_super_secret_token",
+      },
+    );
+    expect(errMsg).toContain("克隆 Git 仓库失败");
+    expect(errMsg).toContain("Connection reset by peer");
+    expect(errMsg).not.toContain("ghp_super_secret_token");
+    expect(errMsg).not.toContain("user:pass");
+    expect(errMsg).not.toContain("/home/huhu");
   });
 });

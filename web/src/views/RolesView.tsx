@@ -127,6 +127,9 @@ function RoleRow({
     (patch: Partial<ModelSpec>) => {
       const nextModel: ModelSpec = { ...model, ...patch };
       if (patch.model !== undefined || patch.provider !== undefined) {
+        if (patch.model !== model.model || patch.provider !== model.provider) {
+          delete nextModel.thinkingLevelMap;
+        }
         const nextSupport = resolveThinkingSupport(
           providers,
           patch.provider ?? profile?.id ?? nextModel.provider,
@@ -169,6 +172,7 @@ function RoleRow({
           model: {
             ...model,
             ...next,
+            thinkingLevelMap: undefined,
             thinkingLevel: clampThinkingLevel(nextSupport.levels, model.thinkingLevel ?? "off"),
           },
         });

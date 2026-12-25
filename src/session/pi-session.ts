@@ -150,10 +150,14 @@ export function resolvePiModel(
   });
 
   if (directBuiltin && !spec.baseUrl && !spec.api) {
-    // Patch cost and empirically-calibrated context window on a shallow clone
+    // Patch cost, empirically-calibrated context window, and optional thinkingLevelMap on a shallow clone
+    const mergedMap = spec.thinkingLevelMap
+      ? { ...directBuiltin.thinkingLevelMap, ...spec.thinkingLevelMap }
+      : directBuiltin.thinkingLevelMap;
     return {
       model: {
         ...directBuiltin,
+        ...(mergedMap ? { thinkingLevelMap: mergedMap } : {}),
         cost: {
           input: resolvedPricing.input,
           output: resolvedPricing.output,
@@ -203,7 +207,16 @@ export function resolvePiModel(
 
   // Preserve Pi's native thinkingLevelMap & OpenAI-completions compat across custom proxies/relays
   // (prevents silently clamping `xhigh -> max` to `high` or dropping DeepSeek thinkingFormat on proxies).
-  const inheritedThinkingLevelMap = capabilities.thinkingLevelMap ?? builtin?.thinkingLevelMap;
+  // For models outside Pi's built-in catalog (`source !== "pi"`), Pi's `getSupportedThinkingLevels`
+  // gates `xhigh` on `thinkingLevelMap.xhigh !== undefined`, so passthrough `{ xhigh: "xhigh" }`
+  // ensures unlisted reasoning models (e.g. `step-5`) are never silently downgraded to `high`.
+  const baseThinkingLevelMap =
+    capabilities.thinkingLevelMap ??
+    builtin?.thinkingLevelMap ??
+    (capabilities.source !== "pi" && resolvedReasoning ? { xhigh: "xhigh" } : undefined);
+  const inheritedThinkingLevelMap = spec.thinkingLevelMap
+    ? { ...baseThinkingLevelMap, ...spec.thinkingLevelMap }
+    : baseThinkingLevelMap;
   const inheritedCompat =
     api === "openai-completions" && builtin?.api === "openai-completions"
       ? (capabilities.compat ?? builtin?.compat)

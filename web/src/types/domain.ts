@@ -52,6 +52,9 @@ export interface ModelSpec {
   apiKeyEnv?: string;
   apiKey?: string;
   thinkingLevel?: ThinkingLevel;
+  thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null>>;
+  contextWindow?: number;
+  maxTokens?: number;
   costPer1MInput?: number;
   costPer1MOutput?: number;
   costPer1MCacheRead?: number;

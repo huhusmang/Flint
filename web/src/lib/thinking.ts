@@ -11,12 +11,12 @@ export const ALL_THINKING_LEVELS: readonly ThinkingLevel[] = [
 ];
 
 export const THINKING_LABELS: Record<ThinkingLevel, string> = {
-  off: "关闭",
-  minimal: "极低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
+  off: "off",
+  minimal: "minimal",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "xhigh",
 };
 
 export interface ThinkingSupport {

@@ -664,6 +664,9 @@ function mergeRoleConfig(base: RoleConfig, override?: Partial<RoleConfig>): Role
     ...baseModelForMerge,
     ...overrideModel,
   };
+  if (modelChanged && !overrideModel.thinkingLevelMap) {
+    delete mergedModel.thinkingLevelMap;
+  }
 
   if (providerChanged && !overrideModel.apiKeyEnv) {
     mergedModel.apiKeyEnv = PROVIDER_ENV_MAP[mergedModel.provider.toLowerCase()];

@@ -46,6 +46,8 @@ export interface ModelSpec {
   apiKeyEnv?: string;
   apiKey?: string;
   thinkingLevel?: ThinkingLevel;
+  /** Optional native Pi SDK `Model.thinkingLevelMap` passthrough (e.g. `{ xhigh: "max" }`). */
+  thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null>>;
   contextWindow?: number;
   maxTokens?: number;
   costPer1MInput?: number;
