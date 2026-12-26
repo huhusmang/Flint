@@ -141,6 +141,11 @@ export class TaskQueue {
     return this.runningSet.size > 0 || this.pendingQueue.length > 0;
   }
 
+  isCancelling(agentId: string): boolean {
+    const slot = this.slots.get(agentId);
+    return Boolean(slot && (slot.cancelledReason || slot.abortController.signal.aborted));
+  }
+
   waitFor(agentId: string): Promise<AgentTaskRecord | undefined> {
     const slot = this.slots.get(agentId);
     return slot ? slot.donePromise : Promise.resolve(undefined);
@@ -155,7 +160,7 @@ export class TaskQueue {
     if (!slot) return false;
 
     const status = slot.exec.record.status;
-    if (status === "completed" || status === "failed" || status === "cancelled") {
+    if (status === "completed" || status === "failed" || status === "cancelled" || slot.cancelledReason) {
       return false;
     }
 

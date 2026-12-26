@@ -59,7 +59,10 @@ import { detectStaticSandboxBackend } from "./sandbox/static.js";
 import { createPiAgentSessionFactory } from "./session/pi-session.js";
 import { buildRoleSystemPrompt, loadTrustedBusinessContext } from "./roles/contracts.js";
 import { discoverSkillsFromDirs } from "./roles/skills.js";
-import { createVerifierPrepareHandler } from "./tools/handlers.js";
+import {
+  createVerifierPrepareHandler,
+  createVerifierReplayCheckHandler,
+} from "./tools/handlers.js";
 import { generateAuditReport } from "./report.js";
 
 export interface FlintRunnerOptions {
@@ -572,7 +575,10 @@ export class FlintRunner implements IFlintRunner {
         enableDynamicVerification: true,
       }),
       skills: roleSkills.verifier,
-      customTools: [createVerifierPrepareHandler(dockerRuntime, claimId)],
+      customTools: [
+        createVerifierPrepareHandler(dockerRuntime, claimId),
+        createVerifierReplayCheckHandler(dockerRuntime, claimId),
+      ],
       sandboxMode: "docker",
       dockerContainerId: claimId,
       targetClaimId: claimId,

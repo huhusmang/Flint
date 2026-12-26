@@ -118,6 +118,8 @@ export interface VerifierSandboxRuntime {
     image?: string;
     useInternalNetwork?: boolean;
     timeoutSec?: number;
+    mode?: "self_check" | "final_gate";
+    signal?: AbortSignal;
   }): Promise<ReplayCheckResult>;
   cleanup(): Promise<void>;
 }

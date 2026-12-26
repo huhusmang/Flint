@@ -284,12 +284,25 @@ describe("Flint V1.1 Reliability, Sandbox, Supervision & Blackboard Tests", () =
     await store.init();
     const telemetry = new TelemetryTracker({ repoPath: repoDir, budgetUsd: 0, wallClockMinutes: 0 });
 
-    // Seed a claim so Lead can spawn a verifier
-    await store.submitClaim({
+    // Seed a vetted claim so Lead can legally spawn a verifier
+    const seededClaim = await store.submitClaim({
       authorId: "inv-1",
       title: "Sample auth bypass",
       severity: "high",
       content: "# [SEVERITY: high] Sample auth bypass\n`src/server.ts:1`\n",
+    });
+    await store.recordAdversaryResult({
+      claimId: seededClaim.id,
+      claimVersion: 1,
+      verdict: "PASS",
+      agentId: "adv-seed",
+      model: "test-model",
+      family: "anthropic",
+      heterogeneous: true,
+      sameFamilyWarning: false,
+      summary: "Verified reachable in source.",
+      counterEvidenceAnchors: [],
+      reportMarkdown: "VERDICT: PASS\nSUMMARY: Verified reachable in source.\n",
     });
 
     const leadWakeups: string[] = [];

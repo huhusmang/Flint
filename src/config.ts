@@ -778,6 +778,28 @@ export async function runDoctor(configPath = DEFAULT_CONFIG_PATH): Promise<Docto
       ? "docker"
       : "none";
 
+  let leftoverSnapshots: Array<{ ref: string; size: string }> = [];
+  if (dockerAvailable) {
+    const snapCheck = await checkBinary("docker", [
+      "images",
+      "--format",
+      "{{.Repository}}:{{.Tag}}\t{{.Size}}",
+      "--filter",
+      "reference=flint-snap-*",
+    ]);
+    if (snapCheck.ok && snapCheck.output) {
+      leftoverSnapshots = snapCheck.output
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const [ref, size] = line.split("\t");
+          return { ref: ref ?? "", size: size ?? "" };
+        })
+        .filter((item) => item.ref && item.ref !== "<none>:<none>");
+    }
+  }
+
   const configuredProviders = (["lead", "investigator", "adversary", "verifier"] as RoleName[]).map((role) => {
     const spec = config.roles[role].model;
     return {
@@ -814,6 +836,25 @@ export async function runDoctor(configPath = DEFAULT_CONFIG_PATH): Promise<Docto
         : "Docker daemon unavailable — Verifier dynamic PoC execution will be unavailable",
       remediation: dockerAvailable ? undefined : "Start Docker daemon and verify `docker info` succeeds.",
     },
+    ...(dockerAvailable
+      ? [
+          {
+            name: "Docker Snapshot Hygiene",
+            status: leftoverSnapshots.length > 0 ? ("warn" as const) : ("ok" as const),
+            detail:
+              leftoverSnapshots.length > 0
+                ? `${leftoverSnapshots.length} flint-snap-* image(s) present on host (${leftoverSnapshots
+                    .slice(0, 3)
+                    .map((s) => `${s.ref} ${s.size}`.trim())
+                    .join(", ")}${leftoverSnapshots.length > 3 ? ", …" : ""})`
+                : "No leftover flint-snap-* images on host",
+            remediation:
+              leftoverSnapshots.length > 0
+                ? "When no audit is live, reclaim disk with: docker images -q --filter reference='flint-snap-*' | xargs -r docker rmi -f"
+                : undefined,
+          },
+        ]
+      : []),
     {
       name: "Search & VCS Utilities (rg / fd / git)",
       status: rgCheck.ok && gitCheck.ok ? "ok" : "warn",

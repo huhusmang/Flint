@@ -493,3 +493,86 @@ export function createVerifierPrepareHandler(
     },
   };
 }
+
+/**
+ * Verifier live self-check tool (`verify_poc_replay`):
+ * Runs the EXACT same offline deterministic replay contract that Flint enforces on completion
+ * (`--network none|--internal`, `/repo:ro`, `/audit/verified/<CLAIM_ID>:ro`, fresh writable `/work`)
+ * while the Verifier is still alive so it can catch `EROFS`, missing env vars, or dirty `/work`
+ * assumptions and self-heal in 1 turn instead of failing after exit.
+ * Never replaces the engine's final independent replay gate or overwrites `verified/<C>/replay.log`.
+ */
+export function createVerifierReplayCheckHandler(
+  sandboxRuntime: VerifierSandboxRuntime,
+  claimId?: string,
+): SessionToolDefinition {
+  return {
+    name: "verify_poc_replay",
+    label: "Self-Check PoC Deterministic Replay",
+    description:
+      "Dry-run your PoC inside a brand-new offline deterministic replay container matching Flint's final gate " +
+      "(`/repo:ro`, `/audit/verified/<CLAIM_ID>:ro`, fresh writable `/work`, `--network none` or `--internal`). " +
+      "Call this BEFORE returning `VERDICT: CONFIRMED` to verify your PoC does not depend on leftover `/work` files " +
+      "or write into read-only `/audit/verified/<CLAIM_ID>/`. Flint still independently runs the final replay gate on completion.",
+    parameters: Type.Object({
+      pocPath: Type.String({
+        description: "Path to the saved PoC script inside `/audit/verified/<CLAIM_ID>/` (e.g. `verified/C-001/poc.py`).",
+      }),
+      command: Type.String({
+        description: "Exact shell command to execute (must invoke the saved PoC script, e.g. `python3 /audit/verified/C-001/poc.py`).",
+      }),
+      useInternalNetwork: Type.Optional(
+        Type.Boolean({
+          description: "Optional override: true only if PoC requires `--internal` (no-internet) networking.",
+        }),
+      ),
+      timeoutSec: Type.Optional(
+        Type.Number({
+          description: "Optional timeout in seconds (default 300).",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal) {
+      if (!claimId) {
+        throw new Error("verify_poc_replay requires a bound claimId.");
+      }
+      const res = await sandboxRuntime.runDeterministicReplay({
+        claimId,
+        pocRelPath: String(params.pocPath ?? ""),
+        command: String(params.command ?? ""),
+        useInternalNetwork:
+          typeof params.useInternalNetwork === "boolean" ? params.useInternalNetwork : undefined,
+        timeoutSec: typeof params.timeoutSec === "number" ? params.timeoutSec : undefined,
+        mode: "self_check",
+        signal,
+      });
+
+      const statusLine = res.passed
+        ? `REPLAY SELF-CHECK PASSED (exit=0, ${res.durationMs}ms${res.pocSha256 ? `, poc_sha256=${res.pocSha256.slice(0, 12)}` : ""})`
+        : `REPLAY SELF-CHECK FAILED (exit=${res.exitCode}, ${res.durationMs}ms)`;
+
+      const sections = [
+        statusLine,
+        res.passed
+          ? "Your PoC succeeded in a clean offline replay container (`/audit/verified/<CLAIM_ID>` read-only, fresh `/work`). You may now return your final verdict."
+          : "Fix the PoC or command (e.g., write runtime scratch/evidence files to `/work` or `/tmp`, NOT `/audit/verified/<CLAIM_ID>`, and include any needed `PYTHONPATH`/`NODE_PATH`) and re-run `verify_poc_replay`.",
+        "",
+        "## STDOUT",
+        res.stdout || "(empty)",
+        "",
+        "## STDERR",
+        res.stderr || "(empty)",
+      ];
+
+      return {
+        content: [{ type: "text", text: sections.join("\n") }],
+        details: {
+          passed: res.passed,
+          exitCode: res.exitCode,
+          durationMs: res.durationMs,
+          pocSha256: res.pocSha256,
+        },
+      };
+    },
+  };
+}

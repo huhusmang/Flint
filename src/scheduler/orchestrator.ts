@@ -33,6 +33,7 @@ import {
   createInvestigatorProbeHandler,
   createLeadToolHandlers,
   createVerifierPrepareHandler,
+  createVerifierReplayCheckHandler,
   type SpawnAgentParams,
 } from "../tools/handlers.js";
 
@@ -791,9 +792,24 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       };
     }
 
-    // P2-1 & P0-6 FIX: Look up target claim at spawn time to lock version and exact relPath
+    // V1.8 Claim-Scoped Dispatch Guard (pure physical state-machine invariants):
+    // 1. `adversary` and `verifier` must bind to an existing non-duplicate, non-confirmed claim.
+    // 2. At most ONE active (`queued` or `running`) specialist per `(role, claimId)` at any time.
+    // 3. `verifier` requires an independent Adversary `PASS` verdict (allows retrying `env_blocked`
+    //    claims that already passed Adversary, while blocking unreviewed / REJECT / NEED_EVIDENCE).
+    // 4. `adversary` will not re-review an unchanged claim version that already has an Adversary verdict.
     let capturedClaimVersion: number | undefined;
     let targetClaimRelPath: string | undefined;
+    if ((params.role === "adversary" || params.role === "verifier") && !params.claimId?.trim()) {
+      return {
+        agentId: "rejected-missing-claim",
+        status: "cancelled",
+        role: params.role,
+        model: roleCfg.model.model,
+        family,
+        error: `Spawning "${params.role}" requires a valid \`claimId\`.`,
+      };
+    }
     if (params.claimId) {
       const claim = await this.deps.blackboard.getClaim(params.claimId, false);
       if (!claim && (params.role === "adversary" || params.role === "verifier")) {
@@ -805,6 +821,72 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           family,
           error: `Unknown claimId "${params.claimId}". Check existing claims index before spawning ${params.role}.`,
         };
+      }
+      if (claim && (params.role === "adversary" || params.role === "verifier")) {
+        if (claim.status === "duplicate") {
+          return {
+            agentId: "rejected-duplicate-claim",
+            status: "cancelled",
+            role: params.role,
+            model: roleCfg.model.model,
+            family,
+            error: `Claim ${claim.id} is already marked duplicate of ${claim.duplicateOf ?? "another claim"}; dispatch ${params.role} on the canonical claim instead.`,
+          };
+        }
+        if (claim.status === "confirmed") {
+          return {
+            agentId: "rejected-already-confirmed",
+            status: "cancelled",
+            role: params.role,
+            model: roleCfg.model.model,
+            family,
+            error: `Claim ${claim.id} is already CONFIRMED with passing deterministic replay; do not spawn a redundant ${params.role}.`,
+          };
+        }
+
+        const existingActive = [...this.activeChildren.values()].find(
+          (c) =>
+            c.record.role === params.role &&
+            c.record.claimId === claim.id &&
+            (c.record.status === "queued" || c.record.status === "running") &&
+            !this.queue.isCancelling(c.record.agentId),
+        );
+        if (existingActive) {
+          return {
+            agentId: existingActive.record.agentId,
+            status: "cancelled",
+            role: params.role,
+            model: roleCfg.model.model,
+            family,
+            error: `Claim ${claim.id} already has an active ${params.role} (${existingActive.record.agentId}, status=${existingActive.record.status}). Use inspect_agent, send_agent_prompt, or cancel_agent on ${existingActive.record.agentId} instead of spawning a duplicate.`,
+          };
+        }
+
+        if (params.role === "verifier" && claim.adversaryVerdict?.verdict !== "PASS") {
+          return {
+            agentId: "rejected-adversary-gate",
+            status: "cancelled",
+            role: params.role,
+            model: roleCfg.model.model,
+            family,
+            error: `Claim ${claim.id} has not passed independent Adversary review (adversary verdict: ${claim.adversaryVerdict?.verdict ?? "none"}, claim status: ${claim.status}). Obtain Adversary PASS (or resubmit .v2 if NEED_EVIDENCE) before spawning a verifier.`,
+          };
+        }
+
+        if (
+          params.role === "adversary" &&
+          claim.adversaryVerdict &&
+          claim.adversaryVerdict.claimVersion === claim.version
+        ) {
+          return {
+            agentId: "rejected-already-reviewed",
+            status: "cancelled",
+            role: params.role,
+            model: roleCfg.model.model,
+            family,
+            error: `Claim ${claim.id} (v${claim.version}) already has an Adversary verdict (${claim.adversaryVerdict.verdict}). Submit a .v2 resubmission before requesting another adversarial review.`,
+          };
+        }
       }
       capturedClaimVersion = claim?.version;
       targetClaimRelPath = claim?.relPath;
@@ -939,7 +1021,10 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         ),
       );
     } else if (record.role === "verifier" && this.deps.sandboxRuntime) {
-      customTools.push(createVerifierPrepareHandler(this.deps.sandboxRuntime, record.claimId));
+      customTools.push(
+        createVerifierPrepareHandler(this.deps.sandboxRuntime, record.claimId),
+        createVerifierReplayCheckHandler(this.deps.sandboxRuntime, record.claimId),
+      );
     }
 
     const hideNotesDir =
@@ -1705,7 +1790,15 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       for (const tool of child.activeTools.values()) {
         const silentMs = nowMs - tool.lastOutputAtMs;
         const runMs = nowMs - tool.startedAtMs;
-        if (silentMs >= this.watchdogCfg.toolSilentStallMs) {
+        const phase = extractFlintPhase(tool.liveTailLines);
+        const isExpectedQuietPreparePhase =
+          tool.toolName === "sandbox_prepare" &&
+          (phase === "docker_commit" || phase === "wait_peer_build");
+
+        // `docker_commit` and `wait_peer_build` emit periodic heartbeats and naturally span several
+        // minutes on multi-GB layers: skip the 300s silent-stall alert to avoid killing healthy builds,
+        // while still keeping `toolLongRunCheckMs` active so true daemon deadlocks are never hidden.
+        if (!isExpectedQuietPreparePhase && silentMs >= this.watchdogCfg.toolSilentStallMs) {
           if (
             await triggerAlert(
               "tool_stall",
@@ -1717,10 +1810,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           }
         }
         if (runMs >= this.watchdogCfg.toolLongRunCheckMs) {
+          const phaseSuffix = phase ? ` [phase=${phase}]` : "";
           if (
             await triggerAlert(
               "tool_stall",
-              `Active tool "${tool.toolName}" has been running continuously for ${Math.round(runMs / 1000)}s; check live tail to confirm real progress vs noisy loop.`,
+              `Active tool "${tool.toolName}"${phaseSuffix} has been running continuously for ${Math.round(runMs / 1000)}s; check live tail to confirm real progress vs stall.`,
               tool.liveTailLines,
             )
           ) {
