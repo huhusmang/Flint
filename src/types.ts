@@ -204,6 +204,10 @@ export interface AgentTaskRecord {
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
+  /** Cumulative active runtime in seconds across waves (avoids counting overnight pause gaps on Lead). */
+  activeDurationSec?: number;
+  /** Start timestamp of the current active wave (used with activeDurationSec while live). */
+  waveStartedAt?: string;
   costUsd: number;
   pricingKnown?: boolean;
   budgetLimitUsd?: number;
@@ -268,8 +272,21 @@ export interface BaseEvent {
 }
 
 export type FlintEvent =
-  | (BaseEvent & { type: "run_started"; repoPath: string; auditDir: string; freshRound: boolean; sameFamilyWarning: boolean })
-  | (BaseEvent & { type: "run_resumed"; auditDir: string; existingFacts: number; existingClaims: number })
+  | (BaseEvent & {
+      type: "run_started";
+      repoPath: string;
+      auditDir: string;
+      freshRound: boolean;
+      sameFamilyWarning: boolean;
+      cumulativeTelemetry?: boolean;
+    })
+  | (BaseEvent & {
+      type: "run_resumed";
+      auditDir: string;
+      existingFacts: number;
+      existingClaims: number;
+      cumulativeTelemetry?: boolean;
+    })
   | (BaseEvent & {
       type: "run_completed";
       summary: string;
@@ -281,9 +298,32 @@ export type FlintEvent =
       leadCacheReadTokens?: number;
       leadCacheWriteTokens?: number;
       leadPricingKnown?: boolean;
+      waveElapsedSec?: number;
     })
-  | (BaseEvent & { type: "run_failed"; error: string })
-  | (BaseEvent & { type: "run_aborted"; reason: string })
+  | (BaseEvent & {
+      type: "run_failed";
+      error: string;
+      totalCostUsd?: number;
+      leadCostUsd?: number;
+      leadInputTokens?: number;
+      leadOutputTokens?: number;
+      leadCacheReadTokens?: number;
+      leadCacheWriteTokens?: number;
+      leadPricingKnown?: boolean;
+      waveElapsedSec?: number;
+    })
+  | (BaseEvent & {
+      type: "run_aborted";
+      reason: string;
+      totalCostUsd?: number;
+      leadCostUsd?: number;
+      leadInputTokens?: number;
+      leadOutputTokens?: number;
+      leadCacheReadTokens?: number;
+      leadCacheWriteTokens?: number;
+      leadPricingKnown?: boolean;
+      waveElapsedSec?: number;
+    })
   | (BaseEvent & { type: "lead_state_changed"; workState: LeadWorkState; reason?: string })
   | (BaseEvent & { type: "agent_queued"; agent: AgentTaskRecord })
   | (BaseEvent & { type: "agent_started"; agentId: string; role: RoleName; model: string; family: string })
@@ -389,6 +429,13 @@ export interface ResumeScanResult {
   passedUnverifiedClaims: ClaimRecord[];
   existingNotes: NoteRecord[];
   spentCostUsd: number;
+  priorInputTokens?: number;
+  priorOutputTokens?: number;
+  priorCacheReadTokens?: number;
+  priorCacheWriteTokens?: number;
+  priorElapsedSec?: number;
+  priorHasUnpricedUsage?: boolean;
+  priorTouchedFiles?: string[];
   lastEventSeq: number;
   resumeBrief: string;
 }

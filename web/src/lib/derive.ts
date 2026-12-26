@@ -285,7 +285,16 @@ export function childAgents(detail: RunDetail): AgentTaskRecord[] {
 /** Lead node for the agent tree; synthesized when the backend reports no lead record. */
 export function leadNode(detail: RunDetail): AgentTaskRecord {
   const existing = leadAgent(detail);
-  if (existing) return existing;
+  const terminalError =
+    detail.summary.status === "failed" || detail.summary.status === "aborted"
+      ? detail.summary.error
+      : undefined;
+  if (existing) {
+    if (!existing.error && terminalError) {
+      return { ...existing, error: terminalError };
+    }
+    return existing;
+  }
   const spec = detail.config?.roles?.lead?.model;
   return {
     agentId: "lead",
@@ -305,6 +314,7 @@ export function leadNode(detail: RunDetail): AgentTaskRecord {
     cacheWriteTokens: 0,
     contextUsageRatio: 0,
     turns: 0,
+    error: terminalError,
     recentActions: [],
   };
 }

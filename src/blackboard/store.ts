@@ -14,7 +14,8 @@ import type {
   Severity,
   VerificationRecord,
 } from "../types.js";
-import { auditPath, persistedEvents } from "./events.js";
+import { auditPath } from "./events.js";
+import { projectRunEventsFile } from "./projection.js";
 
 type RunMeta = Partial<RunSummary> & { config?: Partial<AuditConfig> };
 type Input<K extends keyof IBlackboardStore> = IBlackboardStore[K] extends (input: infer T) => unknown
@@ -24,6 +25,7 @@ type Input<K extends keyof IBlackboardStore> = IBlackboardStore[K] extends (inpu
 const FACTS_INDEX_REL = "facts/.index.json";
 const INDEX_REL = "claims/.index.json";
 const RUN_META_REL = "run-meta.json";
+const TOUCHED_FILES_REL = ".touched-files.json";
 const REPORT_REL = "REPORT.md";
 const FACT_NAME_RE = /^(F-\d+)-(.+)\.md$/;
 const CLAIM_NAME_RE = /^(C-\d+)(\.v(\d+))?\.md$/;
@@ -889,6 +891,11 @@ export class BlackboardStore implements IBlackboardStore {
   async saveRunMeta(meta: RunMeta): Promise<void> {
     const existing = (await this.loadRunMeta()) ?? {};
     const merged: RunMeta = { ...existing, ...meta, updatedAt: nowIso() };
+    for (const [k, v] of Object.entries(meta)) {
+      if (v === undefined) {
+        delete (merged as Record<string, unknown>)[k];
+      }
+    }
     this.replace(RUN_META_REL, JSON.stringify(merged, null, 2) + "\n");
   }
 
@@ -902,11 +909,41 @@ export class BlackboardStore implements IBlackboardStore {
     }
   }
 
+  async saveTouchedFiles(relPaths: string[]): Promise<void> {
+    const clean = [
+      ...new Set(
+        relPaths
+          .map((p) => p.replace(/\\/g, "/").replace(/^\/+/, "").trim())
+          .filter((p) => p && !p.startsWith("..") && !p.includes("\0") && !path.isAbsolute(p)),
+      ),
+    ].sort();
+    this.replace(TOUCHED_FILES_REL, JSON.stringify({ files: clean }) + "\n");
+  }
+
+  async loadTouchedFiles(): Promise<string[]> {
+    const target = this.file(TOUCHED_FILES_REL);
+    if (!fs.existsSync(target)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(target, "utf8")) as { files?: unknown };
+      if (!Array.isArray(parsed?.files)) return [];
+      return parsed.files
+        .filter((f): f is string => typeof f === "string")
+        .map((p) => p.replace(/\\/g, "/").replace(/^\/+/, "").trim())
+        .filter((p) => p && !p.startsWith("..") && !p.includes("\0") && !path.isAbsolute(p));
+    } catch {
+      return [];
+    }
+  }
+
   async scanForResume(): Promise<ResumeScanResult> {
     await this.init();
-    const existingFacts = await this.listFacts(false);
-    const existingClaims = await this.listClaims(false);
-    const existingNotes = await this.listNotes(false);
+    const [existingFacts, existingClaims, existingNotes, meta, priorTouchedFiles] = await Promise.all([
+      this.listFacts(false),
+      this.listClaims(false),
+      this.listNotes(false),
+      this.loadRunMeta(),
+      this.loadTouchedFiles(),
+    ]);
 
     const pendingReviewClaims = existingClaims.filter(
       (c) => c.status === "pending" || c.status === "in_review",
@@ -915,19 +952,16 @@ export class BlackboardStore implements IBlackboardStore {
       (c) => c.status === "passed" || c.status === "verifying",
     );
 
-    let spentCostUsd = 0;
-    let lastEventSeq = 0;
     const eventsPath = path.join(this.root, "events.jsonl");
-    if (fs.existsSync(eventsPath)) {
-      for (const ev of persistedEvents(eventsPath)) {
-        lastEventSeq = Math.max(lastEventSeq, ev.seq);
-        if (ev.type === "telemetry_updated") {
-          spentCostUsd = Math.max(spentCostUsd, ev.telemetry.totalCostUsd);
-        } else if (ev.type === "run_completed") {
-          spentCostUsd = Math.max(spentCostUsd, ev.totalCostUsd);
-        }
-      }
-    }
+    const projected = fs.existsSync(eventsPath) ? projectRunEventsFile(eventsPath) : null;
+    const spentCostUsd = Math.max(projected?.totalCostUsd ?? 0, meta?.totalCostUsd ?? 0);
+    const priorInputTokens = Math.max(projected?.totalInputTokens ?? 0, meta?.totalInputTokens ?? 0);
+    const priorOutputTokens = Math.max(projected?.totalOutputTokens ?? 0, meta?.totalOutputTokens ?? 0);
+    const priorCacheReadTokens = Math.max(projected?.totalCacheReadTokens ?? 0, meta?.totalCacheReadTokens ?? 0);
+    const priorCacheWriteTokens = Math.max(projected?.totalCacheWriteTokens ?? 0, meta?.totalCacheWriteTokens ?? 0);
+    const priorElapsedSec = Math.max(projected?.elapsedSec ?? 0, meta?.elapsedSec ?? 0);
+    const priorHasUnpricedUsage = Boolean(projected?.hasUnpricedUsage || meta?.hasUnpricedUsage);
+    const lastEventSeq = projected?.lastEventSeq ?? 0;
 
     const lines: string[] = [
       "## Audit Resume State (Reconstructed from Disk Blackboard)",
@@ -989,6 +1023,13 @@ export class BlackboardStore implements IBlackboardStore {
       passedUnverifiedClaims,
       existingNotes,
       spentCostUsd,
+      priorInputTokens,
+      priorOutputTokens,
+      priorCacheReadTokens,
+      priorCacheWriteTokens,
+      priorElapsedSec,
+      priorHasUnpricedUsage,
+      priorTouchedFiles,
       lastEventSeq,
       resumeBrief: lines.join("\n"),
     };

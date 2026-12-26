@@ -209,6 +209,8 @@ export interface AgentTaskRecord {
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
+  activeDurationSec?: number;
+  waveStartedAt?: string;
   costUsd: number;
   pricingKnown?: boolean;
   budgetLimitUsd?: number;
@@ -279,12 +281,14 @@ export type FlintEvent =
       auditDir: string;
       freshRound: boolean;
       sameFamilyWarning: boolean;
+      cumulativeTelemetry?: boolean;
     })
   | (BaseEvent & {
       type: "run_resumed";
       auditDir: string;
       existingFacts: number;
       existingClaims: number;
+      cumulativeTelemetry?: boolean;
     })
   | (BaseEvent & {
       type: "run_completed";
@@ -297,9 +301,32 @@ export type FlintEvent =
       leadCacheReadTokens?: number;
       leadCacheWriteTokens?: number;
       leadPricingKnown?: boolean;
+      waveElapsedSec?: number;
     })
-  | (BaseEvent & { type: "run_failed"; error: string })
-  | (BaseEvent & { type: "run_aborted"; reason: string })
+  | (BaseEvent & {
+      type: "run_failed";
+      error: string;
+      totalCostUsd?: number;
+      leadCostUsd?: number;
+      leadInputTokens?: number;
+      leadOutputTokens?: number;
+      leadCacheReadTokens?: number;
+      leadCacheWriteTokens?: number;
+      leadPricingKnown?: boolean;
+      waveElapsedSec?: number;
+    })
+  | (BaseEvent & {
+      type: "run_aborted";
+      reason: string;
+      totalCostUsd?: number;
+      leadCostUsd?: number;
+      leadInputTokens?: number;
+      leadOutputTokens?: number;
+      leadCacheReadTokens?: number;
+      leadCacheWriteTokens?: number;
+      leadPricingKnown?: boolean;
+      waveElapsedSec?: number;
+    })
   | (BaseEvent & { type: "lead_state_changed"; workState: LeadWorkState; reason?: string })
   | (BaseEvent & { type: "agent_queued"; agent: AgentTaskRecord })
   | (BaseEvent & { type: "agent_started"; agentId: string; role: RoleName; model: string; family: string })

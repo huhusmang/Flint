@@ -31,7 +31,7 @@ import {
 } from "../components/ui/primitives";
 import { api } from "../lib/api";
 import { isRunLive } from "../lib/derive";
-import { errorMessage, isAbortError } from "../lib/errors";
+import { errorMessage, isAbortError, scrubHostPaths } from "../lib/errors";
 import { formatDuration, formatRelative, formatRunCost, shortId } from "../lib/format";
 import { projectHasRun, projectSourceLabel, projectSourceSummary } from "../lib/projectDisplay";
 import { runStatusLabel, runStatusTone } from "../lib/runMenu";
@@ -585,45 +585,55 @@ export function ProjectsView() {
                             actions.openRun(run.runId, "live");
                           }}
                           aria-label={`打开运行 ${shortId(run.runId, 12)}`}
-                          className="flint-focus-inset flex cursor-pointer flex-wrap items-center gap-3 border-t border-line px-6 py-3 transition-colors duration-150 hover:bg-hover"
+                          className="flint-focus-inset cursor-pointer border-t border-line px-6 py-3 transition-colors duration-150 hover:bg-hover"
                         >
-                          <LeadStatePill state={run.status} />
-                          <span className="font-mono text-[12px] text-faint">{shortId(run.runId, 12)}</span>
-                          <span className="text-[12px] text-faint">{formatRelative(run.startedAt)}</span>
-                          {run.repoGitBranch ? (
-                            <Pill mono title={run.repoGitBranch} className="max-w-full">
-                              <GitBranch className="size-3 shrink-0" />
-                              <span className="truncate">{run.repoGitBranch}</span>
-                            </Pill>
+                          <div className="flex flex-wrap items-center gap-3">
+                            <LeadStatePill state={run.status} />
+                            <span className="font-mono text-[12px] text-faint">{shortId(run.runId, 12)}</span>
+                            <span className="text-[12px] text-faint">{formatRelative(run.startedAt)}</span>
+                            {run.repoGitBranch ? (
+                              <Pill mono title={run.repoGitBranch} className="max-w-full">
+                                <GitBranch className="size-3 shrink-0" />
+                                <span className="truncate">{run.repoGitBranch}</span>
+                              </Pill>
+                            ) : null}
+                            {run.repoGitHead ? <Pill mono>{shortId(run.repoGitHead, 8)}</Pill> : null}
+                            {run.confirmedCount > 0 ? <Pill tone="ok">{run.confirmedCount} 已确认</Pill> : null}
+                            {run.envBlockedCount > 0 ? <Pill tone="warn">{run.envBlockedCount} 环境受限</Pill> : null}
+                            <span className="font-mono text-[11.5px] tabular-nums text-muted">
+                              {formatDuration(run.elapsedSec)} · {formatRunCost(run.totalCostUsd, run.hasUnpricedUsage).text}
+                            </span>
+                            <span className="flex-1" />
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                actions.openRun(run.runId, "findings");
+                              }}
+                            >
+                              漏洞
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                actions.openRun(run.runId, "live");
+                                actions.setLiveTab("report");
+                              }}
+                            >
+                              报告
+                            </Button>
+                          </div>
+                          {run.status === "failed" && run.error ? (
+                            <p
+                              className="mt-1.5 line-clamp-1 font-mono text-[11.5px] text-danger"
+                              title={scrubHostPaths(run.error)}
+                            >
+                              {scrubHostPaths(run.error)}
+                            </p>
                           ) : null}
-                          {run.repoGitHead ? <Pill mono>{shortId(run.repoGitHead, 8)}</Pill> : null}
-                          {run.confirmedCount > 0 ? <Pill tone="ok">{run.confirmedCount} 已确认</Pill> : null}
-                          {run.envBlockedCount > 0 ? <Pill tone="warn">{run.envBlockedCount} 环境受限</Pill> : null}
-                          <span className="font-mono text-[11.5px] tabular-nums text-muted">
-                            {formatDuration(run.elapsedSec)} · {formatRunCost(run.totalCostUsd, run.hasUnpricedUsage).text}
-                          </span>
-                          <span className="flex-1" />
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              actions.openRun(run.runId, "findings");
-                            }}
-                          >
-                            漏洞
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              actions.openRun(run.runId, "live");
-                              actions.setLiveTab("report");
-                            }}
-                          >
-                            报告
-                          </Button>
                         </div>
                       </li>
                     ))}

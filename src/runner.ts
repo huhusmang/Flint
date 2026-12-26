@@ -49,7 +49,8 @@ import {
   runDoctor,
   saveConfigToDisk,
 } from "./config.js";
-import { AuditEventBus, persistedEvents } from "./blackboard/events.js";
+import { AuditEventBus } from "./blackboard/events.js";
+import { projectRunEventsFile } from "./blackboard/projection.js";
 import { BlackboardStore, parseVerificationReport } from "./blackboard/store.js";
 import { TelemetryTracker } from "./telemetry.js";
 import { AuditOrchestrator } from "./scheduler/orchestrator.js";
@@ -139,7 +140,19 @@ export class FlintRunner implements IFlintRunner {
 
   private async launchOrchestrator(
     config: AuditConfig,
-    opts: { isResume?: boolean; resumeBrief?: string; initialCostUsd?: number } = {},
+    opts: {
+      isResume?: boolean;
+      resumeBrief?: string;
+      cumulativeTelemetry?: boolean;
+      initialCostUsd?: number;
+      initialInputTokens?: number;
+      initialOutputTokens?: number;
+      initialCacheReadTokens?: number;
+      initialCacheWriteTokens?: number;
+      initialElapsedSec?: number;
+      initialHasUnpricedUsage?: boolean;
+      initialTouchedFiles?: string[];
+    } = {},
   ): Promise<{
     runId: string;
     auditDir: string;
@@ -160,6 +173,13 @@ export class FlintRunner implements IFlintRunner {
       budgetUsd: config.budgetUsd,
       wallClockMinutes: config.wallClockMinutes,
       initialCostUsd: opts.initialCostUsd ?? 0,
+      initialInputTokens: opts.initialInputTokens ?? 0,
+      initialOutputTokens: opts.initialOutputTokens ?? 0,
+      initialCacheReadTokens: opts.initialCacheReadTokens ?? 0,
+      initialCacheWriteTokens: opts.initialCacheWriteTokens ?? 0,
+      initialElapsedSec: opts.initialElapsedSec ?? 0,
+      initialHasUnpricedUsage: opts.initialHasUnpricedUsage ?? false,
+      initialTouchedFiles: opts.initialTouchedFiles,
     });
 
     const businessContext = await loadTrustedBusinessContext(
@@ -201,6 +221,7 @@ export class FlintRunner implements IFlintRunner {
       sandboxRuntime: dockerRuntime,
       isResume: opts.isResume,
       resumeBrief: opts.resumeBrief,
+      cumulativeTelemetry: opts.cumulativeTelemetry,
       promptRepoPath,
       buildSystemPrompt: ({ role, agentId, claimId, isProbe, isChallenger }) => {
         const roleVirtual = role === "verifier" || useVirtualWorkspace;
@@ -298,7 +319,15 @@ export class FlintRunner implements IFlintRunner {
     const launched = await this.launchOrchestrator(config, {
       isResume: true,
       resumeBrief,
+      cumulativeTelemetry: true,
       initialCostUsd: scan.spentCostUsd,
+      initialInputTokens: scan.priorInputTokens,
+      initialOutputTokens: scan.priorOutputTokens,
+      initialCacheReadTokens: scan.priorCacheReadTokens,
+      initialCacheWriteTokens: scan.priorCacheWriteTokens,
+      initialElapsedSec: scan.priorElapsedSec,
+      initialHasUnpricedUsage: scan.priorHasUnpricedUsage,
+      initialTouchedFiles: scan.priorTouchedFiles,
     });
     if (followUpInstruction) {
       launched.eventBus.emit({
@@ -315,7 +344,7 @@ export class FlintRunner implements IFlintRunner {
   async startFreshRound(auditDirInput: string, overrides: Partial<StartRunRequest> = {}) {
     const auditDir = path.resolve(auditDirInput);
     const probeStore = new BlackboardStore(auditDir);
-    await probeStore.init();
+    const scan = await probeStore.scanForResume();
     const meta = await probeStore.loadRunMeta();
     const { config: saved } = await this.getSavedConfig();
 
@@ -362,6 +391,15 @@ export class FlintRunner implements IFlintRunner {
 
     return this.launchOrchestrator(config, {
       resumeBrief: freshHeadNotice,
+      cumulativeTelemetry: true,
+      initialCostUsd: scan.spentCostUsd,
+      initialInputTokens: scan.priorInputTokens,
+      initialOutputTokens: scan.priorOutputTokens,
+      initialCacheReadTokens: scan.priorCacheReadTokens,
+      initialCacheWriteTokens: scan.priorCacheWriteTokens,
+      initialElapsedSec: scan.priorElapsedSec,
+      initialHasUnpricedUsage: scan.priorHasUnpricedUsage,
+      initialTouchedFiles: scan.priorTouchedFiles,
     });
   }
 
@@ -685,6 +723,7 @@ export class FlintRunner implements IFlintRunner {
       await Promise.all([
         statPart("run-meta.json"),
         statPart("events.jsonl"),
+        statPart(".touched-files.json"),
         statPart("REPORT.md"),
         statPart("claims"),
         statPart("facts"),
@@ -701,162 +740,63 @@ export class FlintRunner implements IFlintRunner {
     const meta = await store.loadRunMeta();
     const runId = meta?.runId ?? path.basename(auditDir);
     const eventsFilePath = path.join(auditDir, "events.jsonl");
-    const [facts, claims, notes, reportMarkdown] = await Promise.all([
+    const [facts, claims, notes, reportMarkdown, persistedTouchedFiles] = await Promise.all([
       store.listFacts(false),
       store.listClaims(true),
       store.listNotes(false),
       store.readReport(),
+      store.loadTouchedFiles(),
     ]);
 
-    // Stream non-delta events with fast raw-line pre-filter (skips 1.8M+ thinking/text delta lines
-    // BEFORE JSON.parse, cutting 300MB inspection from ~15s down to <0.3s!).
-    let lastTelemetry: TelemetrySnapshot | null = null;
-    const agentsMap = new Map<string, ReturnType<IAuditOrchestrator["getAgents"]>[number]>();
-    const leadActions: Array<{ ts: string; kind: "tool_start" | "tool_end" | "note" | "fact" | "claim" | "steer" | "status"; detail: string }> = [];
-    let leadTurns = 0;
-    let leadCostUsd: number | undefined;
-    let leadInputTokens = 0;
-    let leadOutputTokens = 0;
-    let leadCacheReadTokens = 0;
-    let leadCacheWriteTokens = 0;
-    let leadPricingKnown: boolean | undefined;
-    let totalEvents = 0;
-    let firstEventTs: string | undefined;
-    let lastEventTs: string | undefined;
+    // Single event-sourced read-model projection across all waves (pre-filters deltas before JSON.parse).
+    const projection = projectRunEventsFile(eventsFilePath);
+    const detectedUnpriced = Boolean(projection.hasUnpricedUsage || meta?.hasUnpricedUsage);
+    const touchedFilesCount = Math.max(projection.touchedFilesCount, persistedTouchedFiles.length);
 
-    for (const ev of persistedEvents(eventsFilePath, {
-      skipTypes: ["agent_thinking_delta", "agent_text_delta"],
-      onRawLine: () => {
-        totalEvents += 1;
-      },
-    })) {
-      if (!firstEventTs) firstEventTs = ev.ts;
-      lastEventTs = ev.ts;
-      if (ev.type === "telemetry_updated") {
-        lastTelemetry = ev.telemetry;
-      } else if (ev.type === "run_completed") {
-        if (typeof ev.leadCostUsd === "number") leadCostUsd = ev.leadCostUsd;
-        if (typeof ev.leadInputTokens === "number") leadInputTokens = ev.leadInputTokens;
-        if (typeof ev.leadOutputTokens === "number") leadOutputTokens = ev.leadOutputTokens;
-        if (typeof ev.leadCacheReadTokens === "number") leadCacheReadTokens = ev.leadCacheReadTokens;
-        if (typeof ev.leadCacheWriteTokens === "number") leadCacheWriteTokens = ev.leadCacheWriteTokens;
-        if (typeof ev.leadPricingKnown === "boolean") leadPricingKnown = ev.leadPricingKnown;
-      } else if (ev.type === "agent_queued") {
-        agentsMap.set(ev.agent.agentId, { ...ev.agent, recentActions: [...(ev.agent.recentActions ?? [])] });
-      } else if (ev.type === "agent_started") {
-        const cur = agentsMap.get(ev.agentId);
-        if (cur) {
-          cur.status = "running";
-          cur.startedAt = ev.ts;
-        }
-      } else if (ev.type === "agent_tool_start") {
-        const cur = agentsMap.get(ev.agentId);
-        if (cur) {
-          cur.turns = (cur.turns ?? 0) + 1;
-          cur.recentActions = [
-            ...(cur.recentActions ?? []),
-            { ts: ev.ts, kind: "tool_start" as const, detail: `${ev.toolName} ${ev.argsPreview}`.trim() },
-          ].slice(-50);
-        } else if (ev.agentId === "lead") {
-          leadTurns += 1;
-          leadActions.push({
-            ts: ev.ts,
-            kind: "tool_start",
-            detail: `${ev.toolName} ${ev.argsPreview}`.trim(),
-          });
-          if (leadActions.length > 50) leadActions.shift();
-        }
-      } else if (ev.type === "agent_completed") {
-        const cur = agentsMap.get(ev.agentId);
-        if (cur) {
-          cur.status = "completed";
-          cur.summary = ev.summary;
-          cur.costUsd = ev.costUsd;
-          if (typeof ev.inputTokens === "number") cur.inputTokens = ev.inputTokens;
-          if (typeof ev.outputTokens === "number") cur.outputTokens = ev.outputTokens;
-          if (typeof ev.cacheReadTokens === "number") cur.cacheReadTokens = ev.cacheReadTokens;
-          if (typeof ev.cacheWriteTokens === "number") cur.cacheWriteTokens = ev.cacheWriteTokens;
-          if (typeof ev.pricingKnown === "boolean") cur.pricingKnown = ev.pricingKnown;
-          if (typeof ev.turns === "number" && ev.turns > 0) cur.turns = ev.turns;
-          cur.finishedAt = ev.ts;
-        }
-      } else if (ev.type === "agent_failed") {
-        const cur = agentsMap.get(ev.agentId);
-        if (cur) {
-          cur.status = "failed";
-          cur.error = ev.error;
-          if (typeof ev.costUsd === "number") cur.costUsd = ev.costUsd;
-          if (typeof ev.inputTokens === "number") cur.inputTokens = ev.inputTokens;
-          if (typeof ev.outputTokens === "number") cur.outputTokens = ev.outputTokens;
-          if (typeof ev.cacheReadTokens === "number") cur.cacheReadTokens = ev.cacheReadTokens;
-          if (typeof ev.cacheWriteTokens === "number") cur.cacheWriteTokens = ev.cacheWriteTokens;
-          if (typeof ev.pricingKnown === "boolean") cur.pricingKnown = ev.pricingKnown;
-          if (typeof ev.turns === "number" && ev.turns > 0) cur.turns = ev.turns;
-          cur.finishedAt = ev.ts;
-        }
-      } else if (ev.type === "agent_cancelled") {
-        const cur = agentsMap.get(ev.agentId);
-        if (cur) {
-          cur.status = "cancelled";
-          cur.error = ev.reason;
-          if (typeof ev.costUsd === "number") cur.costUsd = ev.costUsd;
-          if (typeof ev.inputTokens === "number") cur.inputTokens = ev.inputTokens;
-          if (typeof ev.outputTokens === "number") cur.outputTokens = ev.outputTokens;
-          if (typeof ev.cacheReadTokens === "number") cur.cacheReadTokens = ev.cacheReadTokens;
-          if (typeof ev.cacheWriteTokens === "number") cur.cacheWriteTokens = ev.cacheWriteTokens;
-          if (typeof ev.pricingKnown === "boolean") cur.pricingKnown = ev.pricingKnown;
-          if (typeof ev.turns === "number" && ev.turns > 0) cur.turns = ev.turns;
-          cur.finishedAt = ev.ts;
-        }
-      }
-    }
-
-    // Legacy runs (recorded before pricingKnown was persisted) may have $0.00 on agents whose model
-    // missed pi-ai's registry. Mark them honestly as `pricingKnown = false` so the UI never lies "$0.00".
-    let detectedUnpriced = Boolean(lastTelemetry?.hasUnpricedUsage);
-    let childrenCostSum = 0;
-    for (const agent of agentsMap.values()) {
-      childrenCostSum += agent.costUsd ?? 0;
-      if (agent.pricingKnown === undefined) {
-        if ((agent.turns > 0 || agent.inputTokens + agent.outputTokens > 0) && agent.costUsd <= 0) {
-          agent.pricingKnown = false;
-          detectedUnpriced = true;
-        } else if (agent.costUsd > 0) {
-          agent.pricingKnown = true;
-        }
-      } else if (agent.pricingKnown === false) {
-        detectedUnpriced = true;
-      }
-    }
+    const claimsSummary = {
+      total: claims.length,
+      passed: claims.filter((c) => c.status === "passed" || c.status === "verifying").length,
+      rejected: claims.filter((c) => c.status === "rejected").length,
+      needEvidence: claims.filter((c) => c.status === "need_evidence").length,
+      pending: claims.filter((c) => c.status === "pending" || c.status === "in_review").length,
+    };
+    const verifiedSummary = {
+      confirmed: claims.filter((c) => c.status === "confirmed").length,
+      refuted: claims.filter((c) => c.status === "refuted").length,
+      envBlocked: claims.filter((c) => c.status === "env_blocked").length,
+    };
 
     const telemetry: TelemetrySnapshot =
-      lastTelemetry
-        ? { ...lastTelemetry, hasUnpricedUsage: detectedUnpriced }
+      projection.telemetry
+        ? {
+            ...projection.telemetry,
+            hasUnpricedUsage: detectedUnpriced,
+            touchedFilesCount,
+            activeAgents: 0,
+            queuedAgents: 0,
+            factsCount: facts.length,
+            claims: claimsSummary,
+            verified: verifiedSummary,
+          }
         : {
-            totalCostUsd: meta?.totalCostUsd ?? 0,
+            totalCostUsd: Math.max(projection.totalCostUsd, meta?.totalCostUsd ?? 0),
             budgetUsd: meta?.budgetUsd ?? 0,
-            elapsedSec: 0,
+            elapsedSec: Math.max(projection.elapsedSec, meta?.elapsedSec ?? 0),
             wallClockSec: (meta?.config?.wallClockMinutes ?? 0) * 60,
             cacheHitRate: 0,
+            totalInputTokens: Math.max(projection.totalInputTokens, meta?.totalInputTokens ?? 0),
+            totalOutputTokens: Math.max(projection.totalOutputTokens, meta?.totalOutputTokens ?? 0),
+            totalCacheReadTokens: Math.max(projection.totalCacheReadTokens, meta?.totalCacheReadTokens ?? 0),
+            totalCacheWriteTokens: Math.max(projection.totalCacheWriteTokens, meta?.totalCacheWriteTokens ?? 0),
             hasUnpricedUsage: detectedUnpriced,
             activeAgents: 0,
             queuedAgents: 0,
-            touchedFilesCount: 0,
+            touchedFilesCount,
             totalSourceFilesCount: 0,
             untouchedDirs: [],
             factsCount: facts.length,
-            claims: {
-              total: claims.length,
-              passed: claims.filter((c) => c.status === "passed").length,
-              rejected: claims.filter((c) => c.status === "rejected").length,
-              needEvidence: claims.filter((c) => c.status === "need_evidence").length,
-              pending: claims.filter((c) => c.status === "pending").length,
-            },
-            verified: {
-              confirmed: claims.filter((c) => c.status === "confirmed").length,
-              refuted: claims.filter((c) => c.status === "refuted").length,
-              envBlocked: claims.filter((c) => c.status === "env_blocked").length,
-            },
+            claims: claimsSummary,
+            verified: verifiedSummary,
             sameFamilyWarning: Boolean(meta?.sameFamilyWarning),
             formatted: "",
           };
@@ -870,15 +810,29 @@ export class FlintRunner implements IFlintRunner {
       meta?.totalTokens ||
       0;
 
+    const resolvedStatus = meta?.status ?? "completed";
+    const resolvedError =
+      resolvedStatus === "failed" || resolvedStatus === "aborted"
+        ? (projection.runError?.trim() || meta?.error?.trim() || undefined)
+        : undefined;
+
+    const startedAt =
+      projection.firstEventTs && meta?.startedAt
+        ? Date.parse(projection.firstEventTs) < Date.parse(meta.startedAt)
+          ? projection.firstEventTs
+          : meta.startedAt
+        : (projection.firstEventTs ?? meta?.startedAt ?? new Date().toISOString());
+
     const summary: RunSummary = {
       runId,
       repoPath: meta?.repoPath ?? "",
       repoGitHead: meta?.repoGitHead,
       repoGitBranch: meta?.repoGitBranch,
       auditDir,
-      status: meta?.status ?? "completed",
-      startedAt: meta?.startedAt ?? firstEventTs ?? new Date().toISOString(),
-      updatedAt: meta?.updatedAt ?? lastEventTs ?? new Date().toISOString(),
+      status: resolvedStatus,
+      ...(resolvedError ? { error: resolvedError } : {}),
+      startedAt,
+      updatedAt: meta?.updatedAt ?? projection.lastEventTs ?? new Date().toISOString(),
       freshRound: Boolean(meta?.freshRound),
       sameFamilyWarning: Boolean(meta?.sameFamilyWarning),
       totalCostUsd: telemetry.totalCostUsd,
@@ -907,20 +861,10 @@ export class FlintRunner implements IFlintRunner {
       isLive: false,
     };
 
-    // Ensure Lead entry appears first if not already present
-    const agents = [...agentsMap.values()];
+    // Ensure Lead entry appears first with accurate cross-wave cumulative stats
+    const agents = projection.agents.map((a) => ({ ...a }));
     if (!agents.some((a) => a.agentId === "lead")) {
       const leadModel = meta?.config?.roles?.lead?.model;
-      const computedLeadCost =
-        leadCostUsd !== undefined ? leadCostUsd : Math.max(0, summary.totalCostUsd - childrenCostSum);
-      const computedLeadKnown =
-        leadPricingKnown !== undefined
-          ? leadPricingKnown
-          : computedLeadCost > 0
-            ? true
-            : leadTurns > 0
-              ? false
-              : undefined;
       agents.unshift({
         agentId: "lead",
         role: "lead",
@@ -932,17 +876,21 @@ export class FlintRunner implements IFlintRunner {
         model: leadModel?.model ?? "unknown",
         family: leadModel ? inferModelFamily(leadModel) : "unknown",
         createdAt: summary.startedAt,
-        startedAt: firstEventTs ?? summary.startedAt,
-        finishedAt: lastEventTs ?? summary.updatedAt,
-        costUsd: computedLeadCost,
-        pricingKnown: computedLeadKnown,
-        inputTokens: leadInputTokens,
-        outputTokens: leadOutputTokens,
-        cacheReadTokens: leadCacheReadTokens,
-        cacheWriteTokens: leadCacheWriteTokens,
+        startedAt: projection.firstEventTs ?? summary.startedAt,
+        finishedAt: projection.lastEventTs ?? summary.updatedAt,
+        ...(projection.lead.activeDurationSec > 0
+          ? { activeDurationSec: projection.lead.activeDurationSec }
+          : {}),
+        costUsd: projection.lead.costUsd,
+        pricingKnown: projection.lead.pricingKnown,
+        inputTokens: projection.lead.inputTokens,
+        outputTokens: projection.lead.outputTokens,
+        cacheReadTokens: projection.lead.cacheReadTokens,
+        cacheWriteTokens: projection.lead.cacheWriteTokens,
         contextUsageRatio: 0,
-        turns: leadTurns,
-        recentActions: leadActions,
+        turns: projection.lead.turns,
+        ...(resolvedError ? { error: resolvedError } : {}),
+        recentActions: projection.lead.recentActions,
       });
     }
 
@@ -955,7 +903,7 @@ export class FlintRunner implements IFlintRunner {
       claims,
       notes,
       reportMarkdown,
-      eventsCount: totalEvents,
+      eventsCount: projection.totalEvents,
     };
     this.inspectCache.set(auditDir, { fingerprint, detail });
     return detail;

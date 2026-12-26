@@ -765,7 +765,7 @@ export function LiveStream({
 
         <div className="relative min-w-0 min-h-0 flex-1">
           <div ref={scrollRef} onScroll={onScroll} className="h-full overflow-y-auto overflow-x-hidden px-5 py-4">
-            {agent.status === "cancelled" && agent.error ? (
+            {agent.role !== "lead" && agent.status === "cancelled" && agent.error ? (
               <div className="mb-3 rounded-lg border border-line bg-subtle px-3 py-2 text-[12px] leading-relaxed text-muted">
                 <span className="font-medium text-ink">主控已取消</span>
                 <span className="mx-1.5 text-faint">·</span>
@@ -773,7 +773,7 @@ export function LiveStream({
               </div>
             ) : null}
 
-            {agent.status === "failed" && agent.error ? (
+            {agent.role !== "lead" && agent.status === "failed" && agent.error ? (
               <div className="mb-3 rounded-lg border border-danger/25 bg-danger-tint px-3 py-2 text-[12px] leading-relaxed text-danger">
                 {scrubHostPaths(agent.error)}
               </div>

@@ -20,6 +20,7 @@ import type {
   IFlintRunner,
 } from "../core-interfaces.js";
 import type {
+  AgentTaskRecord,
   AuditConfig,
   FlintEvent,
   LeadWorkState,
@@ -27,6 +28,22 @@ import type {
 } from "../types.js";
 
 type RunnerRun = Awaited<ReturnType<IFlintRunner["startAudit"]>>;
+
+interface PriorWaveBaseline {
+  agents: AgentTaskRecord[];
+  lead?: {
+    startedAt?: string;
+    turns: number;
+    costUsd: number;
+    pricingKnown?: boolean;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheWriteTokens: number;
+    activeDurationSec: number;
+    recentActions: AgentTaskRecord["recentActions"];
+  };
+}
 
 interface LiveRunEntry {
   runId: string;
@@ -37,6 +54,7 @@ interface LiveRunEntry {
   config: Partial<AuditConfig>;
   startedAt: string;
   updatedAt: string;
+  priorBaseline?: PriorWaveBaseline;
   unsubscribe: () => void;
 }
 
@@ -78,7 +96,13 @@ export class RunManager {
 
   async getRunDetail(runId: string): Promise<RunDetail | null> {
     const live = this.liveRuns.get(runId);
-    if (live) return this.getLiveDetail(live);
+    if (live) {
+      if (!isActiveState(live.orchestrator.getLeadWorkState())) {
+        const persisted = await this.runner.inspectRunDir(live.auditDir).catch(() => null);
+        if (persisted) return persisted;
+      }
+      return this.getLiveDetail(live);
+    }
     const persisted = await this.findPersistedRun(runId);
     return persisted ? this.runner.inspectRunDir(persisted.auditDir) : null;
   }
@@ -203,10 +227,11 @@ export class RunManager {
       throw new RunManagerError("Run is already active; abort or wait for completion before resuming.", 409);
     }
     const auditDir = await this.requireAuditDir(runId);
+    const priorBaseline = await this.capturePriorBaseline(runId, auditDir);
     const run = opts
       ? await this.runner.resumeAudit(auditDir, opts)
       : await this.runner.resumeAudit(auditDir);
-    return this.registerRun(run);
+    return this.registerRun(run, undefined, priorBaseline);
   }
 
   async freshRoundRun(runId: string, overrides?: Partial<StartRunRequest>): Promise<StartRunResponse> {
@@ -216,8 +241,9 @@ export class RunManager {
       throw new RunManagerError("Run is already active; abort or wait for completion before starting a fresh round.", 409);
     }
     const auditDir = await this.requireAuditDir(runId);
+    const priorBaseline = await this.capturePriorBaseline(runId, auditDir);
     const run = await this.runner.startFreshRound(auditDir, overrides);
-    return this.registerRun(run, overrides);
+    return this.registerRun(run, overrides, priorBaseline);
   }
 
   async abortRun(runId: string, reason?: string): Promise<boolean> {
@@ -317,7 +343,118 @@ export class RunManager {
     }
   }
 
-  private async registerRun(run: RunnerRun, request?: Partial<StartRunRequest>): Promise<StartRunResponse> {
+  private async capturePriorBaseline(
+    runId: string,
+    auditDir: string,
+  ): Promise<PriorWaveBaseline | undefined> {
+    let detail = await this.runner.inspectRunDir(auditDir).catch(() => null);
+    if (!detail) {
+      const existingLive = this.liveRuns.get(runId);
+      if (existingLive) {
+        detail = await this.getLiveDetail(existingLive).catch(() => null);
+      }
+    }
+    if (!detail) return undefined;
+
+    const priorAgents = detail.agents
+      .filter((a) => a.agentId !== "lead")
+      .map((a) => ({ ...a, recentActions: [...(a.recentActions ?? [])] }));
+    const priorLead = detail.agents.find((a) => a.agentId === "lead");
+    const elapsedFallback = detail.telemetry.elapsedSec || detail.summary.elapsedSec || 0;
+    const priorLeadActiveSec =
+      typeof priorLead?.activeDurationSec === "number"
+        ? priorLead.activeDurationSec
+        : elapsedFallback;
+
+    return {
+      agents: priorAgents,
+      ...(priorLead
+        ? {
+            lead: {
+              startedAt: priorLead.startedAt ?? detail.summary.startedAt,
+              turns: priorLead.turns ?? 0,
+              costUsd: priorLead.costUsd ?? 0,
+              pricingKnown: priorLead.pricingKnown,
+              inputTokens: priorLead.inputTokens ?? 0,
+              outputTokens: priorLead.outputTokens ?? 0,
+              cacheReadTokens: priorLead.cacheReadTokens ?? 0,
+              cacheWriteTokens: priorLead.cacheWriteTokens ?? 0,
+              activeDurationSec: priorLeadActiveSec,
+              recentActions: [...(priorLead.recentActions ?? [])],
+            },
+          }
+        : {}),
+    };
+  }
+
+  private mergeAgentsWithBaseline(entry: LiveRunEntry): AgentTaskRecord[] {
+    const liveAgents = entry.orchestrator.getAgents();
+    const baseline = entry.priorBaseline;
+    if (!baseline) return liveAgents;
+
+    const subagentsById = new Map<string, AgentTaskRecord>();
+    for (const agent of baseline.agents) {
+      subagentsById.set(agent.agentId, {
+        ...agent,
+        recentActions: [...(agent.recentActions ?? [])],
+      });
+    }
+
+    let liveLead: AgentTaskRecord | undefined;
+    for (const agent of liveAgents) {
+      if (agent.agentId === "lead") {
+        liveLead = agent;
+      } else {
+        subagentsById.set(agent.agentId, {
+          ...agent,
+          recentActions: [...(agent.recentActions ?? [])],
+        });
+      }
+    }
+
+    const result: AgentTaskRecord[] = [];
+    if (liveLead) {
+      const priorLead = baseline.lead;
+      if (priorLead) {
+        const active = isActiveState(entry.orchestrator.getLeadWorkState());
+        const waveStart = liveLead.waveStartedAt ?? liveLead.startedAt;
+        const finishedWaveSec =
+          !active && waveStart && liveLead.finishedAt
+            ? Math.max(0, Math.floor((Date.parse(liveLead.finishedAt) - Date.parse(waveStart)) / 1000))
+            : 0;
+        const pricingKnown =
+          priorLead.pricingKnown === false || liveLead.pricingKnown === false
+            ? false
+            : (liveLead.pricingKnown ?? priorLead.pricingKnown);
+        result.push({
+          ...liveLead,
+          startedAt: priorLead.startedAt ?? liveLead.startedAt,
+          waveStartedAt: active ? waveStart : undefined,
+          activeDurationSec: active
+            ? priorLead.activeDurationSec
+            : priorLead.activeDurationSec + finishedWaveSec,
+          turns: priorLead.turns + (liveLead.turns ?? 0),
+          costUsd: priorLead.costUsd + (liveLead.costUsd ?? 0),
+          pricingKnown,
+          inputTokens: priorLead.inputTokens + (liveLead.inputTokens ?? 0),
+          outputTokens: priorLead.outputTokens + (liveLead.outputTokens ?? 0),
+          cacheReadTokens: priorLead.cacheReadTokens + (liveLead.cacheReadTokens ?? 0),
+          cacheWriteTokens: priorLead.cacheWriteTokens + (liveLead.cacheWriteTokens ?? 0),
+          recentActions: [...priorLead.recentActions, ...(liveLead.recentActions ?? [])].slice(-50),
+        });
+      } else {
+        result.push({ ...liveLead });
+      }
+    }
+    result.push(...subagentsById.values());
+    return result;
+  }
+
+  private async registerRun(
+    run: RunnerRun,
+    request?: Partial<StartRunRequest>,
+    priorBaseline?: PriorWaveBaseline,
+  ): Promise<StartRunResponse> {
     const previous = this.liveRuns.get(run.runId);
     previous?.unsubscribe();
 
@@ -338,8 +475,9 @@ export class RunManager {
         enableDynamicVerification: request?.enableDynamicVerification,
         freshRound: request?.freshRound,
       },
-      startedAt: now,
+      startedAt: priorBaseline?.lead?.startedAt ?? now,
       updatedAt: now,
+      priorBaseline,
       unsubscribe: () => undefined,
     };
 
@@ -361,22 +499,29 @@ export class RunManager {
     try {
       const meta = await run.blackboard.loadRunMeta();
       if (meta?.config) entry.config = { ...entry.config, ...meta.config };
-      if (meta?.startedAt) entry.startedAt = meta.startedAt;
+      if (meta?.startedAt && (!entry.startedAt || timestamp(meta.startedAt) < timestamp(entry.startedAt))) {
+        entry.startedAt = meta.startedAt;
+      }
       if (meta?.updatedAt) entry.updatedAt = meta.updatedAt;
     } catch {
       // Some lightweight runner implementations do not persist metadata eagerly.
     }
 
-    void run.done.then(
-      () => {
-        entry.updatedAt = new Date().toISOString();
-        this.queueRunsUpdated();
-      },
-      () => {
-        entry.updatedAt = new Date().toISOString();
-        this.queueRunsUpdated();
-      },
-    );
+    const finalize = async (): Promise<void> => {
+      entry.updatedAt = new Date().toISOString();
+      if (
+        this.liveRuns.get(run.runId) === entry &&
+        !isActiveState(entry.orchestrator.getLeadWorkState())
+      ) {
+        const persisted = await this.runner.inspectRunDir(entry.auditDir).catch(() => null);
+        if (persisted && this.liveRuns.get(run.runId) === entry) {
+          entry.unsubscribe();
+          this.liveRuns.delete(run.runId);
+        }
+      }
+      this.queueRunsUpdated();
+    };
+    void run.done.then(finalize, finalize);
     this.queueRunsUpdated();
     return {
       runId: run.runId,
@@ -397,6 +542,10 @@ export class RunManager {
     const telemetry = entry.orchestrator.getTelemetry();
     const status = entry.orchestrator.getLeadWorkState();
     const config = meta?.config ?? entry.config;
+    const liveError =
+      status === "failed" || status === "aborted"
+        ? (entry.orchestrator.getAgent("lead")?.error?.trim() || meta?.error?.trim() || undefined)
+        : undefined;
     return {
       runId: entry.runId,
       repoPath: meta?.repoPath ?? config.repoPath ?? "",
@@ -404,6 +553,7 @@ export class RunManager {
       repoGitHead: meta?.repoGitHead,
       auditDir: entry.auditDir,
       status,
+      ...(liveError ? { error: liveError } : {}),
       startedAt: meta?.startedAt ?? entry.startedAt,
       updatedAt: entry.updatedAt,
       freshRound: meta?.freshRound ?? config.freshRound ?? false,
@@ -442,7 +592,7 @@ export class RunManager {
       summary: this.buildLiveSummary(entry, meta),
       config: meta?.config ?? entry.config,
       telemetry: entry.orchestrator.getTelemetry(),
-      agents: entry.orchestrator.getAgents(),
+      agents: this.mergeAgentsWithBaseline(entry),
       facts,
       claims,
       notes,

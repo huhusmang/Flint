@@ -34,6 +34,13 @@ export interface TelemetryTrackerOptions {
   budgetUsd: number;
   wallClockMinutes: number;
   initialCostUsd?: number;
+  initialInputTokens?: number;
+  initialOutputTokens?: number;
+  initialCacheReadTokens?: number;
+  initialCacheWriteTokens?: number;
+  initialElapsedSec?: number;
+  initialHasUnpricedUsage?: boolean;
+  initialTouchedFiles?: readonly string[];
   startedAtMs?: number;
 }
 
@@ -68,6 +75,12 @@ export class TelemetryTracker implements ITelemetryTracker {
   private readonly wallClockSec: number;
   private readonly startedAtMs: number;
   private readonly initialCostUsd: number;
+  private readonly initialInputTokens: number;
+  private readonly initialOutputTokens: number;
+  private readonly initialCacheReadTokens: number;
+  private readonly initialCacheWriteTokens: number;
+  private readonly initialElapsedSec: number;
+  private readonly initialHasUnpricedUsage: boolean;
 
   private readonly rootDirNode: DirCoverageNode = {
     relDir: "",
@@ -88,9 +101,20 @@ export class TelemetryTracker implements ITelemetryTracker {
       : path.resolve(opts.repoPath);
     this.budgetUsd = Math.max(0, opts.budgetUsd);
     this.wallClockSec = Math.max(0, opts.wallClockMinutes * 60);
-    this.initialCostUsd = opts.initialCostUsd ?? 0;
+    this.initialCostUsd = Math.max(0, opts.initialCostUsd ?? 0);
+    this.initialInputTokens = Math.max(0, opts.initialInputTokens ?? 0);
+    this.initialOutputTokens = Math.max(0, opts.initialOutputTokens ?? 0);
+    this.initialCacheReadTokens = Math.max(0, opts.initialCacheReadTokens ?? 0);
+    this.initialCacheWriteTokens = Math.max(0, opts.initialCacheWriteTokens ?? 0);
+    this.initialElapsedSec = Math.max(0, Math.floor(opts.initialElapsedSec ?? 0));
+    this.initialHasUnpricedUsage = Boolean(opts.initialHasUnpricedUsage);
     this.startedAtMs = opts.startedAtMs ?? Date.now();
     this.scanRepoStructure();
+    if (opts.initialTouchedFiles && opts.initialTouchedFiles.length > 0) {
+      for (const rel of opts.initialTouchedFiles) {
+        this.recordRelativeTouched(rel);
+      }
+    }
   }
 
   private scanRepoStructure(): void {
@@ -161,6 +185,14 @@ export class TelemetryTracker implements ITelemetryTracker {
       // Allow recording synthetic paths in unit tests if scanned
     }
 
+    this.recordRelativeTouched(rel);
+  }
+
+  private recordRelativeTouched(rawRel: string): void {
+    const rel = rawRel.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!rel || rel.startsWith("..") || rel.includes("\0")) return;
+    if (this.touchedFiles.has(rel)) return;
+
     this.touchedFiles.add(rel);
 
     // Only increment tree counters for files in the scanned tree so touchedFiles <= totalFiles always holds.
@@ -175,6 +207,14 @@ export class TelemetryTracker implements ITelemetryTracker {
       next.touchedFiles += 1;
       cur = next;
     }
+  }
+
+  getTouchedFiles(): string[] {
+    return [...this.touchedFiles].sort();
+  }
+
+  getWaveElapsedSec(): number {
+    return Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000));
   }
 
   private collectUntouchedDirs(): string[] {
@@ -300,11 +340,11 @@ export class TelemetryTracker implements ITelemetryTracker {
     claims: ClaimRecord[];
     sameFamilyWarning: boolean;
   }): TelemetrySnapshot {
-    let totalInput = 0;
-    let totalOutput = 0;
-    let totalCacheRead = 0;
-    let totalCacheWrite = 0;
-    let hasUnpricedUsage = false;
+    let totalInput = this.initialInputTokens;
+    let totalOutput = this.initialOutputTokens;
+    let totalCacheRead = this.initialCacheReadTokens;
+    let totalCacheWrite = this.initialCacheWriteTokens;
+    let hasUnpricedUsage = this.initialHasUnpricedUsage;
     for (const u of this.perAgent.values()) {
       totalInput += u.inputTokens;
       totalOutput += u.outputTokens;
@@ -314,7 +354,7 @@ export class TelemetryTracker implements ITelemetryTracker {
     }
 
     const totalCostUsd = this.getTotalCostUsd();
-    const elapsedSec = Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000));
+    const elapsedSec = this.initialElapsedSec + this.getWaveElapsedSec();
     const cacheHitRate = totalInput + totalCacheRead > 0 ? totalCacheRead / (totalInput + totalCacheRead) : 0;
 
     const untouchedDirs = this.collectUntouchedDirs();

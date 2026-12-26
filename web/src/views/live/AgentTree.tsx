@@ -104,7 +104,10 @@ function AgentRow({
         </div>
 
         {agent.status === "failed" && agent.error ? (
-          <p className="mt-1 line-clamp-1 pl-[22px] text-[11px] text-danger">
+          <p
+            className="mt-1 line-clamp-1 pl-[22px] text-[11px] text-danger"
+            title={scrubHostPaths(agent.error)}
+          >
             {scrubHostPaths(agent.error)}
           </p>
         ) : null}

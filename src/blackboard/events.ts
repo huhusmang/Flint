@@ -314,6 +314,23 @@ export function buildAgentTrace(events: Iterable<FlintEvent>, agentId: string): 
           pushMilestone(ev.ts, "节点已取消", { detail: ev.reason, isError: true });
         }
         break;
+      case "run_resumed":
+        if (agentId === "lead") {
+          pushMilestone(ev.ts, "继续运行", {
+            detail: `沿用 ${ev.existingFacts} 条关键发现、${ev.existingClaims} 条候选漏洞`,
+          });
+        }
+        break;
+      case "run_failed":
+        if (agentId === "lead") {
+          pushMilestone(ev.ts, "审计失败", { detail: ev.error, isError: true });
+        }
+        break;
+      case "run_aborted":
+        if (agentId === "lead") {
+          pushMilestone(ev.ts, "审计中止", { detail: ev.reason });
+        }
+        break;
       default:
         break;
     }
@@ -328,6 +345,9 @@ export function readAgentTraceFromFile(file: string, agentId: string): AgentTrac
     `"authorId":"${agentId}"`,
     `"targetAgentId":"${agentId}"`,
   ];
+  if (agentId === "lead") {
+    needles.push(`"type":"run_failed"`, `"type":"run_aborted"`, `"type":"run_resumed"`);
+  }
   return buildAgentTrace(persistedEvents(file, { requireAnySubstrings: needles }), agentId);
 }
 

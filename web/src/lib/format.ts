@@ -148,7 +148,7 @@ export function agentTokenTotal(agent: AgentTokenFields): number {
 
 type AgentRuntimeFields = Pick<
   AgentTaskRecord,
-  "role" | "status" | "workState" | "startedAt" | "finishedAt"
+  "role" | "status" | "workState" | "startedAt" | "finishedAt" | "activeDurationSec" | "waveStartedAt"
 >;
 
 export function isAgentActive(agent: AgentRuntimeFields): boolean {
@@ -158,8 +158,18 @@ export function isAgentActive(agent: AgentRuntimeFields): boolean {
   return agent.status === "running";
 }
 
-/** Wall-clock seconds the node actually ran; `null` when it never started or the end is unknown. */
+/** Active seconds the node ran; prefers cumulative `activeDurationSec` across resumed waves. */
 export function agentRuntimeSeconds(agent: AgentRuntimeFields, nowMs: number): number | null {
+  if (typeof agent.activeDurationSec === "number" && Number.isFinite(agent.activeDurationSec)) {
+    const base = Math.max(0, agent.activeDurationSec);
+    if (isAgentActive(agent) && agent.waveStartedAt) {
+      const waveStart = Date.parse(agent.waveStartedAt);
+      if (!Number.isNaN(waveStart)) {
+        return base + Math.max(0, (nowMs - waveStart) / 1000);
+      }
+    }
+    return base;
+  }
   if (!agent.startedAt) return null;
   const start = Date.parse(agent.startedAt);
   if (Number.isNaN(start)) return null;

@@ -139,7 +139,6 @@ export interface AppState {
   backfilledSeq: number;
   streams: Record<string, StreamItem[]>;
   budgetWarning: BudgetWarning | null;
-  runError: string | null;
   inbox: InboxFilter;
   liveAgentId: string | null;
   liveCenterTab: LiveCenterTab;
@@ -178,8 +177,7 @@ type Action =
   | { type: "set_live_agent"; agentId: string | null; replace?: boolean }
   | { type: "set_live_tab"; tab: LiveCenterTab; replace?: boolean }
   | { type: "toast_push"; toast: Toast }
-  | { type: "toast_dismiss"; id: number }
-  | { type: "clear_run_error" };
+  | { type: "toast_dismiss"; id: number };
 
 const MAX_TIMELINE = 5000;
 const MAX_STREAM_ITEMS = 2000;
@@ -226,7 +224,6 @@ function createInitialState(): AppState {
     backfilledSeq: 0,
     streams: {},
     budgetWarning: null,
-    runError: null,
     inbox: {
       tab: initialRoute.inboxTab ?? "high",
       severity: initialRoute.inboxSeverity ?? "all",
@@ -392,14 +389,40 @@ function reduceDetailEvent(detail: RunDetail, event: FlintEvent): RunDetail {
           freshRound: event.freshRound,
           sameFamilyWarning: event.sameFamilyWarning,
           status: "working",
+          error: undefined,
           isLive: true,
           updatedAt: ts,
         },
+        agents: detail.agents.map((agent) =>
+          agent.role === "lead"
+            ? { ...agent, status: "running", workState: "working", error: undefined }
+            : agent,
+        ),
       };
     case "run_resumed":
       return {
         ...detail,
-        summary: { ...detail.summary, auditDir: event.auditDir, status: "working", isLive: true, updatedAt: ts },
+        summary: {
+          ...detail.summary,
+          auditDir: event.auditDir,
+          status: "working",
+          error: undefined,
+          isLive: true,
+          updatedAt: ts,
+        },
+        agents: detail.agents.map((agent) =>
+          agent.role === "lead"
+            ? {
+                ...agent,
+                status: "running",
+                workState: "working",
+                error: undefined,
+                finishedAt: undefined,
+                waveStartedAt: ts,
+                activeDurationSec: agent.activeDurationSec ?? detail.telemetry.elapsedSec ?? detail.summary.elapsedSec ?? 0,
+              }
+            : agent,
+        ),
       };
     case "run_completed":
       return {
@@ -407,15 +430,83 @@ function reduceDetailEvent(detail: RunDetail, event: FlintEvent): RunDetail {
         summary: {
           ...detail.summary,
           status: "completed",
+          error: undefined,
           isLive: false,
           totalCostUsd: event.totalCostUsd,
           updatedAt: ts,
         },
+        agents: detail.agents.map((agent) =>
+          agent.role === "lead"
+            ? {
+                ...agent,
+                status: "completed",
+                workState: "completed",
+                error: undefined,
+                finishedAt: ts,
+                waveStartedAt: undefined,
+                ...(typeof event.waveElapsedSec === "number" && typeof agent.activeDurationSec === "number"
+                  ? { activeDurationSec: agent.activeDurationSec + Math.max(0, event.waveElapsedSec) }
+                  : {}),
+              }
+            : agent,
+        ),
       };
-    case "run_failed":
-      return { ...detail, summary: { ...detail.summary, status: "failed", isLive: false, updatedAt: ts } };
-    case "run_aborted":
-      return { ...detail, summary: { ...detail.summary, status: "aborted", isLive: false, updatedAt: ts } };
+    case "run_failed": {
+      const cleaned = scrubHostPaths(event.error);
+      return {
+        ...detail,
+        summary: {
+          ...detail.summary,
+          status: "failed",
+          error: cleaned,
+          isLive: false,
+          updatedAt: ts,
+        },
+        agents: detail.agents.map((agent) =>
+          agent.role === "lead"
+            ? {
+                ...agent,
+                status: "failed",
+                workState: "failed",
+                error: cleaned,
+                finishedAt: ts,
+                waveStartedAt: undefined,
+                ...(typeof event.waveElapsedSec === "number" && typeof agent.activeDurationSec === "number"
+                  ? { activeDurationSec: agent.activeDurationSec + Math.max(0, event.waveElapsedSec) }
+                  : {}),
+              }
+            : agent,
+        ),
+      };
+    }
+    case "run_aborted": {
+      const cleaned = scrubHostPaths(event.reason);
+      return {
+        ...detail,
+        summary: {
+          ...detail.summary,
+          status: "aborted",
+          error: cleaned,
+          isLive: false,
+          updatedAt: ts,
+        },
+        agents: detail.agents.map((agent) =>
+          agent.role === "lead"
+            ? {
+                ...agent,
+                status: "cancelled",
+                workState: "aborted",
+                error: cleaned,
+                finishedAt: ts,
+                waveStartedAt: undefined,
+                ...(typeof event.waveElapsedSec === "number" && typeof agent.activeDurationSec === "number"
+                  ? { activeDurationSec: agent.activeDurationSec + Math.max(0, event.waveElapsedSec) }
+                  : {}),
+              }
+            : agent,
+        ),
+      };
+    }
     case "lead_state_changed":
       return {
         ...detail,
@@ -539,6 +630,11 @@ function reduceDetailEvent(detail: RunDetail, event: FlintEvent): RunDetail {
       };
     case "telemetry_updated": {
       const telemetry = mergeTelemetry(event.telemetry);
+      const totalTokens =
+        (telemetry.totalInputTokens ?? 0) +
+        (telemetry.totalOutputTokens ?? 0) +
+        (telemetry.totalCacheReadTokens ?? 0) +
+        (telemetry.totalCacheWriteTokens ?? 0);
       return {
         ...detail,
         telemetry,
@@ -546,6 +642,17 @@ function reduceDetailEvent(detail: RunDetail, event: FlintEvent): RunDetail {
           ...detail.summary,
           totalCostUsd: telemetry.totalCostUsd,
           budgetUsd: telemetry.budgetUsd,
+          ...(totalTokens > 0
+            ? {
+                totalTokens,
+                totalInputTokens: telemetry.totalInputTokens,
+                totalOutputTokens: telemetry.totalOutputTokens,
+                totalCacheReadTokens: telemetry.totalCacheReadTokens,
+                totalCacheWriteTokens: telemetry.totalCacheWriteTokens,
+              }
+            : {}),
+          ...(telemetry.elapsedSec > 0 ? { elapsedSec: telemetry.elapsedSec } : {}),
+          hasUnpricedUsage: telemetry.hasUnpricedUsage ?? detail.summary.hasUnpricedUsage,
           sameFamilyWarning: telemetry.sameFamilyWarning,
           updatedAt: ts,
         },
@@ -635,16 +742,9 @@ function applyEvent(state: AppState, event: FlintEvent): AppState {
       };
       break;
     case "run_failed":
-      extra.runError = scrubHostPaths(event.error);
-      extra.needsRefresh = true;
-      break;
     case "run_completed":
     case "run_aborted":
       extra.needsRefresh = true;
-      break;
-    case "run_started":
-    case "run_resumed":
-      extra.runError = null;
       break;
     default:
       break;
@@ -667,7 +767,6 @@ function applyRunSelection(state: AppState, runId: string | null): AppState {
     backfilledSeq: 0,
     streams: {},
     budgetWarning: null,
-    runError: null,
     liveAgentId: null,
     liveCenterTab: "map",
   };
@@ -844,8 +943,6 @@ function reducer(state: AppState, action: Action): AppState {
       return { ...state, toasts: [...state.toasts, action.toast].slice(-4) };
     case "toast_dismiss":
       return { ...state, toasts: state.toasts.filter((toast) => toast.id !== action.id) };
-    case "clear_run_error":
-      return { ...state, runError: null };
     default:
       return state;
   }
@@ -874,7 +971,6 @@ export interface AppActions {
   setLiveTab(tab: LiveCenterTab, options?: RouteNavOptions): void;
   notify(tone: ToastTone, title: string, description?: string): void;
   dismissToast(id: number): void;
-  clearRunError(): void;
 }
 
 interface AppContextValue {
@@ -1086,7 +1182,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setLiveTab: (tab, options) => dispatch({ type: "set_live_tab", tab, replace: options?.replace }),
       notify,
       dismissToast: (id) => dispatch({ type: "toast_dismiss", id }),
-      clearRunError: () => dispatch({ type: "clear_run_error" }),
     }),
     [notify],
   );

@@ -64,8 +64,14 @@ export interface AuditOrchestratorDeps {
   getSkillsForRole: (role: RoleName) => SkillInfo[];
   isResume?: boolean;
   resumeBrief?: string;
+  /** True when TelemetryTracker was seeded with prior-wave baselines so snapshots are already cumulative. */
+  cumulativeTelemetry?: boolean;
   promptRepoPath?: string;
   watchdog?: WatchdogConfig;
+  /** Debounce window (ms) for coalescing wake events steered into a running Lead. Default: 250ms. */
+  activeWakeDebounceMs?: number;
+  /** Max time (ms) to wait for cancelled children to finish cleanup when Lead fails. Default: 15000ms. */
+  failStopTimeoutMs?: number;
 }
 
 type WatchdogAlertReason = "failure_loop" | "tool_stall" | "idle_stall";
@@ -73,6 +79,12 @@ type WatchdogAlertReason = "failure_loop" | "tool_stall" | "idle_stall";
 interface WakeSignalItem {
   priority: "human" | "budget" | "watchdog" | "child";
   text: string;
+}
+
+interface LeadPendingSteer {
+  text: string;
+  isHuman: boolean;
+  priority: WakeSignalItem["priority"];
 }
 
 interface ActiveToolTrack {
@@ -253,7 +265,10 @@ export class AuditOrchestrator implements IAuditOrchestrator {
 
   private readonly wakeInbox: WakeSignalItem[] = [];
   private wakeResolver: (() => void) | null = null;
-  private leadPendingSteers: string[] = [];
+  private activeWakeFlushTimer: NodeJS.Timeout | null = null;
+  private readonly activeWakeDebounceMs: number;
+  private readonly failStopTimeoutMs: number;
+  private leadPendingSteers: LeadPendingSteer[] = [];
   private leadPendingInterruptPrompt: string | null = null;
   private globalBudgetSoftWarned = false;
   private globalBudgetHardHit = false;
@@ -269,12 +284,16 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   private indexChain: Promise<void> = Promise.resolve();
   private lastTelemetryEmitMs = 0;
   private lastTelemetryKey = "";
+  private lastSavedTouchedCount = 0;
+  private waveStartedAtMs = Date.now();
   private readonly watchdogCfg: Required<WatchdogConfig>;
 
   constructor(deps: AuditOrchestratorDeps) {
     this.deps = deps;
     this.runId = deps.config.runId;
     this.sameFamilyWarning = isSameFamilyAdversary(deps.config.roles);
+    this.activeWakeDebounceMs = Math.max(0, deps.activeWakeDebounceMs ?? 250);
+    this.failStopTimeoutMs = Math.max(100, deps.failStopTimeoutMs ?? 15_000);
     this.watchdogCfg = {
       checkIntervalMs: deps.watchdog?.checkIntervalMs ?? 15_000,
       idleStallMs: deps.watchdog?.idleStallMs ?? 4 * 60_000,
@@ -477,6 +496,51 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     this.deps.eventBus.emit({ type: "lead_state_changed", workState: next, reason });
   }
 
+  private clearActiveWakeTimer(): void {
+    if (this.activeWakeFlushTimer) {
+      clearTimeout(this.activeWakeFlushTimer);
+      this.activeWakeFlushTimer = null;
+    }
+  }
+
+  private scheduleActiveLeadWakeFlush(): void {
+    if (
+      this.activeWakeFlushTimer ||
+      this.aborted ||
+      this.leadPendingInterruptPrompt ||
+      this.leadWorkState !== "working" ||
+      !this.leadSession?.isStreaming()
+    ) {
+      return;
+    }
+    this.activeWakeFlushTimer = setTimeout(() => {
+      this.activeWakeFlushTimer = null;
+      void this.flushActiveLeadWake();
+    }, this.activeWakeDebounceMs);
+    this.activeWakeFlushTimer.unref();
+  }
+
+  private async flushActiveLeadWake(): Promise<void> {
+    if (
+      this.aborted ||
+      this.leadPendingInterruptPrompt ||
+      this.leadWorkState !== "working" ||
+      !this.leadSession?.isStreaming() ||
+      this.wakeInbox.length === 0
+    ) {
+      return;
+    }
+    const highestPriority = this.wakeInbox[0].priority;
+    const combined = this.drainWakeInbox();
+    const entry: LeadPendingSteer = { text: combined, isHuman: false, priority: highestPriority };
+    this.leadPendingSteers.push(entry);
+    try {
+      await this.leadSession.deliverPrompt(combined, "steer");
+    } catch {
+      // Leave in `leadPendingSteers` so turn-end recovery re-queues it safely without data loss.
+    }
+  }
+
   private pushWake(item: WakeSignalItem): void {
     const rank: Record<WakeSignalItem["priority"], number> = {
       human: 0,
@@ -496,6 +560,13 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       const fn = this.wakeResolver;
       this.wakeResolver = null;
       fn();
+    } else if (
+      !this.aborted &&
+      !this.leadPendingInterruptPrompt &&
+      this.leadWorkState === "working" &&
+      this.leadSession?.isStreaming()
+    ) {
+      this.scheduleActiveLeadWakeFlush();
     }
   }
 
@@ -532,6 +603,22 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       .join("\n");
   }
 
+  private async persistTouchedFilesIfChanged(force = false): Promise<void> {
+    if (!this.deps.blackboard.saveTouchedFiles || !this.deps.telemetry.getTouchedFiles) return;
+    const files = this.deps.telemetry.getTouchedFiles();
+    if (!force && files.length <= this.lastSavedTouchedCount) return;
+    if (files.length === 0 && this.lastSavedTouchedCount === 0) return;
+    this.lastSavedTouchedCount = files.length;
+    await this.deps.blackboard.saveTouchedFiles(files).catch(() => {});
+  }
+
+  private getWaveElapsedSec(): number {
+    if (typeof this.deps.telemetry.getWaveElapsedSec === "function") {
+      return this.deps.telemetry.getWaveElapsedSec();
+    }
+    return Math.max(0, Math.floor((Date.now() - this.waveStartedAtMs) / 1000));
+  }
+
   private emitTelemetry(force = false): TelemetrySnapshot {
     const snap = this.getTelemetry();
     this.checkGlobalBudget(snap);
@@ -562,6 +649,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     this.lastTelemetryEmitMs = now;
     this.lastTelemetryKey = key;
     this.deps.eventBus.emit({ type: "telemetry_updated", telemetry: snap });
+    if (snap.touchedFilesCount > this.lastSavedTouchedCount) {
+      void this.persistTouchedFilesIfChanged(false);
+    }
     return snap;
   }
 
@@ -1819,13 +1909,14 @@ export class AuditOrchestrator implements IAuditOrchestrator {
 
     // P0-9 FIX: On `interrupt`, save prompt cleanly for the orchestrator loop and abort active turn without racing!
     if (behavior === "interrupt") {
+      this.clearActiveWakeTimer();
       this.leadPendingInterruptPrompt = formattedHumanMsg;
       await this.leadSession.deliverPrompt(formattedHumanMsg, "interrupt");
       return { targetAgentId: "lead", behavior, delivered: "interrupted" };
     }
 
     if (behavior === "steer") {
-      this.leadPendingSteers.push(formattedHumanMsg);
+      this.leadPendingSteers.push({ text: formattedHumanMsg, isHuman: true, priority: "human" });
     }
     const mode = await this.leadSession.deliverPrompt(formattedHumanMsg, behavior);
     return {
@@ -1887,6 +1978,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     if (this.aborted) return;
     this.aborted = true;
     this.abortReason = reason;
+    this.clearActiveWakeTimer();
     await this.queue.cancelAll(reason);
     if (this.activeCoverageReviewSession) {
       await this.activeCoverageReviewSession.abort().catch(() => {});
@@ -1900,8 +1992,12 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   async start(initialPrompt?: string): Promise<{ summary: string; reportPath: string }> {
     await this.deps.blackboard.init();
     await this.refreshBoardCache();
+    this.waveStartedAtMs = Date.now();
+    this.leadRecord.waveStartedAt = new Date(this.waveStartedAtMs).toISOString();
 
-    // P1-7 + V1.3 FIX: Strip plaintext apiKeys and record current target git HEAD for cross-round drift checks!
+    // P1-7 + V1.3 + V1.7 FIX: Strip plaintext apiKeys, preserve original startedAt across resumes,
+    // clear any stale prior error, and record git HEAD!
+    const existingMeta = await this.deps.blackboard.loadRunMeta().catch(() => null);
     const revision = await readRepoRevision(this.deps.config.repoPath);
     await this.deps.blackboard.saveRunMeta({
       runId: this.runId,
@@ -1909,7 +2005,8 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       ...revision,
       auditDir: this.deps.config.auditDir,
       status: "working",
-      startedAt: new Date().toISOString(),
+      error: undefined,
+      startedAt: existingMeta?.startedAt ?? new Date().toISOString(),
       freshRound: this.deps.config.freshRound,
       sameFamilyWarning: this.sameFamilyWarning,
       budgetUsd: this.deps.config.budgetUsd,
@@ -1931,6 +2028,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         auditDir: this.deps.config.auditDir,
         existingFacts: this.cachedFactsCount,
         existingClaims: this.cachedClaims.length,
+        ...(this.deps.cumulativeTelemetry ? { cumulativeTelemetry: true } : {}),
       });
     } else {
       this.deps.eventBus.emit({
@@ -1939,6 +2037,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         auditDir: this.deps.config.auditDir,
         freshRound: this.deps.config.freshRound,
         sameFamilyWarning: this.sameFamilyWarning,
+        ...(this.deps.cumulativeTelemetry ? { cumulativeTelemetry: true } : {}),
       });
     }
 
@@ -2100,7 +2199,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     const unsubLead = this.leadSession.subscribe((ev) => {
       // P1-11 FIX: Clear Lead pending steers ONLY when Pi actually starts that user message!
       if (ev.type === "user_message_started" && this.leadPendingSteers.length > 0) {
-        this.leadPendingSteers = this.leadPendingSteers.filter((s) => !ev.text.includes(s));
+        this.leadPendingSteers = this.leadPendingSteers.filter((s) => !ev.text.includes(s.text));
       }
       this.handleSessionEvent(this.leadRecord, ev);
     });
@@ -2139,16 +2238,23 @@ export class AuditOrchestrator implements IAuditOrchestrator {
             finalSummary = turnSummary;
           }
         } catch (err) {
+          this.clearActiveWakeTimer();
           // P0-9 FIX: If aborted specifically by human `interrupt`, cleanly run the interrupt message next!
           if (this.leadPendingInterruptPrompt && !this.aborted) {
             nextPrompt = this.leadPendingInterruptPrompt;
             this.leadPendingInterruptPrompt = null;
+            // Preserve non-human wake items that were steered but unread before interrupt
+            const unreadWake = this.leadPendingSteers.filter((s) => !s.isHuman);
             this.leadPendingSteers.length = 0;
+            for (const item of unreadWake) {
+              this.wakeInbox.push({ priority: item.priority, text: item.text });
+            }
             continue;
           }
           if (this.aborted) break;
           throw err;
         }
+        this.clearActiveWakeTimer();
 
         if (leadWritten.length > 0) {
           const batch = leadWritten.splice(0);
@@ -2159,7 +2265,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         if (this.leadPendingInterruptPrompt && !this.aborted) {
           nextPrompt = this.leadPendingInterruptPrompt;
           this.leadPendingInterruptPrompt = null;
+          const unreadWake = this.leadPendingSteers.filter((s) => !s.isHuman);
           this.leadPendingSteers.length = 0;
+          for (const item of unreadWake) {
+            this.wakeInbox.push({ priority: item.priority, text: item.text });
+          }
           continue;
         }
 
@@ -2169,13 +2279,19 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           break;
         }
 
-        // P1-11 FIX: Re-deliver any unread steers via wake inbox so guidance is NEVER dropped!
+        // P1-11 FIX: Re-deliver any unread steers via wake inbox so guidance & active wakes are NEVER dropped!
         if (this.leadPendingSteers.length > 0) {
           const pending = this.leadPendingSteers.splice(0);
-          this.pushWake({
-            priority: "human",
-            text: `[Re-delivered Human Steer (unread before turn end)]\n${pending.join("\n\n")}`,
-          });
+          const humanPending = pending.filter((s) => s.isHuman).map((s) => s.text);
+          if (humanPending.length > 0) {
+            this.pushWake({
+              priority: "human",
+              text: `[Re-delivered Human Steer (unread before turn end)]\n${humanPending.join("\n\n")}`,
+            });
+          }
+          for (const wakeItem of pending.filter((s) => !s.isHuman)) {
+            this.pushWake({ priority: wakeItem.priority, text: wakeItem.text });
+          }
         }
 
         // Context compaction is delegated directly to Pi SDK's native auto-compaction engine
@@ -2265,14 +2381,28 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       });
       const reportPath = await this.deps.blackboard.writeReport(reportMarkdown);
 
+      const waveElapsedSec = this.getWaveElapsedSec();
       if (this.aborted) {
         this.leadRecord.finishedAt = new Date().toISOString();
         this.leadRecord.status = "cancelled";
+        this.leadRecord.error = this.abortReason;
         this.setLeadState("aborted", this.abortReason);
-        this.deps.eventBus.emit({ type: "run_aborted", reason: this.abortReason });
+        this.deps.eventBus.emit({
+          type: "run_aborted",
+          reason: this.abortReason,
+          totalCostUsd: finalTelemetry.totalCostUsd,
+          leadCostUsd: this.leadRecord.costUsd,
+          leadInputTokens: this.leadRecord.inputTokens,
+          leadOutputTokens: this.leadRecord.outputTokens,
+          leadCacheReadTokens: this.leadRecord.cacheReadTokens,
+          leadCacheWriteTokens: this.leadRecord.cacheWriteTokens,
+          leadPricingKnown: this.leadRecord.pricingKnown,
+          waveElapsedSec,
+        });
       } else {
         this.leadRecord.finishedAt = new Date().toISOString();
         this.leadRecord.status = "completed";
+        this.leadRecord.error = undefined;
         this.setLeadState("completed");
         this.leadRecord.summary = finalSummary;
         this.deps.eventBus.emit({
@@ -2286,6 +2416,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           leadCacheReadTokens: this.leadRecord.cacheReadTokens,
           leadCacheWriteTokens: this.leadRecord.cacheWriteTokens,
           leadPricingKnown: this.leadRecord.pricingKnown,
+          waveElapsedSec,
         });
       }
 
@@ -2294,14 +2425,17 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         (finalTelemetry.totalOutputTokens ?? 0) +
         (finalTelemetry.totalCacheReadTokens ?? 0) +
         (finalTelemetry.totalCacheWriteTokens ?? 0);
+      await this.persistTouchedFilesIfChanged(true);
       await this.deps.blackboard.saveRunMeta({
         status: this.leadWorkState,
+        error: this.aborted ? this.abortReason : undefined,
         totalCostUsd: finalTelemetry.totalCostUsd,
         totalTokens,
         totalInputTokens: finalTelemetry.totalInputTokens ?? 0,
         totalOutputTokens: finalTelemetry.totalOutputTokens ?? 0,
         totalCacheReadTokens: finalTelemetry.totalCacheReadTokens ?? 0,
         totalCacheWriteTokens: finalTelemetry.totalCacheWriteTokens ?? 0,
+        elapsedSec: finalTelemetry.elapsedSec,
         hasUnpricedUsage: finalTelemetry.hasUnpricedUsage,
         factsCount: facts.length,
         claimsCount: claims.length,
@@ -2315,27 +2449,76 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       return { summary: finalSummary, reportPath };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const failWaveElapsedSec = this.getWaveElapsedSec();
+      this.aborted = true;
+      this.clearActiveWakeTimer();
       this.setLeadState("failed", msg);
       this.leadRecord.error = msg;
-      this.deps.eventBus.emit({ type: "run_failed", error: msg });
-      const failSnap = this.getTelemetry();
+      this.deps.eventBus.emit({
+        type: "run_failed",
+        error: msg,
+        totalCostUsd: this.deps.telemetry.getTotalCostUsd(),
+        leadCostUsd: this.leadRecord.costUsd,
+        leadInputTokens: this.leadRecord.inputTokens,
+        leadOutputTokens: this.leadRecord.outputTokens,
+        leadCacheReadTokens: this.leadRecord.cacheReadTokens,
+        leadCacheWriteTokens: this.leadRecord.cacheWriteTokens,
+        leadPricingKnown: this.leadRecord.pricingKnown,
+        waveElapsedSec: failWaveElapsedSec,
+      });
+
+      // Stop all queued/running children cleanly BEFORE `finally` tears down `sandboxRuntime`,
+      // preventing orphaned verifiers from burning tokens/Docker resources after Lead has failed.
+      if (this.activeCoverageReviewSession) {
+        await this.activeCoverageReviewSession.abort().catch(() => {});
+      }
+      if (this.queue.hasUnsettledWork()) {
+        await this.queue.cancelAll(`Lead failed: ${msg}`).catch(() => {});
+        let settleTimer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            this.queue.waitAllSettled().catch(() => {}),
+            new Promise<void>((resolve) => {
+              settleTimer = setTimeout(resolve, this.failStopTimeoutMs);
+              settleTimer.unref();
+            }),
+          ]);
+        } finally {
+          if (settleTimer) clearTimeout(settleTimer);
+        }
+      }
+      await this.indexChain.catch(() => {});
+      await this.refreshBoardCache().catch(() => {});
+
+      const failSnap = this.emitTelemetry(true);
       const failTotalTokens =
         (failSnap.totalInputTokens ?? 0) +
         (failSnap.totalOutputTokens ?? 0) +
         (failSnap.totalCacheReadTokens ?? 0) +
         (failSnap.totalCacheWriteTokens ?? 0);
+      await this.persistTouchedFilesIfChanged(true);
       await this.deps.blackboard.saveRunMeta({
         status: "failed",
+        error: msg,
         totalCostUsd: failSnap.totalCostUsd,
         totalTokens: failTotalTokens,
         totalInputTokens: failSnap.totalInputTokens ?? 0,
         totalOutputTokens: failSnap.totalOutputTokens ?? 0,
         totalCacheReadTokens: failSnap.totalCacheReadTokens ?? 0,
         totalCacheWriteTokens: failSnap.totalCacheWriteTokens ?? 0,
+        elapsedSec: failSnap.elapsedSec,
         hasUnpricedUsage: failSnap.hasUnpricedUsage,
+        factsCount: this.cachedFactsCount,
+        claimsCount: this.cachedClaims.length,
+        confirmedCount: failSnap.verified.confirmed,
+        refutedCount: failSnap.verified.refuted,
+        envBlockedCount: failSnap.verified.envBlocked,
+        activeAgents: 0,
+        queuedAgents: 0,
       });
       throw err;
     } finally {
+      this.clearActiveWakeTimer();
       if (this.telemetryTimer) {
         clearInterval(this.telemetryTimer);
         this.telemetryTimer = null;

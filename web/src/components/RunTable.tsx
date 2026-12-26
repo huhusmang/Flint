@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { isRunLive } from "../lib/derive";
+import { scrubHostPaths } from "../lib/errors";
 import {
   formatDateTime,
   formatDuration,
@@ -84,6 +85,14 @@ export function RunTable({
                   <p className="mt-0.5 truncate font-mono text-[11.5px] text-faint" title={run.runId}>
                     {shortId(run.runId, 12)}
                   </p>
+                  {run.status === "failed" && run.error ? (
+                    <p
+                      className="mt-0.5 line-clamp-1 font-mono text-[11px] text-danger"
+                      title={scrubHostPaths(run.error)}
+                    >
+                      {scrubHostPaths(run.error)}
+                    </p>
+                  ) : null}
                 </td>
 
                 <td className="px-3 py-3">

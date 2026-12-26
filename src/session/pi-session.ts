@@ -12,6 +12,7 @@ import {
   createReadToolDefinition,
   createWriteToolDefinition,
   DefaultResourceLoader,
+  estimateTokens,
   ModelRegistry,
   SessionManager,
   SettingsManager,
@@ -529,7 +530,11 @@ export function createPiAgentSessionFactory(deps: {
           ...(Array.isArray(prep.messagesToSummarize) ? prep.messagesToSummarize : []),
           ...(prep.isSplitTurn && Array.isArray(prep.turnPrefixMessages) ? prep.turnPrefixMessages : []),
         ];
-        if (folded.length === 0) return;
+        if (folded.length === 0) {
+          // Nothing can actually be folded (all messages fall inside `keepRecentTokens`):
+          // cancel compaction cleanly instead of wasting a summarizer LLM call that frees 0 tokens.
+          return { cancel: true };
+        }
 
         const written = writeCompactionArchive({
           auditDir: opts.auditDir,
@@ -582,7 +587,11 @@ export function createPiAgentSessionFactory(deps: {
     };
 
     const settingsManager = SettingsManager.inMemory({
-      compaction: { enabled: true },
+      compaction: {
+        enabled: true,
+        reserveTokens: computePiSettingsReserveTokens(piModel.contextWindow, piModel.maxTokens),
+        keepRecentTokens: computeCompactionKeepRecentTokens(piModel.contextWindow),
+      },
       retry: { enabled: true, maxRetries: 4, baseDelayMs: 1500 },
       steeringMode: "all",
       followUpMode: "all",
@@ -623,6 +632,7 @@ export function createPiAgentSessionFactory(deps: {
     return new PiSessionAdapter(
       session,
       piModel,
+      settingsManager,
       opts.agentId,
       opts.role,
       opts.model,
@@ -641,6 +651,53 @@ export function createPiAgentSessionFactory(deps: {
 }
 
 const MAX_TRANSIENT_GENERATION_RETRIES = 3;
+const MID_LOOP_DEAD_END_COOLDOWN_MSGS = 6;
+
+/**
+ * Adaptive proactive compaction headroom (~15% headroom, min 16,384 tokens matching Pi's default,
+ * capped at 40% for small context windows) so both 128k and 1M+ models compact proactively
+ * around 85% before risking non-standard upstream overflow 400s.
+ */
+export function computeCompactionReserveTokens(contextWindow: number): number {
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0) return 16_384;
+  return Math.min(
+    Math.floor(contextWindow * 0.4),
+    Math.max(16_384, Math.floor(contextWindow * 0.15)),
+  );
+}
+
+/**
+ * Reserve tokens passed to Pi SDK's `SettingsManager.compaction.reserveTokens`.
+ * Pi uses `Math.floor(0.8 * reserveTokens)` directly as `maxTokens` for its summarization call
+ * without clamping to `model.maxTokens`, so this value MUST stay bounded by both Pi's safe
+ * 16,384 summary ceiling and `model.maxTokens` (while proactive ~85% triggering uses
+ * `computeCompactionReserveTokens`).
+ */
+export function computePiSettingsReserveTokens(contextWindow: number, modelMaxTokens?: number): number {
+  const triggerReserve = computeCompactionReserveTokens(contextWindow);
+  const maxSafeSummaryReserve =
+    modelMaxTokens && Number.isFinite(modelMaxTokens) && modelMaxTokens > 0
+      ? Math.min(16_384, Math.floor(modelMaxTokens))
+      : 16_384;
+  return Math.max(1_024, Math.min(triggerReserve, maxSafeSummaryReserve));
+}
+
+export function computeCompactionKeepRecentTokens(contextWindow: number): number {
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0) return 20_000;
+  return Math.min(20_000, Math.max(2_000, Math.floor(contextWindow * 0.25)));
+}
+
+function estimateMessagesTokens(messages: readonly any[]): number {
+  let total = 0;
+  for (const m of messages) {
+    try {
+      total += estimateTokens(m);
+    } catch {
+      // ignore non-standard synthetic messages
+    }
+  }
+  return total;
+}
 
 interface PiSessionCalibrationOptions {
   contextLimitKey: string;
@@ -657,12 +714,14 @@ class PiSessionAdapter implements AgentSession {
   private readonly builtinCost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
   private readonly session: PiAgentSessionImpl;
   private readonly piModel: Model<Api>;
+  private readonly settingsManager: SettingsManager;
   private readonly staticSandbox?: StaticSandboxRunner;
   private readonly tempAgentDir: string;
   private readonly calibration: PiSessionCalibrationOptions;
   private readonly listeners = new Set<(event: SessionStreamEvent) => void>();
   private readonly unsubPi: () => void;
   private disposed = false;
+  private externalAborted = false;
   private currentAssistantStreamText = "";
   private currentAssistantHadToolCall = false;
   private lastTerminalAssistantText = "";
@@ -670,6 +729,11 @@ class PiSessionAdapter implements AgentSession {
   private lastAssistantErrorMessage: string | undefined;
   private lastPromptTokens = 0;
   private compactedDuringPrompt = false;
+  private batchToolResultTokens = 0;
+  private midLoopCompactionRequested = false;
+  private midLoopDeadEndUntilMsgCount = 0;
+  private activeAgentEndPromise: Promise<void> | null = null;
+  private resolveActiveAgentEnd: (() => void) | null = null;
   private activeCompactionPromise: Promise<{ willRetry: boolean; succeeded: boolean }> | null = null;
   private resolveActiveCompaction: ((res: { willRetry: boolean; succeeded: boolean }) => void) | null = null;
   private activeRetryPromise: Promise<void> | null = null;
@@ -680,6 +744,7 @@ class PiSessionAdapter implements AgentSession {
   constructor(
     session: PiAgentSessionImpl,
     piModel: Model<Api>,
+    settingsManager: SettingsManager,
     agentId: string,
     role: AgentSession["role"],
     modelSpec: ModelSpec,
@@ -690,6 +755,7 @@ class PiSessionAdapter implements AgentSession {
   ) {
     this.session = session;
     this.piModel = piModel;
+    this.settingsManager = settingsManager;
     this.agentId = agentId;
     this.role = role;
     this.modelSpec = modelSpec;
@@ -698,9 +764,71 @@ class PiSessionAdapter implements AgentSession {
     this.tempAgentDir = tempAgentDir;
     this.calibration = calibration;
 
+    // Mid-loop safe compaction gate (inspired by oh-my-pi & pi-loop-compact):
+    // Pi SDK's native `_checkCompaction` runs ONLY on `agent_end`. Wrapping `agent.afterToolCall`
+    // lets us return `{ terminate: true }` cleanly at tool-batch boundaries when projected tokens
+    // cross the adaptive reserve threshold — zero wasted LLM calls, zero mid-flight abort races,
+    // full native `compact()` + lossless compaction archive, then seamless `agent.continue()`.
+    const originalAfterToolCall = this.session.agent.afterToolCall;
+    this.session.agent.afterToolCall = async (ctx, signal) => {
+      const baseResult = originalAfterToolCall
+        ? await originalAfterToolCall(ctx, signal)
+        : undefined;
+
+      if (this.disposed || this.externalAborted || this.midLoopCompactionRequested) {
+        return baseResult;
+      }
+
+      const effectiveResult = baseResult?.content ? baseResult : ctx.result;
+      const syntheticToolMsg = {
+        role: "toolResult",
+        toolCallId: ctx.toolCall.id,
+        toolName: ctx.toolCall.name,
+        content: effectiveResult.content,
+        details: effectiveResult.details,
+        isError: baseResult?.isError ?? ctx.isError,
+        timestamp: Date.now(),
+      };
+      try {
+        this.batchToolResultTokens += estimateTokens(syntheticToolMsg as any);
+      } catch {
+        // ignore estimation errors on synthetic shapes
+      }
+
+      const contextWindow = this.piModel.contextWindow ?? 0;
+      if (contextWindow <= 0) return baseResult;
+      const msgCount = ctx.context.messages.length;
+      if (msgCount < this.midLoopDeadEndUntilMsgCount) return baseResult;
+
+      const reserve = computeCompactionReserveTokens(contextWindow);
+      const keepRecent = computeCompactionKeepRecentTokens(contextWindow);
+      const messagesTokens = estimateMessagesTokens(ctx.context.messages) + this.batchToolResultTokens;
+      // Only pause mid-loop when there is actually more message history than `keepRecentTokens`
+      // (otherwise Pi's `findCutPoint` cannot fold anything and would be a dead-end).
+      if (messagesTokens <= keepRecent) return baseResult;
+
+      const baseTokens =
+        this.session.getContextUsage()?.tokens ?? estimateMessagesTokens(ctx.context.messages);
+      const projected = baseTokens + this.batchToolResultTokens;
+
+      if (projected > contextWindow - reserve) {
+        this.midLoopCompactionRequested = true;
+        return {
+          ...(baseResult ?? {}),
+          terminate: true,
+        };
+      }
+      return baseResult;
+    };
+
     this.unsubPi = session.subscribe((ev: any) => {
       // Track Pi's asynchronous auto-compaction lifecycle so `prompt()` never races ahead of overflow recovery
       if (ev.type === "agent_start") {
+        if (!this.activeAgentEndPromise) {
+          this.activeAgentEndPromise = new Promise<void>((resolve) => {
+            this.resolveActiveAgentEnd = resolve;
+          });
+        }
         for (const fn of this.agentStartListeners) {
           try {
             fn();
@@ -709,6 +837,12 @@ class PiSessionAdapter implements AgentSession {
           }
         }
         this.agentStartListeners.clear();
+      } else if (ev.type === "agent_end") {
+        if (this.resolveActiveAgentEnd) {
+          this.resolveActiveAgentEnd();
+          this.resolveActiveAgentEnd = null;
+          this.activeAgentEndPromise = null;
+        }
       } else if (ev.type === "compaction_start") {
         if (!this.activeCompactionPromise) {
           this.activeCompactionPromise = new Promise((resolve) => {
@@ -742,6 +876,12 @@ class PiSessionAdapter implements AgentSession {
       } else if (ev.type === "message_start" && ev.message?.role === "assistant") {
         this.currentAssistantStreamText = "";
         this.currentAssistantHadToolCall = false;
+        this.batchToolResultTokens = 0;
+        // If a queued steer kept the inner loop alive for one more LLM turn after a terminate request,
+        // clear the stale flag so the next tool batch can re-evaluate cleanly.
+        if (this.session.isStreaming) {
+          this.midLoopCompactionRequested = false;
+        }
       } else if (ev.type === "message_update" && ev.assistantMessageEvent) {
         const ame = ev.assistantMessageEvent;
         if (ame.type === "text_delta" && typeof ame.delta === "string") {
@@ -881,6 +1021,47 @@ class PiSessionAdapter implements AgentSession {
       baseDir: this.calibration.contextLimitsBaseDir,
     });
     this.piModel.contextWindow = resolved.contextWindow;
+    this.settingsManager.applyOverrides({
+      compaction: {
+        enabled: true,
+        reserveTokens: computePiSettingsReserveTokens(resolved.contextWindow, this.piModel.maxTokens),
+        keepRecentTokens: computeCompactionKeepRecentTokens(resolved.contextWindow),
+      },
+    });
+  }
+
+  private async maybeCompactProactivelyBeforePrompt(incomingMessage: string): Promise<void> {
+    if (this.disposed || this.externalAborted) return;
+    const contextWindow = this.piModel.contextWindow ?? 0;
+    if (contextWindow <= 0) return;
+    const msgs = this.session.messages;
+    if (msgs.length === 0 || msgs.length < this.midLoopDeadEndUntilMsgCount) return;
+
+    const reserve = computeCompactionReserveTokens(contextWindow);
+    const keepRecent = computeCompactionKeepRecentTokens(contextWindow);
+    const messagesTokens = estimateMessagesTokens(msgs);
+    if (messagesTokens <= keepRecent) return;
+
+    const baseTokens = this.session.getContextUsage()?.tokens ?? messagesTokens;
+    const incomingTokens = Math.ceil(incomingMessage.length / 4);
+    if (baseTokens + incomingTokens <= contextWindow - reserve) return;
+
+    try {
+      await this.session.compact();
+    } catch {
+      this.midLoopDeadEndUntilMsgCount =
+        this.session.messages.length + MID_LOOP_DEAD_END_COOLDOWN_MSGS;
+      return;
+    }
+
+    if (this.disposed || this.externalAborted) return;
+    const msgTokensAfter = estimateMessagesTokens(this.session.messages);
+    if (messagesTokens > 0 && msgTokensAfter >= messagesTokens * 0.9) {
+      this.midLoopDeadEndUntilMsgCount =
+        this.session.messages.length + MID_LOOP_DEAD_END_COOLDOWN_MSGS;
+    } else {
+      this.midLoopDeadEndUntilMsgCount = 0;
+    }
   }
 
   private dropTrailingErrorAssistant(): void {
@@ -941,11 +1122,30 @@ class PiSessionAdapter implements AgentSession {
     return this.session.isStreaming;
   }
 
+  private async waitForAgentEventDrain(): Promise<void> {
+    if (this.activeAgentEndPromise) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          this.activeAgentEndPromise,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 1000);
+            timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+
   async prompt(message: string): Promise<string> {
-    const beforeCount = this.session.messages.length;
+    let beforeCount = this.session.messages.length;
     const baseDelayMs = this.calibration.transientRetryBaseDelayMs ?? 1500;
     let transientAttempts = 0;
     let overflowCompacted = false;
+    this.externalAborted = false;
 
     const resetAttemptState = () => {
       this.currentAssistantStreamText = "";
@@ -954,12 +1154,72 @@ class PiSessionAdapter implements AgentSession {
       this.lastAssistantStopReason = undefined;
       this.lastAssistantErrorMessage = undefined;
       this.compactedDuringPrompt = false;
+      this.batchToolResultTokens = 0;
+      this.midLoopCompactionRequested = false;
     };
 
     resetAttemptState();
+    await this.maybeCompactProactivelyBeforePrompt(message);
+    if (this.disposed || this.externalAborted) throw new Error("aborted");
+    beforeCount = this.session.messages.length;
     await this.session.prompt(message, { expandPromptTemplates: false });
 
     while (!this.disposed) {
+      // Mid-loop safe compaction: tool batch terminated cleanly before issuing the next LLM call.
+      // Wait for `_agentEventQueue` to persist all toolResults into SessionManager, run native
+      // compaction (triggering lossless archive) if Pi did not already compact on `agent_end`,
+      // apply dead-end protection if little/no context was freed, then seamlessly `agent.continue()`.
+      if (this.midLoopCompactionRequested && !this.externalAborted) {
+        this.midLoopCompactionRequested = false;
+        await this.waitForAgentEventDrain();
+        if (this.disposed || this.externalAborted) throw new Error("aborted");
+
+        const msgTokensBefore = estimateMessagesTokens(this.session.messages);
+        let compacted = false;
+
+        if (this.activeCompactionPromise) {
+          const comp = await this.activeCompactionPromise;
+          compacted = comp.succeeded;
+          if (!compacted) {
+            this.midLoopDeadEndUntilMsgCount =
+              this.session.messages.length + MID_LOOP_DEAD_END_COOLDOWN_MSGS;
+          }
+        } else if (this.compactedDuringPrompt) {
+          compacted = true;
+        } else {
+          try {
+            await this.session.compact();
+            compacted = true;
+          } catch {
+            // Dead-end (e.g. "Compaction cancelled" / "Nothing to compact" when a single recent turn
+            // fills the window) or transient failure: enter cooldown and keep the agent moving.
+            this.midLoopDeadEndUntilMsgCount =
+              this.session.messages.length + MID_LOOP_DEAD_END_COOLDOWN_MSGS;
+          }
+        }
+
+        if (this.disposed || this.externalAborted) throw new Error("aborted");
+
+        if (compacted) {
+          // Compare apples-to-apples message token sizes before vs after compaction so large fixed
+          // system prompts never disguise a no-op compaction as a fake 90% reduction.
+          const msgTokensAfter = estimateMessagesTokens(this.session.messages);
+          if (msgTokensBefore > 0 && msgTokensAfter >= msgTokensBefore * 0.9) {
+            this.midLoopDeadEndUntilMsgCount =
+              this.session.messages.length + MID_LOOP_DEAD_END_COOLDOWN_MSGS;
+          } else {
+            this.midLoopDeadEndUntilMsgCount = 0;
+          }
+        }
+
+        if (this.canContinueInPlace()) {
+          beforeCount = this.session.messages.length;
+          resetAttemptState();
+          await this.session.agent.continue();
+          continue;
+        }
+      }
+
       // P0-8 + V1.2 FIX: Inspect both stream-frozen stopReason and newest assistant message in `recent`
       // so provider errors/aborts still propagate even if Pi sliced the failed message on `agent_end`.
       const recent = this.session.messages.slice(beforeCount);
@@ -993,16 +1253,19 @@ class PiSessionAdapter implements AgentSession {
           if (this.disposed) throw new Error("aborted");
           this.dropTrailingErrorAssistant();
           if (this.canContinueInPlace()) {
+            beforeCount = this.session.messages.length;
             resetAttemptState();
             await this.session.agent.continue();
             continue;
           }
         }
 
-        // Check if Pi's own asynchronous overflow auto-compaction kicked in on `agent_end`
+        // Check if Pi's own asynchronous auto-compaction kicked in on `agent_end`
         if (isContextWindowOverflowError(reason)) {
-          // Yield one tick so Pi's internal `_agentEventQueue` can emit `compaction_start`
-          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          // Wait for Pi's `_agentEventQueue` to drain `agent_end` so `activeCompactionPromise`
+          // or `compactedDuringPrompt` is reliably observed before deciding whether to compact.
+          await this.waitForAgentEventDrain();
+          let piCompactedWithoutRetry = false;
           if (this.activeCompactionPromise) {
             const comp = await this.activeCompactionPromise;
             if (comp.willRetry && !this.disposed) {
@@ -1029,6 +1292,23 @@ class PiSessionAdapter implements AgentSession {
               }
               continue;
             }
+            piCompactedWithoutRetry = comp.succeeded;
+          } else if (this.compactedDuringPrompt) {
+            piCompactedWithoutRetry = true;
+          }
+
+          // If Pi already compacted via threshold (`willRetry=false`) on a proxy overflow error
+          // whose phrasing missed Pi's English regex, drop the trailing error assistant and
+          // resume cleanly without double-compacting.
+          if (piCompactedWithoutRetry && !overflowCompacted && !this.disposed) {
+            overflowCompacted = true;
+            this.dropTrailingErrorAssistant();
+            if (this.canContinueInPlace()) {
+              beforeCount = this.session.messages.length;
+              resetAttemptState();
+              await this.session.agent.continue();
+              continue;
+            }
           }
         }
 
@@ -1051,6 +1331,7 @@ class PiSessionAdapter implements AgentSession {
           // error assistant entry — drop it again before resuming with `agent.continue()`.
           this.dropTrailingErrorAssistant();
           if (this.canContinueInPlace()) {
+            beforeCount = this.session.messages.length;
             resetAttemptState();
             await this.session.agent.continue();
             continue;
@@ -1084,6 +1365,7 @@ class PiSessionAdapter implements AgentSession {
     behavior: DeliveryBehavior,
   ): Promise<"steered" | "queued" | "interrupted" | "interrupted_unresponsive"> {
     if (behavior === "interrupt") {
+      this.externalAborted = true;
       this.retryAbortController?.abort();
       if (this.session.isStreaming) {
         let timer: NodeJS.Timeout | undefined;
@@ -1117,6 +1399,7 @@ class PiSessionAdapter implements AgentSession {
   }
 
   async abort(): Promise<void> {
+    this.externalAborted = true;
     this.retryAbortController?.abort();
     await this.session.abort();
   }
@@ -1135,7 +1418,14 @@ class PiSessionAdapter implements AgentSession {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.externalAborted = true;
     this.retryAbortController?.abort();
+    this.session.abortCompaction();
+    if (this.resolveActiveAgentEnd) {
+      this.resolveActiveAgentEnd();
+      this.resolveActiveAgentEnd = null;
+      this.activeAgentEndPromise = null;
+    }
     if (this.resolveActiveCompaction) {
       this.resolveActiveCompaction({ willRetry: false, succeeded: false });
       this.resolveActiveCompaction = null;

@@ -356,6 +356,7 @@ export interface RunSummary {
   repoGitBranch?: string;
   auditDir: string;
   status: LeadWorkState;
+  error?: string;
   startedAt: string;
   updatedAt: string;
   freshRound: boolean;

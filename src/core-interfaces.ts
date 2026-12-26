@@ -78,6 +78,8 @@ export interface IBlackboardStore {
   scanForResume(): Promise<ResumeScanResult>;
   saveRunMeta(meta: Partial<RunSummary> & { config?: Partial<AuditConfig> }): Promise<void>;
   loadRunMeta(): Promise<(Partial<RunSummary> & { config?: Partial<AuditConfig> }) | null>;
+  saveTouchedFiles?(relPaths: string[]): Promise<void>;
+  loadTouchedFiles?(): Promise<string[]>;
 }
 
 export interface ITelemetryTracker {
@@ -85,6 +87,8 @@ export interface ITelemetryTracker {
   recordUsage(agentId: string, usage: TokenUsageDelta): void;
   getTotalCostUsd(): number;
   getAgentCostUsd(agentId: string): number;
+  getWaveElapsedSec?(): number;
+  getTouchedFiles?(): string[];
   getLowCoverageDirs?(limit?: number): Array<{ dir: string; touched: number; total: number }>;
   getSnapshot(input: {
     activeAgents: number;

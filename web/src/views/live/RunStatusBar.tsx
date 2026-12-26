@@ -6,14 +6,13 @@ import { PageHeader } from "../../components/ui/PageHeader";
 import { PopoverMenu, PopoverPill, type PopoverGroup } from "../../components/ui/PopoverMenu";
 import {
   Button,
-  ErrorNotice,
   LeadStatePill,
   ProgressBar,
   cx,
 } from "../../components/ui/primitives";
 import { api } from "../../lib/api";
 import { isRunLive, ROLE_LABELS } from "../../lib/derive";
-import { errorMessage } from "../../lib/errors";
+import { errorMessage, scrubHostPaths } from "../../lib/errors";
 import {
   formatDuration,
   formatPercent,
@@ -69,6 +68,10 @@ export function RunStatusBar({
   const budgetWarningRole = budgetWarningAgent
     ? ROLE_LABELS[budgetWarningAgent.role]
     : "子代理";
+  const terminalReason =
+    summary.status === "failed" || summary.status === "aborted"
+      ? (summary.error ?? detail.agents.find((agent) => agent.role === "lead")?.error)?.trim() || null
+      : null;
 
   const abort = async () => {
     setAborting(true);
@@ -268,9 +271,27 @@ export function RunStatusBar({
         </div>
       ) : null}
 
-      {state.runError ? (
-        <div className="shrink-0 border-b border-line px-6 py-2">
-          <ErrorNotice message={state.runError} onRetry={actions.clearRunError} />
+      {terminalReason ? (
+        <div
+          role={summary.status === "failed" ? "alert" : "status"}
+          className={cx(
+            "flex shrink-0 items-baseline gap-2 border-b border-line px-6 py-2 text-[12px] leading-relaxed",
+            summary.status === "failed"
+              ? "bg-danger-tint text-danger"
+              : "bg-subtle text-muted",
+          )}
+        >
+          <span
+            className={cx(
+              "shrink-0 font-medium",
+              summary.status === "failed" ? "text-danger" : "text-ink",
+            )}
+          >
+            {summary.status === "failed" ? "失败原因" : "中止原因"}
+          </span>
+          <span className="min-w-0 break-words font-mono text-[11.5px]">
+            {scrubHostPaths(terminalReason)}
+          </span>
         </div>
       ) : null}
 
