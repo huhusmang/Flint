@@ -46,6 +46,7 @@ import {
   shortId,
 } from "../lib/format";
 import { latestProjectRuns, projectHasRun, projectSourceSummary, runProjectName } from "../lib/projectDisplay";
+import { buildRunPopoverGroups } from "../lib/runMenu";
 import { useApp } from "../lib/store";
 import { useNow } from "../lib/useNow";
 import { useProjects } from "../lib/useProjects";
@@ -293,20 +294,13 @@ export function OverviewView() {
   };
 
   const runGroups = useMemo<PopoverGroup[]>(
-    () => [
-      {
-        id: "runs",
-        items: runs.map((run) => ({
-          id: run.runId,
-          label: `${runProjectName(run, state.projects)} · ${shortId(run.runId, 8)}`,
-          description: formatRelative(run.startedAt),
-          hint: run.confirmedCount > 0 ? `${run.confirmedCount} 已确认` : undefined,
-          mono: true,
-          selected: run.runId === selectedRunId,
-          onSelect: () => setSelectedRunOverride(run.runId),
-        })),
-      },
-    ],
+    () =>
+      buildRunPopoverGroups({
+        runs,
+        projects: state.projects,
+        selectedRunId,
+        onSelect: (run) => setSelectedRunOverride(run.runId),
+      }),
     [runs, selectedRunId, state.projects],
   );
 
@@ -467,7 +461,7 @@ export function OverviewView() {
                       <PopoverMenu
                         label="切换运行"
                         groups={runGroups}
-                        width={280}
+                        width={360}
                         searchPlaceholder="搜索运行…"
                       >
                         {({ ref, open, toggle }) => (

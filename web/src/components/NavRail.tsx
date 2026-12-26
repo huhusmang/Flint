@@ -14,6 +14,7 @@ import {
   Users,
   type LucideIcon,
 } from "lucide-react";
+import { isRunLive } from "../lib/derive";
 import { latestProjectRuns } from "../lib/projectDisplay";
 import { VIEW_PATHS } from "../lib/router";
 import { useApp, type ViewId } from "../lib/store";
@@ -81,12 +82,14 @@ export function NavRail({
   const { theme, setTheme } = useTheme();
 
   const confirmedTotal = latestProjectRuns(state.runs, state.projects).reduce((total, run) => total + run.confirmedCount, 0);
+  const liveRunCount = state.runs.filter(isRunLive).length;
   const degraded = state.connection === "reconnecting" || state.connection === "closed";
 
   const renderItem = (item: NavItem) => {
     const Icon = item.icon;
     const active = state.view === item.id;
     const confirmed = item.id === "findings" && confirmedTotal > 0 ? confirmedTotal : null;
+    const liveCount = item.id === "live" && liveRunCount > 0 ? liveRunCount : null;
     return (
       <li key={item.id}>
         <a
@@ -98,18 +101,36 @@ export function NavRail({
             event.preventDefault();
             actions.navigate(item.id);
           }}
-          title={confirmed ? `漏洞：各项目最近一次已完成或进行中的运行，共 ${confirmed} 项已确认` : collapsed ? `${item.label}（${item.shortcut}）` : undefined}
+          title={
+            liveCount
+              ? `运行：当前有 ${liveCount} 项审计正在执行`
+              : confirmed
+                ? `漏洞：各项目最近一次已完成或进行中的运行，共 ${confirmed} 项已确认`
+                : collapsed
+                  ? `${item.label}（${item.shortcut}）`
+                  : undefined
+          }
           aria-current={active ? "page" : undefined}
           className={cx(
-            "flint-focus group flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-[13px]",
+            "flint-focus group relative flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-[13px]",
             "transition-[background-color,color] duration-150",
             collapsed && "justify-center px-0",
             active ? "bg-active font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
           )}
         >
           <Icon className={cx("size-4 shrink-0", active ? "text-ink" : "text-faint")} />
+          {collapsed && liveCount !== null ? (
+            <span className="pointer-events-none absolute top-1.5 right-1.5">
+              <LiveDot tone="info" />
+            </span>
+          ) : null}
           {collapsed ? null : <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>}
-          {collapsed ? null : confirmed !== null ? (
+          {collapsed ? null : liveCount !== null ? (
+            <Pill tone="info" className="font-mono tabular-nums">
+              <LiveDot tone="info" />
+              {liveCount}
+            </Pill>
+          ) : confirmed !== null ? (
             <Pill tone="ok" className="font-mono tabular-nums">
               {confirmed}
             </Pill>

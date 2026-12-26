@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { Search } from "lucide-react";
 import { shortId } from "../lib/format";
 import { runProjectName } from "../lib/projectDisplay";
+import { runStatusLabel } from "../lib/runMenu";
 import { useApp } from "../lib/store";
 import { NAV_SHORTCUTS } from "./NavRail";
 import { Kbd, cx } from "./ui/primitives";
@@ -48,8 +49,8 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
     const runs: CommandItem[] = state.runs.map((run) => ({
       id: `run:${run.runId}`,
       label: runProjectName(run, state.projects),
-      hint: shortId(run.runId, 8),
-      keywords: run.runId,
+      hint: `${runStatusLabel(run)} · ${shortId(run.runId, 8)}`,
+      keywords: `${run.runId} ${runStatusLabel(run)}`,
       group: "审计运行",
       run: () => actions.openRun(run.runId, "live"),
     }));

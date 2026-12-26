@@ -10,9 +10,9 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Search } from "lucide-react";
-import { cx } from "./primitives";
+import { LiveDot, cx } from "./primitives";
 
-export type PopoverDot = "ok" | "warn" | "danger" | "faint";
+export type PopoverDot = "ok" | "warn" | "danger" | "info" | "faint";
 
 export interface PopoverItem {
   id: string;
@@ -22,6 +22,7 @@ export interface PopoverItem {
   description?: string;
   icon?: ReactNode;
   dot?: PopoverDot;
+  dotPulse?: boolean;
   mono?: boolean;
   selected?: boolean;
   disabled?: boolean;
@@ -65,6 +66,7 @@ const DOT_TONE: Record<PopoverDot, string> = {
   ok: "bg-ok",
   warn: "bg-warn",
   danger: "bg-danger",
+  info: "bg-info",
   faint: "bg-faint",
 };
 
@@ -354,10 +356,14 @@ export function PopoverMenu({
                         >
                           {item.icon ? <span className="shrink-0 text-faint">{item.icon}</span> : null}
                           {item.dot ? (
-                            <span
-                              aria-hidden="true"
-                              className={cx("size-1.5 shrink-0 rounded-full", DOT_TONE[item.dot])}
-                            />
+                            item.dotPulse ? (
+                              <LiveDot tone={item.dot === "faint" ? "neutral" : item.dot} pulse />
+                            ) : (
+                              <span
+                                aria-hidden="true"
+                                className={cx("size-1.5 shrink-0 rounded-full", DOT_TONE[item.dot])}
+                              />
+                            )
                           ) : null}
                           <span className="min-w-0 flex-1">
                             <span

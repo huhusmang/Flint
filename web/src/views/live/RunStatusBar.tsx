@@ -17,13 +17,13 @@ import { errorMessage } from "../../lib/errors";
 import {
   formatDuration,
   formatPercent,
-  formatRelative,
   formatRunCost,
   formatTokens,
   formatUsd,
   shortId,
 } from "../../lib/format";
 import { runProjectName, runProjectSubtitle } from "../../lib/projectDisplay";
+import { buildRunPopoverGroups } from "../../lib/runMenu";
 import { useApp } from "../../lib/store";
 import type { RunDetail, RunSummary } from "../../types/contract";
 
@@ -86,20 +86,12 @@ export function RunStatusBar({
   const runs: RunSummary[] = state.runs.length > 0 ? state.runs : [summary];
   const currentProjectName = runProjectName(summary, state.projects);
   const currentProjectSub = runProjectSubtitle(summary, state.projects);
-  const runGroups: PopoverGroup[] = [
-    {
-      id: "runs",
-      items: runs.map((run) => ({
-        id: run.runId,
-        label: `${runProjectName(run, state.projects)} · ${shortId(run.runId, 8)}`,
-        description: formatRelative(run.startedAt),
-        hint: `${run.confirmedCount} 已确认`,
-        mono: true,
-        selected: run.runId === summary.runId,
-        onSelect: () => actions.selectRun(run.runId),
-      })),
-    },
-  ];
+  const runGroups: PopoverGroup[] = buildRunPopoverGroups({
+    runs,
+    projects: state.projects,
+    selectedRunId: summary.runId,
+    onSelect: (run) => actions.selectRun(run.runId),
+  });
 
   const openFindings = () => {
     actions.openRun(summary.runId, "findings");
@@ -112,7 +104,7 @@ export function RunStatusBar({
         title="运行"
         controls={
           <>
-            <PopoverMenu label="选择审计运行" groups={runGroups} width={300} searchPlaceholder="搜索运行…">
+            <PopoverMenu label="选择审计运行" groups={runGroups} width={360} searchPlaceholder="搜索运行…">
               {({ ref, open, toggle }) => (
                 <PopoverPill
                   triggerRef={ref}

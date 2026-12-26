@@ -28,6 +28,7 @@ import { errorMessage, isAbortError } from "../lib/errors";
 import { formatRelative, formatUsd, shortId } from "../lib/format";
 import { compactHostPaths } from "../lib/paths";
 import { findProjectForRun, projectHasRun, projectSourceSummary, runProjectName } from "../lib/projectDisplay";
+import { buildRunPopoverGroups } from "../lib/runMenu";
 import { useApp } from "../lib/store";
 import { clampThinkingLevel, resolveThinkingSupport, THINKING_LABELS } from "../lib/thinking";
 import { useConfig } from "../lib/useConfig";
@@ -436,31 +437,22 @@ export function ChatView() {
   );
 
   const runGroups = useMemo<PopoverGroup[]>(
-    () => [
-      {
-        id: "runs",
-        label: boundProject ? `${boundProject.name} 的运行` : "全部运行",
-        items: [
-          {
-            id: "none",
-            label: "不绑定运行",
-            selected: !runId,
-            onSelect: () => setRunId(""),
-          },
-          ...availableRuns.map((run) => ({
-            id: run.runId,
-            label: runProjectName(run, projects),
-            description: `${formatRelative(run.startedAt)} · ${shortId(run.runId, 8)}`,
-            hint: run.confirmedCount > 0 ? `${run.confirmedCount} 已确认` : undefined,
-            selected: run.runId === runId,
-            onSelect: () => {
-              setRunId(run.runId);
-              setProjectId(findProjectForRun(run, projects)?.id ?? "");
-            },
-          })),
-        ],
-      },
-    ],
+    () =>
+      buildRunPopoverGroups({
+        runs: availableRuns,
+        projects,
+        selectedRunId: runId,
+        flatGroupLabel: boundProject ? `${boundProject.name} 的运行` : "全部运行",
+        includeNone: {
+          label: "不绑定运行",
+          selected: !runId,
+          onSelect: () => setRunId(""),
+        },
+        onSelect: (run) => {
+          setRunId(run.runId);
+          setProjectId(findProjectForRun(run, projects)?.id ?? "");
+        },
+      }),
     [availableRuns, boundProject, projects, runId],
   );
 
@@ -700,7 +692,7 @@ export function ChatView() {
               )}
             </PopoverMenu>
 
-            <PopoverMenu label="绑定运行" groups={runGroups} align="start" side="top" width={300}>
+            <PopoverMenu label="绑定运行" groups={runGroups} align="start" side="top" width={360}>
               {({ ref, open, toggle }) => (
                 <button
                   ref={ref}

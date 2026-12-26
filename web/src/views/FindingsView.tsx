@@ -28,6 +28,7 @@ import {
   EmptyState,
   ErrorNotice,
   Input,
+  LeadStatePill,
   Pill,
   SeverityDot,
   SeverityPill,
@@ -60,6 +61,7 @@ import { errorMessage } from "../lib/errors";
 import { formatDateTime, formatRelative, shortId } from "../lib/format";
 import { compactHostPaths } from "../lib/paths";
 import { runProjectName } from "../lib/projectDisplay";
+import { buildRunPopoverGroups } from "../lib/runMenu";
 import { useApp } from "../lib/store";
 import { useBlackboardFile } from "../lib/useBlackboardFile";
 import { useMediaQuery } from "../lib/useMediaQuery";
@@ -873,20 +875,12 @@ export function FindingsView() {
   }, [actions, filtered, requested]);
 
   const runs = state.runs.length > 0 ? state.runs : detail ? [detail.summary] : [];
-  const runGroups: PopoverGroup[] = [
-    {
-      id: "runs",
-      items: runs.map((run) => ({
-        id: run.runId,
-        label: `${runProjectName(run, state.projects)} · ${shortId(run.runId, 8)}`,
-        description: formatRelative(run.startedAt),
-        hint: `${run.confirmedCount} 已确认`,
-        mono: true,
-        selected: run.runId === detail?.summary.runId,
-        onSelect: () => actions.selectRun(run.runId),
-      })),
-    },
-  ];
+  const runGroups: PopoverGroup[] = buildRunPopoverGroups({
+    runs,
+    projects: state.projects,
+    selectedRunId: detail?.summary.runId,
+    onSelect: (run) => actions.selectRun(run.runId),
+  });
 
   const severityGroups: PopoverGroup[] = [
     {
@@ -1002,22 +996,25 @@ export function FindingsView() {
         title="漏洞"
         controls={
           runs.length > 0 ? (
-            <PopoverMenu label="选择审计运行" groups={runGroups} width={300} searchPlaceholder="搜索运行…">
-              {({ ref, open, toggle }) => (
-                <PopoverPill
-                  triggerRef={ref}
-                  open={open}
-                  onToggle={toggle}
-                  label="选择审计运行"
-                  icon={<FolderGit className="size-3.5" />}
-                  mono
-                >
-                  {detail
-                    ? `${runProjectName(detail.summary, state.projects)} · ${shortId(detail.summary.runId, 8)}`
-                    : "选择运行"}
-                </PopoverPill>
-              )}
-            </PopoverMenu>
+            <>
+              <PopoverMenu label="选择审计运行" groups={runGroups} width={360} searchPlaceholder="搜索运行…">
+                {({ ref, open, toggle }) => (
+                  <PopoverPill
+                    triggerRef={ref}
+                    open={open}
+                    onToggle={toggle}
+                    label="选择审计运行"
+                    icon={<FolderGit className="size-3.5" />}
+                    mono
+                  >
+                    {detail
+                      ? `${runProjectName(detail.summary, state.projects)} · ${shortId(detail.summary.runId, 8)}`
+                      : "选择运行"}
+                  </PopoverPill>
+                )}
+              </PopoverMenu>
+              {detail ? <LeadStatePill state={detail.summary.status} /> : null}
+            </>
           ) : null
         }
         actions={

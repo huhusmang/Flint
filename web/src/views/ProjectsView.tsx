@@ -22,6 +22,7 @@ import {
   Field,
   Input,
   LeadStatePill,
+  LiveDot,
   Pill,
   Skeleton,
   SwitchControl,
@@ -33,6 +34,7 @@ import { isRunLive } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { formatDuration, formatRelative, formatRunCost, shortId } from "../lib/format";
 import { projectHasRun, projectSourceLabel, projectSourceSummary } from "../lib/projectDisplay";
+import { runStatusLabel, runStatusTone } from "../lib/runMenu";
 import { useApp } from "../lib/store";
 import { useProjects } from "../lib/useProjects";
 import type { ProjectBranchesResponse, ProjectRecord, RunSummary } from "../types/contract";
@@ -128,6 +130,19 @@ export function ProjectsView() {
       .filter((run) => projectHasRun(selected, run))
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   }, [state.runs, selected]);
+
+  const projectStatusMap = useMemo(() => {
+    const sortedRuns = [...state.runs].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    const map = new Map<string, { liveRuns: RunSummary[]; latestRun?: RunSummary }>();
+    for (const project of projects) {
+      const matched = sortedRuns.filter((run) => projectHasRun(project, run));
+      map.set(project.id, {
+        liveRuns: matched.filter(isRunLive),
+        latestRun: matched[0],
+      });
+    }
+    return map;
+  }, [projects, state.runs]);
 
   const branches = [...new Set(projectRuns.flatMap((run) => run.repoGitBranch ? [run.repoGitBranch] : []))];
   const branch = branches.length > 1 && branches.includes(historyBranch) ? historyBranch : "";
@@ -287,6 +302,18 @@ export function ProjectsView() {
               <ul>
                 {filtered.map((project) => {
                   const active = selected?.id === project.id;
+                  const status = projectStatusMap.get(project.id);
+                  const liveRuns = status?.liveRuns ?? [];
+                  const latestRun = status?.latestRun;
+                  const confirmedCount = latestRun ? latestRun.confirmedCount : (project.confirmedCount ?? 0);
+                  const displayRun = liveRuns[0] ?? latestRun;
+                  const displayStatus = displayRun ? runStatusTone(displayRun) : null;
+                  const displayLabel =
+                    liveRuns.length > 1
+                      ? `${liveRuns.length} 运行中`
+                      : displayRun
+                        ? runStatusLabel(displayRun)
+                        : null;
                   return (
                     <li key={project.id}>
                       <button
@@ -303,9 +330,9 @@ export function ProjectsView() {
                           <span className="min-w-0 truncate text-[13px] font-medium text-ink">
                             {project.name}
                           </span>
-                          {project.confirmedCount ? (
+                          {confirmedCount > 0 ? (
                             <Pill tone="ok" mono className="shrink-0">
-                              {project.confirmedCount} 已确认
+                              {confirmedCount} 已确认
                             </Pill>
                           ) : null}
                         </div>
@@ -332,9 +359,18 @@ export function ProjectsView() {
                             </span>
                           ) : null}
                         </div>
-                        <span className="text-[11.5px] text-faint">
-                          {project.lastRunAt ? `最近运行 ${formatRelative(project.lastRunAt)}` : "尚未运行"}
-                        </span>
+                        {displayRun && displayStatus && displayLabel ? (
+                          <span className="flex items-center gap-1.5 text-[11.5px] text-faint">
+                            <LiveDot tone={displayStatus.tone} pulse={displayStatus.dotPulse} />
+                            <span className={displayStatus.textClass}>{displayLabel}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{formatRelative(displayRun.startedAt)}</span>
+                          </span>
+                        ) : (
+                          <span className="text-[11.5px] text-faint">
+                            {project.lastRunAt ? `最近运行 ${formatRelative(project.lastRunAt)}` : "尚未运行"}
+                          </span>
+                        )}
                       </button>
                     </li>
                   );
