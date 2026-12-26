@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AuditEventBus } from "../src/blackboard/events.js";
-import { BlackboardStore } from "../src/blackboard/store.js";
+import { AuditEventBus, persistedEvents, readAgentTraceFromFile } from "../src/blackboard/events.js";
+import { BlackboardStore, parseVerificationReport } from "../src/blackboard/store.js";
 import { buildAuditConfig, createDefaultSavedConfig } from "../src/config.js";
+import { buildRoleSystemPrompt } from "../src/roles/contracts.js";
 import {
   buildSafePrepareProxyExports,
   DockerVerifierRuntime,
@@ -577,5 +578,274 @@ describe("Flint V1.8 Verifier Sandbox Parity, Single-Flight Provisioning & Claim
 
     // After cancelling ver-1, respawning verifier on C-004 succeeded cleanly!
     expect(results.afterCancelRespawn).toContain("Spawned ver-2");
+  });
+
+  it("5. Claims index includes relPath, .v2 resubmission never resurrects v1 slug on restart, replay-downgraded verification.md/verdict.md stay consistent, and prompts document .v2", async () => {
+    const eventBus = new AuditEventBus(auditDir, "v18-board-consistency");
+    const store = new BlackboardStore(auditDir, eventBus);
+    await store.init();
+
+    // 1. External slug-named v1 claim -> indexed as C-001 with relPath in title index
+    const v1Rel = "claims/C-auth-bypass.md";
+    await fs.writeFile(
+      path.join(auditDir, v1Rel),
+      "# [SEVERITY: high] Auth bypass in admin API\n`src/auth.ts:42`\n",
+      "utf8",
+    );
+    const c1 = await store.indexExternalClaimWrite(v1Rel, "inv-1", "openai");
+    expect(c1.id).toBe("C-001");
+    expect(c1.version).toBe(1);
+    expect(await store.getClaimsTitleIndex()).toContain("(claims/C-auth-bypass.md)");
+
+    // 2. Resubmit via C-001.v2.md with noisy lowercase RESUBMIT_OF -> upgrades C-001 to v2 cleanly
+    const v2Rel = "claims/C-001.v2.md";
+    await fs.writeFile(
+      path.join(auditDir, v2Rel),
+      "RESUBMIT_OF: c-001 (corrected anchors)\n# [SEVERITY: high] Auth bypass in admin API (v2)\n`src/auth.ts:55`\n",
+      "utf8",
+    );
+    const c1v2 = await store.indexExternalClaimWrite(v2Rel, "inv-2", "openai");
+    expect(c1v2.id).toBe("C-001");
+    expect(c1v2.version).toBe(2);
+    expect(c1v2.relPath).toBe(v2Rel);
+    expect(c1v2.previousRelPaths).toEqual([v1Rel]);
+
+    // 3. Re-instantiate BlackboardStore (reconcileClaims on resume/restart) — v1 slug must NOT resurrect as C-002!
+    const reopened = new BlackboardStore(auditDir, eventBus);
+    await reopened.init();
+    const claimsAfterRestart = await reopened.listClaims(false);
+    expect(claimsAfterRestart).toHaveLength(1);
+    expect(claimsAfterRestart[0].id).toBe("C-001");
+    expect(claimsAfterRestart[0].version).toBe(2);
+    expect(await reopened.getClaimsTitleIndex()).toContain("(claims/C-001.v2.md)");
+
+    // 4. Replay-downgraded verification reconciles both verification.md AND pre-existing verifier verdict.md
+    const rawConf = [
+      "VERDICT: CONFIRMED",
+      "TIER: L1",
+      "POC_PATH: verified/C-001/poc.py",
+      "POC_COMMAND: python3 /audit/verified/C-001/poc.py",
+      "SUMMARY: Verifier thought it passed.",
+      "",
+      "Original verifier evidence line.",
+    ].join("\n");
+    const verdictDir = path.join(auditDir, "verified", "C-001");
+    await fs.mkdir(verdictDir, { recursive: true });
+    await fs.writeFile(path.join(verdictDir, "verdict.md"), rawConf, "utf8");
+
+    await reopened.recordVerificationResult({
+      claimId: "C-001",
+      verdict: "ENV_BLOCKED",
+      agentId: "ver-1",
+      model: "test-model",
+      tier: "L1",
+      pocPath: "verified/C-001/poc.py",
+      pocCommand: "python3 /audit/verified/C-001/poc.py",
+      replayPassed: false,
+      replayExitCode: 2,
+      replayLogPath: "verified/C-001/replay.log",
+      summary: "Deterministic Replay FAILED (exit=2).",
+      reportMarkdown: rawConf,
+    });
+
+    const verificationMd = await fs.readFile(path.join(verdictDir, "verification.md"), "utf8");
+    const verdictAliasMd = await fs.readFile(path.join(verdictDir, "verdict.md"), "utf8");
+    expect(parseVerificationReport(verificationMd).verdict).toBe("ENV_BLOCKED");
+    expect(verificationMd).toContain("REPLAY_GATE: FAILED (exit=2)");
+    expect(verificationMd).toContain("Original verifier evidence line.");
+    expect(parseVerificationReport(verdictAliasMd).verdict).toBe("ENV_BLOCKED");
+    expect(verdictAliasMd).toContain("Original verifier evidence line.");
+
+    // Idempotent on repeat call: verdict.md does not accumulate duplicate headers
+    await reopened.recordVerificationResult({
+      claimId: "C-001",
+      verdict: "ENV_BLOCKED",
+      agentId: "ver-1",
+      model: "test-model",
+      tier: "L1",
+      replayPassed: false,
+      replayExitCode: 2,
+      replayLogPath: "verified/C-001/replay.log",
+      summary: "Deterministic Replay FAILED (exit=2).",
+      reportMarkdown: rawConf,
+    });
+    const verdictAliasAfterRepeat = await fs.readFile(path.join(verdictDir, "verdict.md"), "utf8");
+    expect(verdictAliasAfterRepeat.match(/Flint Engine Authoritative Verdict/g)?.length).toBe(1);
+
+    // 5. Role contracts clearly document .v2 resubmission & Current Claims Index discipline
+    const invPrompt = buildRoleSystemPrompt({
+      role: "investigator",
+      repoPath: "/repo",
+      auditDir: "/audit",
+      agentId: "inv-1",
+    });
+    const leadPrompt = buildRoleSystemPrompt({
+      role: "lead",
+      repoPath: "/repo",
+      auditDir: "/audit",
+      agentId: "lead",
+    });
+    expect(invPrompt).toContain("RESUBMIT_OF: C-xxx");
+    expect(invPrompt).toContain("C-xxx.v2.md");
+    expect(leadPrompt).toContain("Current Claims Index");
+  });
+
+  it("6. Every Lead wake carries deduplicated Current Claims Index (with relPath & duplicate->C-xxx) and Fresh-Eyes emits coverage_review into events & Lead trace", async () => {
+    const config = makeTestConfig(repoDir, auditDir, "v18-wake-and-coverage");
+    const eventBus = new AuditEventBus(auditDir, config.runId);
+    const store = new BlackboardStore(auditDir, eventBus);
+    await store.init();
+    const telemetry = new TelemetryTracker({
+      repoPath: repoDir,
+      budgetUsd: 0,
+      wallClockMinutes: 0,
+    });
+
+    // Seed two claims with one merged duplicate so board index shows both relPath and duplicate->C-001
+    const c1 = await store.submitClaim({
+      authorId: "inv-0",
+      title: "Canonical auth bypass",
+      severity: "high",
+      content: "# [SEVERITY: high] Canonical auth bypass\n`src/app.ts:1`\n",
+    });
+    const c2 = await store.submitClaim({
+      authorId: "inv-0",
+      title: "Duplicate auth bypass",
+      severity: "high",
+      content: "# [SEVERITY: high] Duplicate auth bypass\n`src/app.ts:1`\n",
+    });
+    await store.markClaimDuplicate({
+      claimId: c2.id,
+      duplicateOf: c1.id,
+      reason: "Same root cause",
+    });
+
+    const leadPrompts: string[] = [];
+    const leadTools = new Map<string, (p: any) => Promise<any>>();
+    let leadTurn = 0;
+
+    const sessionFactory: AgentSessionFactory = async (opts) => {
+      const listeners = new Set<(ev: SessionStreamEvent) => void>();
+      if (opts.role === "lead") {
+        for (const t of opts.customTools) {
+          leadTools.set(t.name, (p) => t.execute("call", p, new AbortController().signal));
+        }
+        return {
+          agentId: "lead",
+          role: "lead",
+          modelSpec: opts.model,
+          isStreaming: () => false,
+          subscribe: (l) => {
+            listeners.add(l);
+            return () => listeners.delete(l);
+          },
+          async prompt(message: string) {
+            leadTurn += 1;
+            leadPrompts.push(message);
+            if (leadTurn === 1) {
+              // Spawn an investigator (no new claim written) and an adversary on C-001:
+              // 1) non-claim-writing wakes must STILL carry Current Claims Index once;
+              // 2) completing an investigator enables the one-time Fresh-Eyes Coverage Review before wrap-up.
+              await leadTools.get("spawn_agent")!({
+                role: "investigator",
+                title: "Inspect auth handlers",
+                brief: "Inspect auth handlers",
+              });
+              await leadTools.get("spawn_agent")!({
+                role: "adversary",
+                title: "Vet C-001",
+                brief: "Check C-001",
+                claimId: c1.id,
+              });
+              return "Dispatched investigator and adversary.";
+            }
+            return "Audit finalized cleanly.";
+          },
+          deliverPrompt: async () => "queued" as const,
+          abort: async () => {},
+          compact: async () => {},
+          dispose: async () => {},
+        };
+      }
+
+      if (opts.agentId === "coverage-review") {
+        return {
+          agentId: "coverage-review",
+          role: "adversary",
+          modelSpec: opts.model,
+          isStreaming: () => false,
+          subscribe: (l) => {
+            listeners.add(l);
+            return () => listeners.delete(l);
+          },
+          async prompt() {
+            return "1. Check sibling webhook handlers in src/webhooks/ for missing HMAC verification.";
+          },
+          deliverPrompt: async () => "queued" as const,
+          abort: async () => {},
+          compact: async () => {},
+          dispose: async () => {},
+        };
+      }
+
+      // Investigator or Adversary on C-001
+      return {
+        agentId: opts.agentId,
+        role: opts.role,
+        modelSpec: opts.model,
+        isStreaming: () => false,
+        subscribe: (l) => {
+          listeners.add(l);
+          return () => listeners.delete(l);
+        },
+        async prompt() {
+          if (opts.role === "investigator") {
+            return "Reviewed auth handlers; no additional claims beyond C-001.";
+          }
+          return "VERDICT: PASS\nCOUNTER_ANCHORS: none\nSUMMARY: Verified reachable.\n";
+        },
+        deliverPrompt: async () => "queued" as const,
+        abort: async () => {},
+        compact: async () => {},
+        dispose: async () => {},
+      };
+    };
+
+    const orchestrator = new AuditOrchestrator({
+      config,
+      blackboard: store,
+      eventBus,
+      telemetry,
+      sessionFactory,
+      buildSystemPrompt: () => "system",
+      getSkillsForRole: () => [],
+    });
+
+    await orchestrator.start();
+
+    // 1. Adversary completion wake carries full board Current Claims Index once (with relPath & duplicate->C-001)
+    const advWake = leadPrompts.find((p) => p.includes("[Child Completed] adv-"));
+    expect(advWake).toBeDefined();
+    expect(advWake!.match(/Current Claims Index:/g)?.length).toBe(1);
+    expect(advWake).toContain("C-001 (v1) [high|passed] (claims/C-001.md)");
+    expect(advWake).toContain("C-002 (v1) [high|duplicate->C-001] (claims/C-002.md)");
+
+    // 2. Fresh-Eyes Coverage Review emitted structured `coverage_review` event and appears in persisted Lead trace
+    const coverageEvents = [...persistedEvents(eventBus.eventsFilePath)].filter(
+      (e) => e.type === "coverage_review",
+    );
+    expect(coverageEvents).toHaveLength(1);
+    expect(coverageEvents[0]).toMatchObject({
+      type: "coverage_review",
+      hasGaps: true,
+      opinion: expect.stringContaining("sibling webhook handlers"),
+    });
+
+    const leadTrace = readAgentTraceFromFile(eventBus.eventsFilePath, "lead");
+    const coverageMilestone = leadTrace.find(
+      (item) => item.kind === "milestone" && item.title.includes("独立盲区复审"),
+    );
+    expect(coverageMilestone).toBeDefined();
+    expect(coverageMilestone?.detail).toContain("sibling webhook handlers");
   });
 });

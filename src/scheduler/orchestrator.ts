@@ -374,9 +374,6 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         if (child && child.artifactsWritten.length > 0) {
           wakeLines.push(`Artifacts written: ${child.artifactsWritten.join(", ")}`);
         }
-        if (child?.wroteClaim && this.cachedClaims.length > 0) {
-          wakeLines.push(`Current Claims Index:\n${this.formatCachedClaimsIndex()}`);
-        }
         this.pushWake({
           priority: "child",
           text: wakeLines.join("\n"),
@@ -600,7 +597,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   private formatCachedClaimsIndex(): string {
     if (this.cachedClaims.length === 0) return "(no claims submitted yet)";
     return this.cachedClaims
-      .map((c) => `- ${c.id} (v${c.version}) [${c.severity}] (${c.status}): ${c.title} — ${c.relPath}`)
+      .map((c) => {
+        const statusLabel =
+          c.status === "duplicate" && c.duplicateOf ? `duplicate->${c.duplicateOf}` : c.status;
+        return `- ${c.id} (v${c.version}) [${c.severity}|${statusLabel}] (${c.relPath}) ${c.title}`;
+      })
       .join("\n");
   }
 
@@ -2733,6 +2734,14 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       });
       const opinion = (await reviewSession.prompt(promptLines.join("\n"))).trim();
       if (!opinion || this.aborted) return null;
+      const hasGaps = !/^[#*`\s>-]*NO_MATERIAL_GAPS\b/i.test(opinion);
+      this.deps.eventBus.emit({
+        type: "coverage_review",
+        model: advModel.model,
+        family: advFamily,
+        hasGaps,
+        opinion,
+      });
       return { model: advModel.model, family: advFamily, opinion };
     } catch {
       // Advisory only: never fail or block audit finalization if fresh-eyes review errors.
@@ -2831,10 +2840,15 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     const items = this.wakeInbox.splice(0);
     const snap = this.getTelemetry();
     const activeSummary = this.formatActiveChildrenHealthSummary();
+    const claimsBoard =
+      this.cachedClaims.length > 0
+        ? `Current Claims Index:\n${this.formatCachedClaimsIndex()}`
+        : "";
     return [
       `## Reactive Wakeup (${items.length} event${items.length > 1 ? "s" : ""})`,
       ...items.map((it) => it.text),
       ...(activeSummary ? [activeSummary] : []),
+      ...(claimsBoard ? [claimsBoard] : []),
       ``,
       snap.formatted,
       ``,

@@ -321,6 +321,15 @@ export function buildAgentTrace(events: Iterable<FlintEvent>, agentId: string): 
           });
         }
         break;
+      case "coverage_review":
+        if (agentId === "lead") {
+          pushMilestone(
+            ev.ts,
+            ev.hasGaps ? "独立盲区复审 · 发现潜在盲区" : "独立盲区复审 · 覆盖充分",
+            { detail: `[${ev.model}] ${ev.opinion}` },
+          );
+        }
+        break;
       case "run_failed":
         if (agentId === "lead") {
           pushMilestone(ev.ts, "审计失败", { detail: ev.error, isError: true });
@@ -346,7 +355,14 @@ export function readAgentTraceFromFile(file: string, agentId: string): AgentTrac
     `"targetAgentId":"${agentId}"`,
   ];
   if (agentId === "lead") {
-    needles.push(`"type":"run_failed"`, `"type":"run_aborted"`, `"type":"run_resumed"`);
+    needles.push(
+      `"type":"run_failed"`,
+      `"type":"run_aborted"`,
+      `"type":"run_resumed"`,
+      `"type":"coverage_review"`,
+      `"type":"claim_duplicated"`,
+      `"type":"fact_superseded"`,
+    );
   }
   return buildAgentTrace(persistedEvents(file, { requireAnySubstrings: needles }), agentId);
 }

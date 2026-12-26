@@ -84,15 +84,62 @@ export function parseClaimMarkdown(content: string, filename = "claim.md") {
     field(content, "severity")?.toLowerCase() ??
     title.match(/\[(?:SEVERITY:\s*)?(critical|high|medium|low)\]/i)?.[1]?.toLowerCase() ??
     content.match(/\[(?:SEVERITY:\s*)?(critical|high|medium|low)\]/i)?.[1]?.toLowerCase();
-  const resubmit = field(content, "resubmit(?:[ _-]?of)?(?:[ _-]?claim[ _-]?id)?");
+  const rawResubmit = field(content, "resubmit(?:[ _-]?of)?(?:[ _-]?claim[ _-]?id)?");
+  const resubmitId =
+    rawResubmit?.match(/\b(C-\d+)\b/i)?.[1]?.toUpperCase() ??
+    rawResubmit ??
+    path.basename(filename).match(/^(C-\d+)\.v\d+\.md$/i)?.[1]?.toUpperCase();
   const cleanTitle = title.replace(/^\[(?:SEVERITY:\s*)?(?:critical|high|medium|low)\]\s*/i, "").trim() || title;
   return {
     title: cleanTitle,
     anchors,
     content,
     severity: (severity?.match(/^(critical|high|medium|low)\b/)?.[1] ?? "medium") as Severity,
-    resubmitOfClaimId: resubmit ?? path.basename(filename).match(/^(C-\d+)\.v\d+\.md$/)?.[1],
+    resubmitOfClaimId: resubmitId,
   };
+}
+
+function tryExtractVerdictHeader(markdown: string, choices: string): string | undefined {
+  const explicit = field(markdown, "(?:adversary[ _-]?|verification[ _-]?)?(?:verdict|result|status)");
+  const value = (explicit ?? markdown.trim().split("\n")[0] ?? "").replace(/^[#*`\s]+/, "");
+  const verdict = value.match(new RegExp(`^(${choices})\\b`, "i"))?.[1]?.toUpperCase();
+  if (verdict) return verdict;
+  const head = markdown.split(/\r?\n/).slice(0, 15).join("\n");
+  return head.match(new RegExp(`\\b(${choices})\\b`, "i"))?.[1]?.toUpperCase();
+}
+
+function reconcileAuthoritativeVerificationMarkdown(
+  markdown: string,
+  input: {
+    verdict: VerificationRecord["verdict"];
+    summary: string;
+    replayPassed?: boolean;
+    replayExitCode?: number;
+    replayLogPath?: string;
+  },
+): string {
+  if (input.verdict === "CONFIRMED") return markdown;
+  const reported = tryExtractVerdictHeader(markdown, "CONFIRMED|REFUTED|ENV_BLOCKED");
+  if (reported === input.verdict) return markdown;
+  if (input.replayPassed !== false && reported !== "CONFIRMED") return markdown;
+
+  const headerLines = [`VERDICT: ${input.verdict}`];
+  if (input.replayPassed === false) {
+    const exitPart = input.replayExitCode !== undefined ? ` (exit=${input.replayExitCode})` : "";
+    const logPart = input.replayLogPath ? ` — see ${input.replayLogPath}` : "";
+    headerLines.push(`REPLAY_GATE: FAILED${exitPart}${logPart}`);
+  }
+  headerLines.push(`SUMMARY: ${oneLine(input.summary)}`);
+  headerLines.push("");
+  headerLines.push(
+    input.replayPassed === false
+      ? `> **[Flint Engine Authoritative Verdict: ${input.verdict}]** Deterministic offline replay did not pass; verifier-claimed \`CONFIRMED\` was downgraded. Original verifier report is preserved verbatim below.`
+      : `> **[Flint Engine Authoritative Verdict: ${input.verdict}]** Authoritative board verdict supersedes the raw report below. Original report is preserved verbatim below.`,
+  );
+  headerLines.push("");
+  headerLines.push("---");
+  headerLines.push("");
+  return `${headerLines.join("\n")}${markdown}`;
 }
 
 function verdictHeader(markdown: string, choices: string): string {
@@ -459,8 +506,12 @@ export class BlackboardStore implements IBlackboardStore {
 
   private reconcileClaims(): void {
     const claims = this.loadIndex();
-    const byId = new Map(claims.map((c) => [c.id, c]));
-    const byRelPath = new Set(claims.map((c) => c.relPath));
+    const byId = new Map(claims.map((c) => [c.id.toUpperCase(), c]));
+    const byRelPath = new Set<string>();
+    for (const c of claims) {
+      byRelPath.add(c.relPath);
+      for (const prevRel of c.previousRelPaths ?? []) byRelPath.add(prevRel);
+    }
     const dir = this.file("claims");
     if (!fs.existsSync(dir)) return;
 
@@ -468,7 +519,7 @@ export class BlackboardStore implements IBlackboardStore {
     for (const name of fs.readdirSync(dir).sort()) {
       if (!name.endsWith(".md") || name.startsWith(".")) continue;
       const relPath = `claims/${name}`;
-      // P1-1 FIX: Skip any file whose relPath is already indexed (prevents C-<slug>.md duplication on re-init!)
+      // P1-1 FIX: Skip any file whose relPath (or superseded v1 relPath) is already indexed
       if (byRelPath.has(relPath)) continue;
 
       const match = CLAIM_NAME_RE.exec(name);
@@ -476,21 +527,26 @@ export class BlackboardStore implements IBlackboardStore {
       const { meta, content } = parseStored<ClaimRecord>(this.read(relPath));
       const parsed = parseClaimMarkdown(content, name);
 
-      const id =
+      const rawId =
         meta?.id ??
         parsed.resubmitOfClaimId ??
         match?.[1] ??
-        nextSequentialId(dir, "C", byId.keys());
-      const previous = byId.get(id);
+        nextSequentialId(dir, "C", [...byId.values()].map((c) => c.id));
+      const previous = byId.get(rawId.toUpperCase());
+      const id = previous?.id ?? rawId;
       const version = previous ? previous.version + 1 : match?.[3] ? Number(match[3]) : meta?.version ?? 1;
       if (version > 2) continue;
       if (previous && previous.version >= version && previous.relPath === relPath) continue;
 
       const createdAt = meta?.createdAt ?? fs.statSync(filePath).mtime.toISOString();
-      byId.set(id, {
+      const previousRelPaths = previous
+        ? [...new Set([...(previous.previousRelPaths ?? []), previous.relPath])]
+        : meta?.previousRelPaths;
+      byId.set(id.toUpperCase(), {
         id,
         version,
         relPath,
+        ...(previousRelPaths && previousRelPaths.length > 0 ? { previousRelPaths } : {}),
         filePath,
         authorId: meta?.authorId ?? "unknown",
         authorModelFamily: meta?.authorModelFamily,
@@ -518,8 +574,9 @@ export class BlackboardStore implements IBlackboardStore {
 
   async submitClaim(input: Input<"submitClaim">): Promise<ClaimRecord> {
     const claims = this.loadIndex();
-    const id = input.resubmitOfClaimId ?? nextSequentialId(this.file("claims"), "C", claims.map((c) => c.id));
-    const previous = claims.find((c) => c.id === id);
+    const rawId = input.resubmitOfClaimId ?? nextSequentialId(this.file("claims"), "C", claims.map((c) => c.id));
+    const previous = claims.find((c) => c.id.toUpperCase() === rawId.toUpperCase());
+    const id = previous?.id ?? rawId;
 
     if (input.resubmitOfClaimId !== undefined) {
       if (!previous || !fs.existsSync(this.file(previous.relPath))) {
@@ -533,10 +590,14 @@ export class BlackboardStore implements IBlackboardStore {
     const version = previous ? 2 : 1;
     const relPath = `claims/${id}${version === 2 ? ".v2" : ""}.md`;
     const createdAt = nowIso();
+    const previousRelPaths = previous
+      ? [...new Set([...(previous.previousRelPaths ?? []), previous.relPath])]
+      : undefined;
     const claim: ClaimRecord = {
       id,
       version,
       relPath,
+      ...(previousRelPaths && previousRelPaths.length > 0 ? { previousRelPaths } : {}),
       filePath: this.file(relPath),
       authorId: input.authorId,
       authorModelFamily: input.authorModelFamily,
@@ -591,13 +652,14 @@ export class BlackboardStore implements IBlackboardStore {
 
     const baseMatch = CLAIM_NAME_RE.exec(path.basename(normalizedRel));
     const targetResubmitId = parsed.resubmitOfClaimId;
-    const id =
+    const rawId =
       meta?.id ??
       targetResubmitId ??
       baseMatch?.[1] ??
       nextSequentialId(this.file("claims"), "C", claims.map((c) => c.id));
 
-    const previous = claims.find((c) => c.id === id);
+    const previous = claims.find((c) => c.id.toUpperCase() === rawId.toUpperCase());
+    const id = previous?.id ?? rawId;
     if (previous && previous.version >= 2) {
       throw new Error(`Claim ${id} already reached v2; resubmission cap exceeded.`);
     }
@@ -608,10 +670,14 @@ export class BlackboardStore implements IBlackboardStore {
     }
 
     const createdAt = meta?.createdAt ?? nowIso();
+    const previousRelPaths = previous
+      ? [...new Set([...(previous.previousRelPaths ?? []), previous.relPath])]
+      : undefined;
     const claim: ClaimRecord = {
       id,
       version,
       relPath: normalizedRel,
+      ...(previousRelPaths && previousRelPaths.length > 0 ? { previousRelPaths } : {}),
       filePath,
       authorId: meta?.authorId ?? authorId,
       authorModelFamily: meta?.authorModelFamily ?? authorModelFamily,
@@ -658,7 +724,7 @@ export class BlackboardStore implements IBlackboardStore {
       .map((c) => {
         const statusLabel =
           c.status === "duplicate" && c.duplicateOf ? `duplicate->${c.duplicateOf}` : c.status;
-        return `${c.id} (v${c.version}) [${c.severity}|${statusLabel}] ${oneLine(c.title)} — ${c.anchors.join(", ") || "no anchors"}`;
+        return `${c.id} (v${c.version}) [${c.severity}|${statusLabel}] (${c.relPath}) ${oneLine(c.title)} — ${c.anchors.join(", ") || "no anchors"}`;
       })
       .join("\n");
   }
@@ -774,7 +840,22 @@ export class BlackboardStore implements IBlackboardStore {
     const relReport = `verified/${safeId}/verification.md`;
     const reportPath = this.file(relReport);
     fs.mkdirSync(path.dirname(reportPath), { recursive: true, mode: 0o700 });
-    this.replace(relReport, input.reportMarkdown);
+    this.replace(relReport, reconcileAuthoritativeVerificationMarkdown(input.reportMarkdown, input));
+
+    // Keep optional verifier-authored verified/<C>/verdict.md consistent when engine overrides CONFIRMED -> ENV_BLOCKED/REFUTED.
+    const relVerdictAlias = `verified/${safeId}/verdict.md`;
+    const verdictAliasPath = this.file(relVerdictAlias);
+    if (input.verdict !== "CONFIRMED" && fs.existsSync(verdictAliasPath)) {
+      try {
+        const rawAlias = fs.readFileSync(verdictAliasPath, "utf8");
+        const reconciledAlias = reconcileAuthoritativeVerificationMarkdown(rawAlias, input);
+        if (reconciledAlias !== rawAlias) {
+          this.replace(relVerdictAlias, reconciledAlias);
+        }
+      } catch {
+        // non-fatal consistency sync
+      }
+    }
 
     const result: VerificationRecord = {
       claimId: input.claimId,

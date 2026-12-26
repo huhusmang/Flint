@@ -254,6 +254,15 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         title: `独立复跑${event.passed ? "通过" : "未通过"}`,
         badge: `exit_code: ${event.exitCode}`,
       };
+    case "coverage_review":
+      return {
+        category: "verdicts",
+        icon: Scale,
+        tone: event.hasGaps ? "warn" : "ok",
+        title: event.hasGaps ? "独立盲区复审 · 发现潜在盲区" : "独立盲区复审 · 覆盖充分",
+        badge: event.model,
+        detail: event.opinion,
+      };
     case "prompt_delivered":
       return {
         category: "steer",

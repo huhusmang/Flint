@@ -155,6 +155,7 @@ export interface ClaimRecord {
   version: number;
   filePath: string;
   relPath: string;
+  previousRelPaths?: string[];
   authorId: string;
   authorModelFamily?: string;
   title: string;
@@ -388,6 +389,13 @@ export type FlintEvent =
       detail: string;
     })
   | (BaseEvent & { type: "telemetry_updated"; telemetry: TelemetrySnapshot })
+  | (BaseEvent & {
+      type: "coverage_review";
+      model: string;
+      family: string;
+      hasGaps: boolean;
+      opinion: string;
+    })
   | (BaseEvent & { type: "ask_completed"; claimId: string; entry: AskEntry });
 
 export type FlintEventPayload = {
