@@ -119,9 +119,12 @@ export interface AdversaryResult {
   createdAt: string;
 }
 
+export type VerificationBlockReason = "target" | "platform" | "harness" | "infra";
+
 export interface VerificationRecord {
   claimId: string;
   verdict: VerificationVerdict;
+  blockReason?: VerificationBlockReason;
   agentId: string;
   model: string;
   tier: "L1" | "L2";
@@ -164,6 +167,7 @@ export interface ClaimRecord {
   status: ClaimStatus;
   duplicateOf?: string;
   duplicateReason?: string;
+  withdrawnReason?: string;
   adversaryVerdict?: AdversaryResult;
   verification?: VerificationRecord;
   askHistory: AskEntry[];
@@ -470,4 +474,6 @@ export interface ReplayCheckResult {
   pocBytes?: number;
   replayLogSha256?: string;
   durationMs: number;
+  /** True when the failure was a Docker/host sandbox startup/daemon issue rather than a PoC failure. */
+  infraFailure?: boolean;
 }

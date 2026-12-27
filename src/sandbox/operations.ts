@@ -37,10 +37,15 @@ export interface FlintOperationsOptions {
   claimId?: string;
   verifierWorkDir?: string;
   onFileTouched?: (absPath: string) => void;
+  /**
+   * Optional callback invoked whenever a blackboard file is written/edited.
+   * May optionally return an indexing receipt string (e.g. assigned Claim ID `C-001`)
+   * which is surfaced directly to the calling agent in the `write` tool result.
+   */
   onBlackboardWrite?: (
     kind: "fact" | "claim" | "note" | "verified" | "env_note",
     relPath: string,
-  ) => void;
+  ) => Promise<string | void> | string | void;
 }
 
 export interface FlintToolOperationsBundle {
@@ -50,6 +55,7 @@ export interface FlintToolOperationsBundle {
   write: WriteOperations;
   edit: EditOperations;
   bash: BashOperations;
+  consumeWriteReceipt: (mappedPath: string) => string | undefined;
   resolveVirtualPath: (inputPath: string) => string;
   assertSearchRootSafe: (rawPath: string) => Promise<string>;
   toVirtualDisplay: (text: string) => string;
@@ -553,6 +559,8 @@ export async function createFlintOperations(
     },
   };
 
+  const lastWriteReceipts = new Map<string, string>();
+
   const writeOps: WriteOperations = {
     async mkdir(dir: string): Promise<void> {
       const mapped = resolveVirtualPath(dir);
@@ -575,9 +583,15 @@ export async function createFlintOperations(
     async writeFile(absolutePath: string, content: string): Promise<void> {
       const { real, zone } = await assertWritable(absolutePath, false);
       await fs.mkdir(path.dirname(real), { recursive: true });
+      let lastWriteReceipt: string | undefined;
       await fs.writeFile(real, content, "utf8");
       if (zone !== "work") {
-        opts.onBlackboardWrite?.(zone, path.relative(auditReal, real));
+        const r = await opts.onBlackboardWrite?.(zone, path.relative(auditReal, real));
+        if (typeof r === "string" && r.trim()) lastWriteReceipt = r.trim();
+      }
+      if (lastWriteReceipt) {
+        lastWriteReceipts.set(real, lastWriteReceipt);
+        lastWriteReceipts.set(path.resolve(absolutePath), lastWriteReceipt);
       }
     },
   };
@@ -593,9 +607,15 @@ export async function createFlintOperations(
     },
     async writeFile(absolutePath: string, content: string): Promise<void> {
       const { real, zone } = await assertWritable(absolutePath, true);
+      let lastWriteReceipt: string | undefined;
       await fs.writeFile(real, content, "utf8");
       if (zone !== "work") {
-        opts.onBlackboardWrite?.(zone, path.relative(auditReal, real));
+        const r = await opts.onBlackboardWrite?.(zone, path.relative(auditReal, real));
+        if (typeof r === "string" && r.trim()) lastWriteReceipt = r.trim();
+      }
+      if (lastWriteReceipt) {
+        lastWriteReceipts.set(real, lastWriteReceipt);
+        lastWriteReceipts.set(path.resolve(absolutePath), lastWriteReceipt);
       }
     },
   };
@@ -606,6 +626,9 @@ export async function createFlintOperations(
       bashSeq += 1;
       const logFile = path.join(logsReal, `bash-${opts.agentId}-${String(bashSeq).padStart(3, "0")}.log`);
       const chunks: Buffer[] = [];
+      const startedAtMs = Date.now();
+      let exitCodeLogged: number | null | undefined;
+      let errLogged: string | undefined;
       const teeOnData = (chunk: Buffer) => {
         chunks.push(chunk);
         execOpts.onData(chunk);
@@ -616,7 +639,7 @@ export async function createFlintOperations(
           if (!opts.dockerRuntime) {
             throw new Error("DockerVerifierRuntime not configured for Verifier bash execution.");
           }
-          return await opts.dockerRuntime.execVerifierCommand({
+          const res = await opts.dockerRuntime.execVerifierCommand({
             claimId: effectiveClaimId ?? opts.agentId,
             agentId: opts.agentId,
             command,
@@ -624,24 +647,37 @@ export async function createFlintOperations(
             signal: execOpts.signal,
             onData: teeOnData,
           });
+          exitCodeLogged = res.exitCode;
+          return res;
         }
 
         if (!opts.staticSandbox) {
           throw new Error("StaticSandboxRunner not configured for static role bash execution.");
         }
-        return await opts.staticSandbox.exec({
+        const res = await opts.staticSandbox.exec({
           command,
           cwd: resolveVirtualPath(cwd),
           timeoutSec: execOpts.timeout,
           signal: execOpts.signal,
           onData: teeOnData,
         });
+        exitCodeLogged = res.exitCode;
+        return res;
+      } catch (err) {
+        errLogged = err instanceof Error ? err.message : String(err);
+        throw err;
       } finally {
         const combined = Buffer.concat(chunks).toString("utf8");
-        if (combined.length > 0) {
-          await fs
-            .writeFile(logFile, `$ ${command}\n\n${combined}`, "utf8")
-            .catch(() => {});
+        const durationMs = Date.now() - startedAtMs;
+        // Lossless persistence: write a log even on zero-output timeout, abort, or sandbox infra error!
+        if (combined.length > 0 || errLogged !== undefined || (exitCodeLogged !== undefined && exitCodeLogged !== 0)) {
+          const metaLines = [
+            `$ ${command}`,
+            `# duration_ms=${durationMs} exit_code=${exitCodeLogged ?? "n/a"}${errLogged ? ` error=${errLogged.replace(/\r?\n/g, " ")}` : ""}`,
+            "",
+            combined || "(no output)",
+          ];
+          await fs.writeFile(logFile, metaLines.join("\n"), "utf8").catch(() => {});
         }
       }
     },
@@ -654,6 +690,12 @@ export async function createFlintOperations(
     write: writeOps,
     edit: editOps,
     bash: bashOps,
+    consumeWriteReceipt: (mappedPath: string): string | undefined => {
+      const resolved = path.resolve(mappedPath);
+      const val = lastWriteReceipts.get(resolved);
+      if (val !== undefined) lastWriteReceipts.delete(resolved);
+      return val;
+    },
     resolveVirtualPath,
     assertSearchRootSafe,
     toVirtualDisplay,

@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { AuditConfig, ClaimRecord, FactRecord, TelemetrySnapshot } from "./types.js";
 
 const SEVERITY_ORDER: Record<string, number> = {
@@ -46,17 +47,22 @@ export function generateAuditReport(input: GenerateReportInput): string {
 
   const confirmed = sorted.filter((c) => c.status === "confirmed");
   const envBlocked = sorted.filter((c) => c.status === "env_blocked");
+  const infraBlocked = envBlocked.filter((c) => c.verification?.blockReason === "infra");
+  const targetEnvBlocked = envBlocked.filter((c) => c.verification?.blockReason !== "infra");
   const staticPassed = sorted.filter((c) => c.status === "passed" || c.status === "verifying");
   const excluded = sorted.filter((c) => c.status === "rejected" || c.status === "refuted");
   const duplicates = sorted.filter((c) => c.status === "duplicate");
   const actionable = [...confirmed, ...envBlocked, ...staticPassed];
 
+  const repoDisplayName = path.basename(config.repoPath.replace(/[\\/]+$/, "")) || "repo";
+  const infraClause = infraBlocked.length > 0 ? `、${infraBlocked.length} 条验证基础设施受阻待重跑项` : "";
+
   const postureHeadline =
     confirmed.length > 0
-      ? `发现 ${confirmed.length} 条经断网容器独立复跑实锤（CONFIRMED）的高确定性漏洞，另保留 ${envBlocked.length} 条环境受限静态真洞与 ${staticPassed.length} 条静态放行待验项。`
+      ? `发现 ${confirmed.length} 条经断网容器独立复跑实锤（CONFIRMED）的高确定性漏洞，另保留 ${targetEnvBlocked.length} 条目标/平台环境受限项${infraClause}与 ${staticPassed.length} 条静态放行待验项。`
       : envBlocked.length + staticPassed.length > 0
-        ? `未产生动态实锤 PoC，但有 ${envBlocked.length} 条环境受限（ENV_BLOCKED）与 ${staticPassed.length} 条经反方证伪放行（PASS）的静态候选洞需结合现场环境确认。`
-        : `本次审计共审阅 ${telemetry.touchedFilesCount}/${telemetry.totalSourceFilesCount} 个源码文件，未发现穿过独立证伪官的高确定性漏洞（已排除 ${excluded.length} 条误报/运行时拦截线索）。`;
+        ? `未产生动态实锤 PoC，但有 ${targetEnvBlocked.length} 条目标/平台环境受限项（ENV_BLOCKED）${infraClause}与 ${staticPassed.length} 条经反方证伪放行（PASS）的静态候选洞需结合现场环境确认。`
+        : `本次审计共审阅 ${telemetry.touchedFilesCount}/${telemetry.totalSourceFilesCount} 个源码文件，未发现穿过独立证伪官的高确定性漏洞（已排除 ${excluded.length} 条误报/撤回/运行时拦截线索）。`;
 
   const totalInput = telemetry.totalInputTokens ?? 0;
   const totalOutput = telemetry.totalOutputTokens ?? 0;
@@ -74,7 +80,7 @@ export function generateAuditReport(input: GenerateReportInput): string {
     ``,
     `| 维度 | 实测值 |`,
     `| :--- | :--- |`,
-    `| **目标仓库** | \`${config.repoPath}\` |`,
+    `| **目标仓库** | \`${repoDisplayName}\` |`,
     `| **Run ID** | \`${config.runId}\` |`,
     `| **总花费 / 预算** | ${telemetry.budgetUsd > 0 ? `$${telemetry.totalCostUsd.toFixed(3)} / $${telemetry.budgetUsd.toFixed(2)}` : `$${telemetry.totalCostUsd.toFixed(3)}（不限预算）`} |`,
     ...(totalTokens > 0
@@ -115,7 +121,9 @@ export function generateAuditReport(input: GenerateReportInput): string {
         c.status === "confirmed"
           ? "**CONFIRMED**"
           : c.status === "env_blocked"
-            ? "`ENV_BLOCKED`"
+            ? c.verification?.blockReason === "infra"
+              ? "`ENV_BLOCKED (INFRA)`"
+              : "`ENV_BLOCKED`"
             : "`STATIC_PASS`";
       const anchors = c.anchors.map((a) => `\`${a}\``).join(", ") || "—";
       const action =
@@ -147,8 +155,9 @@ export function generateAuditReport(input: GenerateReportInput): string {
         );
       }
       if (c.verification) {
+        const blockTag = c.verification.blockReason ? ` (${c.verification.blockReason})` : "";
         lines.push(
-          `- **动态验证官裁决**：\`${c.verification.verdict}\` [${c.verification.tier}] — ${c.verification.summary}`,
+          `- **动态验证官裁决**：\`${c.verification.verdict}\`${blockTag} [${c.verification.tier}] — ${c.verification.summary}`,
         );
         if (c.verification.pocPath) {
           const hashPart = c.verification.pocSha256
@@ -212,8 +221,9 @@ export function generateAuditReport(input: GenerateReportInput): string {
     lines.push(`*无被排除或合并条目。*`, ``);
   } else {
     for (const c of excluded) {
-      const reason =
-        c.status === "refuted"
+      const reason = c.withdrawnReason
+        ? `调查员主动撤回（${c.withdrawnReason}）`
+        : c.status === "refuted"
           ? `运行时证伪（${c.verification?.summary ?? ""}）`
           : `静态证伪（${c.adversaryVerdict?.summary ?? ""}）`;
       const counter =

@@ -410,10 +410,9 @@ export function createVerifierPrepareHandler(
     name: "sandbox_prepare",
     label: "Prepare Offline Verification Snapshot",
     description:
-      "L2 on-demand build step (call ONLY when L1 offline code execution is insufficient and dependencies/service build are required). " +
-      "Runs `setupScript` once inside `baseImage` under `/opt/flint` with controlled network access, commits a reusable read-only snapshot image, " +
-      "and switches subsequent `bash` PoC executions strictly back to offline (`--network none` or `--internal`). Built artifacts persist in `/opt/flint` (NOT `/work`). " +
-      "You may also pass an existing peer `flint-snap-*` image as `baseImage` and omit `setupScript` for instant 0ms reuse, or provide `setupScript` to layer incremental installs on top.",
+      "L2 on-demand build or base-image selection step. " +
+      "To switch directly to an official stock Docker image (e.g. `golang:1.26-bookworm`, `python:3.12-slim`) OR reuse an existing peer `flint-snap-*` snapshot with ZERO commit overhead, pass `baseImage` and OMIT `setupScript`. " +
+      "When extra dependencies/builds are truly required, provide `setupScript` to build once under `/opt/flint` with controlled network access, commit a reusable read-only snapshot, and switch subsequent `bash` executions strictly back to offline (`--network none` or `--internal`).",
     parameters: Type.Object({
       baseImage: Type.String({
         description:
@@ -465,16 +464,17 @@ export function createVerifierPrepareHandler(
           res.durationSec !== undefined ? `${res.durationSec}s` : null,
           res.sizeLabel || null,
         ].filter(Boolean);
+        const isStockImageDirect = !res.logPath && res.snapshotImage === res.baseImage;
         return {
           content: [
             {
               type: "text",
               text: [
-                `Snapshot ready: ${res.snapshotImage} (${metaParts.join(", ")})`,
+                `Snapshot ready: ${res.snapshotImage} (${isStockImageDirect ? "stock base image — no commit needed" : metaParts.join(", ")})`,
                 `Base image: ${res.baseImage}`,
                 `Persisted build directory inside container: /opt/flint (use /work for scratch files and /audit/verified/${claimId ?? "<claimId>"}/ for PoC scripts)`,
                 `Network mode for subsequent bash/PoC runs: ${res.useInternalNetwork ? "--internal (no internet)" : "--network none"}`,
-                `Full build log: ${res.logPath}`,
+                ...(res.logPath ? [`Full build log: ${res.logPath}`] : []),
                 `Shared snapshots ledger updated: /audit/verified/_env/_snapshots.md`,
               ].join("\n"),
             },
@@ -549,13 +549,17 @@ export function createVerifierReplayCheckHandler(
 
       const statusLine = res.passed
         ? `REPLAY SELF-CHECK PASSED (exit=0, ${res.durationMs}ms${res.pocSha256 ? `, poc_sha256=${res.pocSha256.slice(0, 12)}` : ""})`
-        : `REPLAY SELF-CHECK FAILED (exit=${res.exitCode}, ${res.durationMs}ms)`;
+        : res.infraFailure
+          ? `REPLAY SELF-CHECK INFRA ERROR (container failed to start, ${res.durationMs}ms — NOT a PoC failure)`
+          : `REPLAY SELF-CHECK FAILED (exit=${res.exitCode}, ${res.durationMs}ms)`;
 
       const sections = [
         statusLine,
         res.passed
           ? "Your PoC succeeded in a clean offline replay container (`/audit/verified/<CLAIM_ID>` read-only, fresh `/work`). You may now return your final verdict."
-          : "Fix the PoC or command (e.g., write runtime scratch/evidence files to `/work` or `/tmp`, NOT `/audit/verified/<CLAIM_ID>`, and include any needed `PYTHONPATH`/`NODE_PATH`) and re-run `verify_poc_replay`.",
+          : res.infraFailure
+            ? "The replay container failed to start due to temporary host Docker contention; your PoC was NOT executed. Retry `verify_poc_replay` without blaming or modifying working PoC logic."
+            : "Fix the PoC or command (e.g., write runtime scratch/evidence files to `/work` or `/tmp`, NOT `/audit/verified/<CLAIM_ID>`, and include any needed `PYTHONPATH`/`NODE_PATH`) and re-run `verify_poc_replay`.",
         "",
         "## STDOUT",
         res.stdout || "(empty)",

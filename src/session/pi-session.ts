@@ -457,9 +457,17 @@ export function createPiAgentSessionFactory(deps: {
       const safeWrite: typeof baseWrite = {
         ...baseWrite,
         async execute(toolCallId, params, signal, onUpdate, ctx) {
-          return runWithVirtualErrors(() => {
+          return runWithVirtualErrors(async () => {
             const mapped = params.path ? { ...params, path: flintOps.resolveVirtualPath(params.path) } : params;
-            return baseWrite.execute(toolCallId, mapped, signal, onUpdate, ctx);
+            const res = await baseWrite.execute(toolCallId, mapped, signal, onUpdate, ctx);
+            const receipt = mapped.path ? flintOps.consumeWriteReceipt(mapped.path) : undefined;
+            if (receipt && res && Array.isArray(res.content)) {
+              return {
+                ...res,
+                content: [...res.content, { type: "text" as const, text: receipt }],
+              };
+            }
+            return res;
           });
         },
       };

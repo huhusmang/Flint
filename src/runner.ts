@@ -51,7 +51,11 @@ import {
 } from "./config.js";
 import { AuditEventBus } from "./blackboard/events.js";
 import { projectRunEventsFile } from "./blackboard/projection.js";
-import { BlackboardStore, parseVerificationReport } from "./blackboard/store.js";
+import {
+  BlackboardStore,
+  derivePocPathFromCommand,
+  parseVerificationReport,
+} from "./blackboard/store.js";
 import { TelemetryTracker } from "./telemetry.js";
 import { AuditOrchestrator } from "./scheduler/orchestrator.js";
 import { DockerVerifierRuntime } from "./sandbox/docker.js";
@@ -613,22 +617,26 @@ export class FlintRunner implements IFlintRunner {
         };
       }
 
+      const resolvedPocPath = parsed.pocPath || derivePocPathFromCommand(parsed.pocCommand, claimId);
       let finalVerdict = parsed.verdict;
       let finalSummary = parsed.summary;
+      let blockReason: "target" | "platform" | "harness" | "infra" | undefined;
       let replayExitCode: number | undefined;
       let replayPassed: boolean | undefined;
       let replayLogPath: string | undefined;
 
       if (finalVerdict === "CONFIRMED") {
-        if (!parsed.pocPath || !parsed.pocCommand) {
+        if (!resolvedPocPath || !parsed.pocCommand) {
           finalVerdict = "ENV_BLOCKED";
+          blockReason = "harness";
           replayPassed = false;
           finalSummary = `Downgraded to ENV_BLOCKED: missing POC_PATH or POC_COMMAND. ${parsed.summary}`;
         } else {
           const replay = await dockerRuntime.runDeterministicReplay({
             claimId,
-            pocRelPath: parsed.pocPath,
+            pocRelPath: resolvedPocPath,
             command: parsed.pocCommand,
+            mode: "final_gate",
           });
           replayExitCode = replay.exitCode;
           replayPassed = replay.passed;
@@ -642,18 +650,26 @@ export class FlintRunner implements IFlintRunner {
           });
           if (!replay.passed) {
             finalVerdict = "ENV_BLOCKED";
-            finalSummary = `Deterministic Replay FAILED (exit=${replay.exitCode}). ${parsed.summary}`;
+            blockReason = replay.infraFailure ? "infra" : "harness";
+            finalSummary = replay.infraFailure
+              ? `Deterministic Replay container failed to start (infra error, NOT a PoC failure). ${parsed.summary}`
+              : `Deterministic Replay FAILED (exit=${replay.exitCode}). ${parsed.summary}`;
           }
         }
+      } else if (finalVerdict === "ENV_BLOCKED") {
+        blockReason = /\[Flint Sandbox Infra:|container_start_timeout/i.test(parsed.summary)
+          ? "infra"
+          : "target";
       }
 
       const record = await blackboard.recordVerificationResult({
         claimId,
         verdict: finalVerdict,
+        blockReason,
         agentId,
         model: roleCfg.model.model,
         tier: parsed.tier,
-        pocPath: parsed.pocPath,
+        pocPath: resolvedPocPath,
         pocCommand: parsed.pocCommand,
         replayExitCode,
         replayPassed,

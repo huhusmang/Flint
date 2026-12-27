@@ -80,19 +80,39 @@ const PROVIDER_SUGGESTED_MODELS: Record<string, string[]> = {
 
 export function inferModelFamily(spec: Pick<ModelSpec, "provider" | "model" | "family">): string {
   if (spec.family && spec.family.trim()) return spec.family.trim().toLowerCase();
-  const combined = `${spec.provider}/${spec.model}`.toLowerCase();
-  if (combined.includes("claude") || combined.includes("anthropic")) return "anthropic";
-  if (combined.includes("gpt") || combined.includes("codex") || combined.includes("o1") || combined.includes("o3") || combined.includes("o4") || combined.includes("openai")) return "openai";
-  if (combined.includes("gemini") || combined.includes("google")) return "google";
-  if (combined.includes("deepseek")) return "deepseek";
-  if (combined.includes("qwen") || combined.includes("dashscope")) return "qwen";
-  if (combined.includes("glm") || combined.includes("zhipu")) return "glm";
-  if (combined.includes("kimi") || combined.includes("moonshot")) return "kimi";
-  if (combined.includes("minimax")) return "minimax";
-  if (combined.includes("llama") || combined.includes("meta")) return "llama";
-  if (combined.includes("mistral") || combined.includes("codestral")) return "mistral";
-  if (combined.includes("grok") || combined.includes("xai")) return "xai";
-  return spec.provider.toLowerCase();
+  const model = spec.model.toLowerCase();
+  const provider = spec.provider.toLowerCase();
+
+  // Check explicit model identifiers BEFORE provider so `openai-compatible/deepseek-r1`
+  // or `openai-compatible/glm-4.5` is classified by its true model family rather than `openai`.
+  if (model.includes("claude") || model.includes("anthropic")) return "anthropic";
+  if (model.includes("deepseek")) return "deepseek";
+  if (model.includes("qwen")) return "qwen";
+  if (model.includes("glm")) return "glm";
+  if (model.includes("kimi")) return "kimi";
+  if (model.includes("minimax")) return "minimax";
+  if (model.includes("gemini")) return "google";
+  if (model.includes("llama")) return "llama";
+  if (model.includes("mistral") || model.includes("codestral")) return "mistral";
+  if (model.includes("grok")) return "xai";
+  if (model.includes("step-") || model.includes("stepfun")) return "stepfun";
+  if (model.includes("gpt") || model.includes("codex") || /(?:^|[/:_-])o[134](?:$|[-._])/.test(model)) {
+    return "openai";
+  }
+
+  // Fallback to provider identity (exclude generic `openai-compatible` so unknown custom models don't collide with OpenAI)
+  if (provider.includes("anthropic")) return "anthropic";
+  if (provider === "openai") return "openai";
+  if (provider.includes("google") || provider.includes("gemini")) return "google";
+  if (provider.includes("deepseek")) return "deepseek";
+  if (provider.includes("qwen") || provider.includes("dashscope")) return "qwen";
+  if (provider.includes("zhipu") || provider.includes("glm")) return "glm";
+  if (provider.includes("moonshot") || provider.includes("kimi")) return "kimi";
+  if (provider.includes("minimax")) return "minimax";
+  if (provider.includes("meta")) return "llama";
+  if (provider.includes("mistral")) return "mistral";
+  if (provider.includes("xai")) return "xai";
+  return provider;
 }
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -779,13 +799,29 @@ export async function runDoctor(configPath = DEFAULT_CONFIG_PATH): Promise<Docto
       : "none";
 
   let leftoverSnapshots: Array<{ ref: string; size: string }> = [];
+  let leftoverCreatedContainers: string[] = [];
+  let dockerRootDir = "";
+  let dockerOnRotationalDisk = false;
   if (dockerAvailable) {
-    const snapCheck = await checkBinary("docker", [
-      "images",
-      "--format",
-      "{{.Repository}}:{{.Tag}}\t{{.Size}}",
-      "--filter",
-      "reference=flint-snap-*",
+    const [snapCheck, containerCheck, rootCheck] = await Promise.all([
+      checkBinary("docker", [
+        "images",
+        "--format",
+        "{{.Repository}}:{{.Tag}}\t{{.Size}}",
+        "--filter",
+        "reference=flint-snap-*",
+      ]),
+      checkBinary("docker", [
+        "ps",
+        "-a",
+        "--filter",
+        "status=created",
+        "--filter",
+        "name=flint-",
+        "--format",
+        "{{.Names}}",
+      ]),
+      checkBinary("docker", ["info", "--format", "{{.DockerRootDir}}"]),
     ]);
     if (snapCheck.ok && snapCheck.output) {
       leftoverSnapshots = snapCheck.output
@@ -798,7 +834,30 @@ export async function runDoctor(configPath = DEFAULT_CONFIG_PATH): Promise<Docto
         })
         .filter((item) => item.ref && item.ref !== "<none>:<none>");
     }
+    if (containerCheck.ok && containerCheck.output) {
+      leftoverCreatedContainers = containerCheck.output
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+    }
+    if (rootCheck.ok && rootCheck.output) {
+      dockerRootDir = rootCheck.output.trim();
+      const dfCheck = await checkBinary("df", ["--output=source", dockerRootDir]);
+      const devPath = dfCheck.ok ? dfCheck.output.split(/\r?\n/)[1]?.trim() : undefined;
+      if (devPath && devPath.startsWith("/dev/")) {
+        const lsblkCheck = await checkBinary("lsblk", ["-ndo", "ROTA", devPath]);
+        if (lsblkCheck.ok && lsblkCheck.output.trim() === "1") {
+          dockerOnRotationalDisk = true;
+        }
+      }
+    }
   }
+
+  const hostProxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || "";
+  const hasLoopbackHostProxy = /^https?:\/\/(?:127(?:\.\d{1,3}){3}|localhost|\[::1\])(?:[:/]|$)/i.test(hostProxyUrl.trim());
+  const hasPublicBuildMirror = Boolean(
+    process.env.GOPROXY?.trim() || process.env.PIP_INDEX_URL?.trim() || process.env.NPM_CONFIG_REGISTRY?.trim(),
+  );
 
   const configuredProviders = (["lead", "investigator", "adversary", "verifier"] as RoleName[]).map((role) => {
     const spec = config.roles[role].model;
@@ -839,19 +898,40 @@ export async function runDoctor(configPath = DEFAULT_CONFIG_PATH): Promise<Docto
     ...(dockerAvailable
       ? [
           {
-            name: "Docker Snapshot Hygiene",
-            status: leftoverSnapshots.length > 0 ? ("warn" as const) : ("ok" as const),
-            detail:
+            name: "Docker Snapshot & Container Hygiene",
+            status:
+              leftoverSnapshots.length > 0 || leftoverCreatedContainers.length > 0
+                ? ("warn" as const)
+                : ("ok" as const),
+            detail: [
               leftoverSnapshots.length > 0
-                ? `${leftoverSnapshots.length} flint-snap-* image(s) present on host (${leftoverSnapshots
+                ? `${leftoverSnapshots.length} flint-snap-* image(s) (${leftoverSnapshots
                     .slice(0, 3)
                     .map((s) => `${s.ref} ${s.size}`.trim())
                     .join(", ")}${leftoverSnapshots.length > 3 ? ", …" : ""})`
-                : "No leftover flint-snap-* images on host",
+                : "0 leftover flint-snap-* images",
+              leftoverCreatedContainers.length > 0
+                ? `${leftoverCreatedContainers.length} orphaned Created flint-* container(s)`
+                : "0 orphaned Created flint-* containers",
+              ...(dockerRootDir
+                ? [`data-root=${dockerRootDir}${dockerOnRotationalDisk ? " (HDD/ROTA=1 — host commit serializer active)" : ""}`]
+                : []),
+            ].join("; "),
             remediation:
-              leftoverSnapshots.length > 0
-                ? "When no audit is live, reclaim disk with: docker images -q --filter reference='flint-snap-*' | xargs -r docker rmi -f"
+              leftoverSnapshots.length > 0 || leftoverCreatedContainers.length > 0
+                ? "When no audit is live, reclaim leftovers with: docker ps -aq --filter status=created --filter name=flint- | xargs -r docker rm -f && docker images -q --filter reference='flint-snap-*' | xargs -r docker rmi -f"
                 : undefined,
+          },
+        ]
+      : []),
+    ...(dockerAvailable && hasLoopbackHostProxy && !hasPublicBuildMirror
+      ? [
+          {
+            name: "Container Build Mirror / Proxy Reachability",
+            status: "warn" as const,
+            detail: `Host uses loopback proxy (${hostProxyUrl.trim()}) which is stripped inside \`--network bridge\` build containers for host isolation, and no public GOPROXY/PIP_INDEX_URL/NPM_CONFIG_REGISTRY mirror is configured.`,
+            remediation:
+              "For Go/Python/Node repos that cannot reach upstream registries directly, export public mirrors before starting Flint (e.g. `export GOPROXY=https://goproxy.cn,direct`).",
           },
         ]
       : []),

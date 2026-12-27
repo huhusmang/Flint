@@ -23,6 +23,7 @@ import { inferModelFamily, isSameFamilyAdversary, stripSecretsFromRoles } from "
 import { ensureModelsCatalogFreshInBackground } from "../pricing.js";
 import {
   BlackboardStore,
+  derivePocPathFromCommand,
   parseAdversaryReport,
   parseVerificationReport,
 } from "../blackboard/store.js";
@@ -122,6 +123,7 @@ interface ActiveChildState {
   toolFallbackSeq: number;
   consecutiveToolErrors: number;
   consecutivePrepareErrors: number;
+  lastAlertedPrepareErrorCount: number;
   hasPrepareSucceeded: boolean;
   recentErrors: ChildErrorEntry[];
   artifactsWritten: string[];
@@ -719,30 +721,40 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     agentId: string,
     authorModelFamily: string,
     item: { kind: "fact" | "claim" | "note" | "verified" | "env_note"; relPath: string },
-  ): void {
-    this.indexChain = this.indexChain
-      .then(() => this.indexWrittenArtifacts(agentId, authorModelFamily, [item]))
+  ): Promise<string | undefined> {
+    let receipt: string | undefined;
+    const next = this.indexChain
+      .then(async () => {
+        receipt = await this.indexWrittenArtifacts(agentId, authorModelFamily, [item]);
+      })
       .catch(() => {});
+    this.indexChain = next;
+    return next.then(() => receipt);
   }
 
   private async indexWrittenArtifacts(
     agentId: string,
     authorModelFamily: string,
     writes: Array<{ kind: "fact" | "claim" | "note" | "verified" | "env_note"; relPath: string }>,
-  ): Promise<void> {
-    if (writes.length === 0) return;
+  ): Promise<string | undefined> {
+    if (writes.length === 0) return undefined;
     if (!(this.deps.blackboard instanceof BlackboardStore)) {
       await this.refreshBoardCache();
-      return;
+      return undefined;
     }
     let boardChanged = false;
+    let receipt: string | undefined;
     for (const w of writes) {
       try {
         if (w.kind === "fact") {
-          await this.deps.blackboard.indexExternalFactWrite(w.relPath, agentId);
+          const fact = await this.deps.blackboard.indexExternalFactWrite(w.relPath, agentId);
+          receipt = `[Flint Blackboard] Registered fact ${fact.id} (${fact.relPath})`;
           boardChanged = true;
         } else if (w.kind === "claim") {
-          await this.deps.blackboard.indexExternalClaimWrite(w.relPath, agentId, authorModelFamily);
+          const claim = await this.deps.blackboard.indexExternalClaimWrite(w.relPath, agentId, authorModelFamily);
+          receipt = claim.withdrawnReason
+            ? `[Flint Blackboard] Claim ${claim.id} marked withdrawn (${claim.withdrawnReason})`
+            : `[Flint Blackboard] Registered claim ${claim.id} (v${claim.version}, ${claim.relPath}). Use "${claim.id}" for any follow-up or RESUBMIT_OF reference.`;
           boardChanged = true;
         } else if (w.kind === "note") {
           this.deps.eventBus.emit({ type: "note_written", agentId, relPath: w.relPath });
@@ -754,6 +766,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     if (boardChanged) {
       await this.refreshBoardCache();
     }
+    return receipt;
   }
 
   private async spawnChild(params: SpawnAgentParams): Promise<{
@@ -952,6 +965,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       toolFallbackSeq: 0,
       consecutiveToolErrors: 0,
       consecutivePrepareErrors: 0,
+      lastAlertedPrepareErrorCount: 0,
       hasPrepareSucceeded: false,
       recentErrors: [],
       artifactsWritten: [],
@@ -1062,7 +1076,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       allowClaimWrite: record.role === "investigator",
       allowVerifiedWrite: record.role === "adversary" || record.role === "verifier",
       allowEnvNotesWrite: record.role === "verifier",
-      onBlackboardWrite: (kind, relPath) => {
+      onBlackboardWrite: async (kind, relPath) => {
         const normalized = relPath.replace(/\\/g, "/");
         if (!child.artifactsWritten.includes(normalized)) {
           child.artifactsWritten.push(normalized);
@@ -1075,7 +1089,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         child.lastActivityAtMs = Date.now();
         this.resetChildWatchdogCooldown(child);
         this.recordAction(record, kind === "verified" ? "status" : kind, `wrote ${normalized}`);
-        this.enqueueIndexWrite(record.agentId, record.family, { kind, relPath: normalized });
+        const receiptPromise = this.enqueueIndexWrite(record.agentId, record.family, { kind, relPath: normalized });
+        if (kind === "claim" || kind === "fact") {
+          return await receiptPromise;
+        }
+        return undefined;
       },
     });
 
@@ -1159,7 +1177,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         return await this.finalizeAdversaryOutput(child, resolvedFinalText, emptyReceipt);
       }
       if (record.role === "verifier" && record.claimId) {
-        return await this.finalizeVerifierOutput(record, resolvedFinalText, emptyReceipt);
+        return await this.finalizeVerifierOutput(child, resolvedFinalText, signal, emptyReceipt);
       }
 
       if (resolvedFinalText) return resolvedFinalText;
@@ -1171,6 +1189,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       if (child.writtenRelPaths.length > 0) {
         const remaining = child.writtenRelPaths.splice(0);
         await this.indexWrittenArtifacts(record.agentId, record.family, remaining).catch(() => {});
+      }
+      if (record.role === "verifier" && record.claimId && this.deps.sandboxRuntime?.releaseClaimContainer) {
+        await this.deps.sandboxRuntime.releaseClaimContainer(record.claimId).catch(() => {});
       }
       unsub();
       await session.dispose().catch(() => {});
@@ -1305,10 +1326,15 @@ export class AuditOrchestrator implements IAuditOrchestrator {
   }
 
   private async finalizeVerifierOutput(
-    record: AgentTaskRecord,
+    child: ActiveChildState,
     rawText: string,
+    signal: AbortSignal,
     emptyReceipt?: string,
   ): Promise<string> {
+    if (signal.aborted) {
+      throw new Error("aborted");
+    }
+    const { record } = child;
     const claimId = record.claimId!;
     const claim = await this.deps.blackboard.getClaim(claimId, false);
     if (!claim) return rawText || emptyReceipt || "";
@@ -1331,8 +1357,12 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       };
     }
 
+    // V1.9 FIX: Derive POC_PATH from POC_COMMAND when model omits `POC_PATH:` but references verified/<C>/<file>
+    const resolvedPocPath = parsed.pocPath || derivePocPathFromCommand(parsed.pocCommand, claimId);
+
     let finalVerdict = parsed.verdict;
     let finalSummary = parsed.summary;
+    let blockReason: "target" | "platform" | "harness" | "infra" | undefined;
     let replayExitCode: number | undefined;
     let replayPassed: boolean | undefined;
     let replayLogPath: string | undefined;
@@ -1340,22 +1370,67 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     let pocBytes: number | undefined;
     let replayLogSha256: string | undefined;
 
-    // P0-2 FIX: Mandatory Deterministic Replay Gate — NEVER allow CONFIRMED without sandboxRuntime + replayPassed === true!
+    // P0-2 + V1.9 FIX: Mandatory Deterministic Replay Gate — visible to Watchdog, abort-aware, infra-separated!
     if (finalVerdict === "CONFIRMED") {
       if (!this.deps.sandboxRuntime) {
         finalVerdict = "ENV_BLOCKED";
+        blockReason = "infra";
         replayPassed = false;
         finalSummary = `Downgraded from CONFIRMED to ENV_BLOCKED: dynamic sandbox runtime is unavailable for independent replay. Original summary: ${parsed.summary}`;
-      } else if (!parsed.pocPath || !parsed.pocCommand) {
+      } else if (!resolvedPocPath || !parsed.pocCommand) {
         finalVerdict = "ENV_BLOCKED";
+        blockReason = "harness";
         replayPassed = false;
         finalSummary = `Downgraded from CONFIRMED to ENV_BLOCKED: missing reproducible POC_PATH or POC_COMMAND. Original summary: ${parsed.summary}`;
       } else {
-        const replay = await this.deps.sandboxRuntime.runDeterministicReplay({
-          claimId,
-          pocRelPath: parsed.pocPath,
-          command: parsed.pocCommand,
+        // Register engine-side replay phase in `child.activeTools` so Watchdog & Lead see live replay progress
+        // instead of firing false `idle_stall` at 240s while a 300s replay container is legitimately executing!
+        const replayToolKey = "__engine_deterministic_replay__";
+        const replayStartedAtMs = Date.now();
+        child.lastActivityAtMs = replayStartedAtMs;
+        child.activeTools.set(replayToolKey, {
+          toolCallId: replayToolKey,
+          toolName: "deterministic_replay",
+          argsPreview: parsed.pocCommand,
+          startedAtMs: replayStartedAtMs,
+          lastOutputAtMs: replayStartedAtMs,
+          liveTailLines: [`[flint] phase=deterministic_replay running clean-room offline replay for ${claimId}...`],
         });
+        const replayHeartbeat = setInterval(() => {
+          const track = child.activeTools.get(replayToolKey);
+          if (track) {
+            const now = Date.now();
+            track.lastOutputAtMs = now;
+            child.lastActivityAtMs = now;
+            const secs = Math.max(1, Math.round((now - replayStartedAtMs) / 1000));
+            this.appendTailLines(
+              track.liveTailLines,
+              `[flint] phase=deterministic_replay still executing clean-room replay for ${claimId} (${secs}s elapsed)...`,
+              50,
+            );
+          }
+        }, 15_000);
+        replayHeartbeat.unref();
+
+        let replay;
+        try {
+          replay = await this.deps.sandboxRuntime.runDeterministicReplay({
+            claimId,
+            pocRelPath: resolvedPocPath,
+            command: parsed.pocCommand,
+            mode: "final_gate",
+            signal,
+          });
+        } finally {
+          clearInterval(replayHeartbeat);
+          child.activeTools.delete(replayToolKey);
+          child.lastActivityAtMs = Date.now();
+        }
+
+        if (signal.aborted) {
+          throw new Error("aborted");
+        }
+
         replayExitCode = replay.exitCode;
         replayPassed = replay.passed;
         replayLogPath = replay.logPath;
@@ -1371,20 +1446,40 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           logPath: replay.logPath,
         });
 
+        if (!replay.passed && replay.infraFailure) {
+          // Do NOT misclassify a Docker/host startup outage as a terminal target ENV_BLOCKED!
+          // Keep the claim in `passed` (awaiting retry) and report retryable infra status to Lead.
+          return `Verifier Infra Failure for ${claimId}: clean-room replay container failed to start under host Docker congestion (NOT a PoC or target failure; see ${replay.logPath}). Claim remains \`passed\` (unverified) — respawn verifier once Docker pressure clears.`;
+        }
+
         if (!replay.passed) {
           finalVerdict = "ENV_BLOCKED";
+          blockReason = "harness";
           finalSummary = `Deterministic Replay FAILED (exit=${replay.exitCode}) — cannot promote to CONFIRMED. Inspect ${replay.logPath}. Original summary: ${parsed.summary}`;
         }
+      }
+    } else if (finalVerdict === "ENV_BLOCKED") {
+      const recentHasInfra = child.recentErrors.some((e) => e.detail.includes("[Flint Sandbox Infra:"));
+      const combinedText = `${parsed.summary} ${(parsed.missingDependencies ?? []).join(" ")}`;
+      if (recentHasInfra || /\[Flint Sandbox Infra:|container_start_timeout|sandbox.*wedged|sandbox.*unusable/i.test(combinedText)) {
+        blockReason = "infra";
+      } else if (/\b(?:windows|cmd\.exe|wine|macos|darwin|ios|android)\b/i.test(combinedText)) {
+        blockReason = "platform";
+      } else if ((parsed.missingDependencies ?? []).includes("unstructured verifier response")) {
+        blockReason = "harness";
+      } else {
+        blockReason = "target";
       }
     }
 
     const result = await this.deps.blackboard.recordVerificationResult({
       claimId,
       verdict: finalVerdict,
+      blockReason,
       agentId: record.agentId,
       model: record.model,
       tier: parsed.tier,
-      pocPath: parsed.pocPath,
+      pocPath: resolvedPocPath,
       pocCommand: parsed.pocCommand,
       pocSha256,
       pocBytes,
@@ -1399,7 +1494,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     });
     await this.refreshBoardCache();
 
-    return `Verifier Result for ${claimId}: ${result.verdict} [${result.tier}]${replayPassed !== undefined ? ` (replay=${replayPassed ? "PASS" : "FAIL"})` : ""} — ${result.summary}`;
+    return `Verifier Result for ${claimId}: ${result.verdict}${result.blockReason ? ` (${result.blockReason})` : ""} [${result.tier}]${replayPassed !== undefined ? ` (replay=${replayPassed ? "PASS" : "FAIL"})` : ""} — ${result.summary}`;
   }
 
   private async executeReadOnlyProbe(
@@ -1620,9 +1715,17 @@ export class AuditOrchestrator implements IAuditOrchestrator {
             child.consecutiveToolErrors = 0;
             if (ev.toolName === "sandbox_prepare") {
               child.consecutivePrepareErrors = 0;
+              child.lastAlertedPrepareErrorCount = 0;
               child.hasPrepareSucceeded = true;
+              this.resetChildWatchdogCooldown(child);
+            } else {
+              // Do NOT reset `failure_loop` backoff while unresolved `sandbox_prepare` failures remain!
+              this.resetChildWatchdogCooldown(child, "tool_stall");
+              this.resetChildWatchdogCooldown(child, "idle_stall");
+              if (child.consecutivePrepareErrors === 0) {
+                this.resetChildWatchdogCooldown(child, "failure_loop");
+              }
             }
-            this.resetChildWatchdogCooldown(child);
           }
         }
         const actionDetail = ev.isError
@@ -1730,6 +1833,14 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       if (child.artifactsWritten.length > 0) {
         lines.push(`Artifacts written so far: ${child.artifactsWritten.join(", ")}`);
       }
+      if (child.record.role === "verifier" && this.deps.sandboxRuntime?.getHostPressureSummary) {
+        const pressure = this.deps.sandboxRuntime.getHostPressureSummary();
+        if (pressure) {
+          lines.push(
+            `Host Docker pressure (shared across all active runs): ${pressure} — elevated latencies here reflect host disk/daemon queueing, NOT a broken single sandbox.`,
+          );
+        }
+      }
       if (child.record.role === "verifier" && this.deps.sandboxRuntime?.formatPeerEnvIndex) {
         const peerEnv = (await this.deps.sandboxRuntime.formatPeerEnvIndex().catch(() => ""))?.trim();
         if (peerEnv) {
@@ -1765,7 +1876,8 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     // 1. Failure loop (high-signal consecutive failures)
     if (
       !child.hasPrepareSucceeded &&
-      child.consecutivePrepareErrors >= this.watchdogCfg.consecutivePrepareErrorThreshold
+      child.consecutivePrepareErrors >= this.watchdogCfg.consecutivePrepareErrorThreshold &&
+      child.consecutivePrepareErrors > child.lastAlertedPrepareErrorCount
     ) {
       if (
         await triggerAlert(
@@ -1773,6 +1885,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           `sandbox_prepare failed ${child.consecutivePrepareErrors} consecutive times without a working snapshot.`,
         )
       ) {
+        child.lastAlertedPrepareErrorCount = child.consecutivePrepareErrors;
         return;
       }
     } else if (child.consecutiveToolErrors >= this.watchdogCfg.consecutiveToolErrorThreshold) {
@@ -1792,14 +1905,18 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         const silentMs = nowMs - tool.lastOutputAtMs;
         const runMs = nowMs - tool.startedAtMs;
         const phase = extractFlintPhase(tool.liveTailLines);
-        const isExpectedQuietPreparePhase =
-          tool.toolName === "sandbox_prepare" &&
-          (phase === "docker_commit" || phase === "wait_peer_build");
+        const isExpectedQuietPhase =
+          tool.toolName === "deterministic_replay" ||
+          (tool.toolName === "sandbox_prepare" &&
+            (phase === "docker_commit" ||
+              phase === "wait_commit_slot" ||
+              phase === "wait_docker_queue" ||
+              phase === "wait_peer_build"));
 
-        // `docker_commit` and `wait_peer_build` emit periodic heartbeats and naturally span several
-        // minutes on multi-GB layers: skip the 300s silent-stall alert to avoid killing healthy builds,
+        // `docker_commit`, admission queues, `wait_peer_build`, and engine `deterministic_replay`
+        // emit heartbeats and legitimately span several minutes: exempt from 300s silent-stall alert
         // while still keeping `toolLongRunCheckMs` active so true daemon deadlocks are never hidden.
-        if (!isExpectedQuietPreparePhase && silentMs >= this.watchdogCfg.toolSilentStallMs) {
+        if (!isExpectedQuietPhase && silentMs >= this.watchdogCfg.toolSilentStallMs) {
           if (
             await triggerAlert(
               "tool_stall",
@@ -1857,6 +1974,10 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       lines.push(
         `- ${child.record.agentId} (${child.record.role}${child.record.claimId ? ` ${child.record.claimId}` : ""}) [running ${elapsedSec}s | ${activePart}${errPart} | artifacts=${child.artifactsWritten.length}]`,
       );
+    }
+    const hostPressure = this.deps.sandboxRuntime?.getHostPressureSummary?.();
+    if (hostPressure) {
+      lines.push(`- [Host Docker Pressure] ${hostPressure}`);
     }
     return lines.length > 0 ? `## Active Children\n${lines.join("\n")}` : "";
   }
@@ -2047,22 +2168,31 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     const claim = await this.deps.blackboard.getClaim(claimId, false);
     if (!claim || claim.status === "confirmed" || claim.status === "refuted") return undefined;
 
+    const snap = this.deps.sandboxRuntime?.getPreparedSnapshot(claimId);
+    const tier: "L1" | "L2" = snap && snap.snapshotImage !== snap.baseImage ? "L2" : "L1";
+    const isInfraCancel =
+      child.recentErrors.some((e) => e.detail.includes("[Flint Sandbox Infra:")) ||
+      /docker|sandbox.*(?:timeout|wedged|unusable|overload|contention)|container_start/i.test(reason);
+
     await this.deps.blackboard.recordVerificationResult({
       claimId,
       verdict: "ENV_BLOCKED",
+      blockReason: isInfraCancel ? "infra" : "harness",
       agentId,
       model: child.record.model,
-      tier: "L2",
+      tier,
       summary: `Verification cancelled by Lead: ${reason}`,
-      missingDependencies: [reason],
       reportMarkdown: [
-        `# Verification Blocked (Cancelled by Lead)`,
+        `# Verification Halted (${isInfraCancel ? "Infrastructure / Sandbox Contention" : "Cancelled by Lead"})`,
         ``,
         `- Claim: ${claimId}`,
         `- Verifier: ${agentId} (${child.record.model})`,
+        `- Block Reason: ${isInfraCancel ? "infra" : "harness"}`,
         `- Reason: ${reason}`,
         ``,
-        `Static finding remains substantiated; dynamic verification was halted due to environment/build blocker.`,
+        isInfraCancel
+          ? `Dynamic verification was interrupted due to sandbox/Docker infrastructure contention (not a proven target blocker); re-run verification when host load clears.`
+          : `Dynamic verification was halted by Lead; static finding remains pending dynamic proof.`,
       ].join("\n"),
     });
     await this.refreshBoardCache();

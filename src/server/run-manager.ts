@@ -13,6 +13,7 @@ import type {
   SteerResponse,
 } from "../api/contract.js";
 import { buildAgentTrace, persistedEvents, readAgentTraceFromFile } from "../blackboard/events.js";
+import { reclaimOrphanedFlintContainers } from "../sandbox/docker-scheduler.js";
 import type {
   IAuditEventBus,
   IAuditOrchestrator,
@@ -76,7 +77,15 @@ export class RunManager {
   private readonly traceCache = new Map<string, { fingerprint: string; items: AgentTraceItem[] }>();
   private runsUpdateQueue: Promise<void> = Promise.resolve();
 
-  constructor(private readonly runner: IFlintRunner) {}
+  constructor(private readonly runner: IFlintRunner) {
+    // Reclaim orphaned `Created`/exited Flint containers left over from crashed/aborted prior runs on server startup.
+    if (!process.env.VITEST) {
+      void reclaimOrphanedFlintContainers({
+        excludeRunIds: this.liveRuns.keys(),
+        includeLegacyCreated: true,
+      }).catch(() => {});
+    }
+  }
 
   async listRuns(): Promise<RunSummary[]> {
     const [live, persisted] = await Promise.all([

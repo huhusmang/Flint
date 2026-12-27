@@ -82,7 +82,7 @@ export interface AgentSessionCreateOptions {
   onBlackboardWrite?: (
     kind: "fact" | "claim" | "note" | "verified" | "env_note",
     relPath: string,
-  ) => void;
+  ) => Promise<string | void> | string | void;
 }
 
 export type AgentSessionFactory = (opts: AgentSessionCreateOptions) => Promise<AgentSession>;

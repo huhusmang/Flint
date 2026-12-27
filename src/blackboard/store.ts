@@ -29,8 +29,70 @@ const TOUCHED_FILES_REL = ".touched-files.json";
 const REPORT_REL = "REPORT.md";
 const FACT_NAME_RE = /^(F-\d+)-(.+)\.md$/;
 const CLAIM_NAME_RE = /^(C-\d+)(\.v(\d+))?\.md$/;
+const CANONICAL_CLAIM_ID_RE = /^C-\d+$/i;
 const nowIso = () => new Date().toISOString();
 const oneLine = (value: string) => value.replace(/\s+/g, " ").trim();
+
+function normalizeClaimStem(ref: string): string {
+  const trimmed = ref.trim().replace(/^`|`$/g, "").replace(/^["']|["']$/g, "");
+  const firstToken = trimmed.split(/\s+/)[0] ?? trimmed;
+  const base = path.basename(firstToken);
+  return base
+    .replace(/\.md$/i, "")
+    .replace(/\.v\d+$/i, "")
+    .toLowerCase();
+}
+
+function resolveExistingClaimByRef(claims: ClaimRecord[], ref?: string): ClaimRecord | undefined {
+  if (!ref) return undefined;
+  const canonicalMatch = ref.match(/\b(C-\d+)\b/i);
+  if (canonicalMatch) {
+    const byId = claims.find((c) => c.id.toUpperCase() === canonicalMatch[1].toUpperCase());
+    if (byId) return byId;
+  }
+  const targetStem = normalizeClaimStem(ref);
+  if (!targetStem) return undefined;
+  return claims.find((c) => {
+    if (c.id.toLowerCase() === targetStem) return true;
+    if (normalizeClaimStem(c.relPath) === targetStem) return true;
+    return (c.previousRelPaths ?? []).some((p) => normalizeClaimStem(p) === targetStem);
+  });
+}
+
+function archiveExistingFileSync(filePath: string): void {
+  if (!fs.existsSync(filePath)) return;
+  const dir = path.dirname(filePath);
+  const ext = path.extname(filePath);
+  const stem = path.basename(filePath, ext);
+  for (let i = 1; i <= 99; i += 1) {
+    const archived = path.join(dir, `${stem}.prev-${i}${ext}`);
+    if (!fs.existsSync(archived)) {
+      try {
+        fs.renameSync(filePath, archived);
+      } catch {
+        // non-fatal
+      }
+      return;
+    }
+  }
+}
+
+/**
+ * Derives a claim-local PoC path from `POC_COMMAND` when a Verifier omits `POC_PATH:`
+ * but explicitly invokes `/audit/verified/<CLAIM_ID>/<file>` or `verified/<CLAIM_ID>/<file>`.
+ */
+export function derivePocPathFromCommand(command?: string, claimId?: string): string | undefined {
+  if (!command) return undefined;
+  const safeClaim = claimId ? claimId.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 64) : undefined;
+  const pattern = safeClaim
+    ? new RegExp(
+        `(?:/audit/)?(verified/${safeClaim.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/[^\\s"'\`;&|<>)]+)`,
+      )
+    : /(?:\/audit\/)?(verified\/[A-Za-z0-9._-]+\/[^\s"'`;&|<>)]+)/;
+  const match = command.match(pattern);
+  if (!match?.[1]) return undefined;
+  return match[1].replace(/[.,;:]+$/, "");
+}
 
 export function extractAnchors(markdown: string): string[] {
   return [...new Set(markdown.match(/(?:[\w@.+-]+\/)*[\w@.+-]+\.[a-zA-Z0-9]+:[1-9]\d*\b/g) ?? [])];
@@ -85,17 +147,24 @@ export function parseClaimMarkdown(content: string, filename = "claim.md") {
     title.match(/\[(?:SEVERITY:\s*)?(critical|high|medium|low)\]/i)?.[1]?.toLowerCase() ??
     content.match(/\[(?:SEVERITY:\s*)?(critical|high|medium|low)\]/i)?.[1]?.toLowerCase();
   const rawResubmit = field(content, "resubmit(?:[ _-]?of)?(?:[ _-]?claim[ _-]?id)?");
-  const resubmitId =
-    rawResubmit?.match(/\b(C-\d+)\b/i)?.[1]?.toUpperCase() ??
-    rawResubmit ??
-    path.basename(filename).match(/^(C-\d+)\.v\d+\.md$/i)?.[1]?.toUpperCase();
+  const filenameVMatch = path.basename(filename).match(/^(.+)\.v(\d+)\.md$/i);
+  const resubmitRef = rawResubmit ?? filenameVMatch?.[1];
+  const resubmitCanonical = resubmitRef?.match(/\b(C-\d+)\b/i)?.[1]?.toUpperCase();
+  const headLines = content.split(/\r?\n/).slice(0, 8).join("\n");
+  const withdrawnStatus = field(headLines, "status");
+  const isWithdrawn =
+    /^withdrawn\b/i.test(withdrawnStatus ?? "") ||
+    /^#{1,3}\s*\[?\s*withdrawn\b/im.test(headLines) ||
+    /^withdrawn\s*[:：-]/im.test(headLines);
   const cleanTitle = title.replace(/^\[(?:SEVERITY:\s*)?(?:critical|high|medium|low)\]\s*/i, "").trim() || title;
   return {
     title: cleanTitle,
     anchors,
     content,
     severity: (severity?.match(/^(critical|high|medium|low)\b/)?.[1] ?? "medium") as Severity,
-    resubmitOfClaimId: resubmitId,
+    resubmitOfClaimId: resubmitCanonical ?? resubmitRef,
+    resubmitRef,
+    isWithdrawn,
   };
 }
 
@@ -527,13 +596,35 @@ export class BlackboardStore implements IBlackboardStore {
       const { meta, content } = parseStored<ClaimRecord>(this.read(relPath));
       const parsed = parseClaimMarkdown(content, name);
 
-      const rawId =
-        meta?.id ??
-        parsed.resubmitOfClaimId ??
-        match?.[1] ??
-        nextSequentialId(dir, "C", [...byId.values()].map((c) => c.id));
-      const previous = byId.get(rawId.toUpperCase());
-      const id = previous?.id ?? rawId;
+      const currentClaims = [...byId.values()];
+      const matchedPrevious =
+        (meta?.id ? byId.get(meta.id.toUpperCase()) : undefined) ??
+        resolveExistingClaimByRef(currentClaims, parsed.resubmitRef) ??
+        (match?.[1] ? byId.get(match[1].toUpperCase()) : undefined);
+
+      if (matchedPrevious && parsed.isWithdrawn) {
+        matchedPrevious.status = "rejected";
+        matchedPrevious.withdrawnReason = oneLine(parsed.title || "Withdrawn by investigator");
+        matchedPrevious.previousRelPaths = [
+          ...new Set([...(matchedPrevious.previousRelPaths ?? []), relPath]),
+        ];
+        matchedPrevious.updatedAt = fs.statSync(filePath).mtime.toISOString();
+        byRelPath.add(relPath);
+        changed = true;
+        continue;
+      }
+
+      const candidateId =
+        matchedPrevious?.id ??
+        (meta?.id && CANONICAL_CLAIM_ID_RE.test(meta.id) ? meta.id.toUpperCase() : undefined) ??
+        (match?.[1] && CANONICAL_CLAIM_ID_RE.test(match[1]) ? match[1].toUpperCase() : undefined) ??
+        nextSequentialId(
+          dir,
+          "C",
+          currentClaims.map((c) => c.id),
+        );
+      const previous = matchedPrevious ?? byId.get(candidateId.toUpperCase());
+      const id = previous?.id ?? candidateId;
       const version = previous ? previous.version + 1 : match?.[3] ? Number(match[3]) : meta?.version ?? 1;
       if (version > 2) continue;
       if (previous && previous.version >= version && previous.relPath === relPath) continue;
@@ -651,15 +742,39 @@ export class BlackboardStore implements IBlackboardStore {
     }
 
     const baseMatch = CLAIM_NAME_RE.exec(path.basename(normalizedRel));
-    const targetResubmitId = parsed.resubmitOfClaimId;
-    const rawId =
-      meta?.id ??
-      targetResubmitId ??
-      baseMatch?.[1] ??
-      nextSequentialId(this.file("claims"), "C", claims.map((c) => c.id));
+    const matchedPrevious =
+      (meta?.id ? claims.find((c) => c.id.toUpperCase() === meta.id!.toUpperCase()) : undefined) ??
+      resolveExistingClaimByRef(claims, parsed.resubmitRef) ??
+      (baseMatch?.[1] ? claims.find((c) => c.id.toUpperCase() === baseMatch[1].toUpperCase()) : undefined);
 
-    const previous = claims.find((c) => c.id.toUpperCase() === rawId.toUpperCase());
-    const id = previous?.id ?? rawId;
+    if (matchedPrevious && parsed.isWithdrawn) {
+      if (matchedPrevious.status !== "confirmed") {
+        matchedPrevious.status = "rejected";
+        matchedPrevious.withdrawnReason = oneLine(parsed.title || "Withdrawn by investigator");
+        matchedPrevious.previousRelPaths = [
+          ...new Set([...(matchedPrevious.previousRelPaths ?? []), normalizedRel]),
+        ];
+        matchedPrevious.updatedAt = nowIso();
+        this.saveIndex(claims);
+      }
+      return { ...matchedPrevious };
+    }
+
+    // Hard ID invariant: never let raw slugs or `.md` filenames become ClaimRecord.id!
+    const canonicalFromMeta = meta?.id && CANONICAL_CLAIM_ID_RE.test(meta.id) ? meta.id.toUpperCase() : undefined;
+    const canonicalFromName =
+      baseMatch?.[1] && CANONICAL_CLAIM_ID_RE.test(baseMatch[1]) ? baseMatch[1].toUpperCase() : undefined;
+    const id =
+      matchedPrevious?.id ??
+      canonicalFromMeta ??
+      canonicalFromName ??
+      nextSequentialId(
+        this.file("claims"),
+        "C",
+        claims.map((c) => c.id),
+      );
+
+    const previous = matchedPrevious ?? claims.find((c) => c.id.toUpperCase() === id.toUpperCase());
     if (previous && previous.version >= 2) {
       throw new Error(`Claim ${id} already reached v2; resubmission cap exceeded.`);
     }
@@ -840,6 +955,8 @@ export class BlackboardStore implements IBlackboardStore {
     const relReport = `verified/${safeId}/verification.md`;
     const reportPath = this.file(relReport);
     fs.mkdirSync(path.dirname(reportPath), { recursive: true, mode: 0o700 });
+    // Lossless persistence: archive prior verification.md before writing a newer attempt
+    archiveExistingFileSync(reportPath);
     this.replace(relReport, reconcileAuthoritativeVerificationMarkdown(input.reportMarkdown, input));
 
     // Keep optional verifier-authored verified/<C>/verdict.md consistent when engine overrides CONFIRMED -> ENV_BLOCKED/REFUTED.
@@ -860,6 +977,7 @@ export class BlackboardStore implements IBlackboardStore {
     const result: VerificationRecord = {
       claimId: input.claimId,
       verdict: input.verdict,
+      ...(input.blockReason ? { blockReason: input.blockReason } : {}),
       agentId: input.agentId,
       model: input.model,
       tier: input.tier,
