@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { AgentTraceItem } from "../api/contract.js";
@@ -31,6 +32,85 @@ export function auditPath(root: string, relative: string): string {
     }
   }
   return current;
+}
+
+export interface SafeAtomicWriteOptions {
+  /** If true and target is a real regular file (not a symlink/hardlink), archive it to `<stem>.prev-N<ext>` before replacing. */
+  archivePrevious?: boolean;
+  /** File mode for the newly created atomic file. Default: `0o600`. */
+  mode?: number;
+}
+
+/**
+ * Symlink-proof atomic file write inside `/audit` (closes dangling-symlink arbitrary host file creation).
+ * 1. Canonicalizes `auditRoot` via `realpathSync` and validates every parent directory component via `auditPath`
+ *    (rejecting symlinks, `..`, NUL, and multi-link aliases).
+ * 2. Inspects target via `lstatSync` (NEVER `existsSync`/`access` which follow dangling symlinks!):
+ *    - If target is a symlink or hardlink (`nlink > 1`), removes the untrusted link without following it
+ *      (never archives a symlink, never writes through it!).
+ *    - If `archivePrevious` and target is a genuine regular file (`nlink === 1`), moves it to `<stem>.prev-N<ext>`.
+ * 3. Writes to an `O_CREAT | O_EXCL` (`flag: "wx"`) sibling temp file and atomically `renameSync`s into place.
+ */
+export function safeAtomicWriteAuditFileSync(
+  auditRootInput: string,
+  relPath: string,
+  content: string,
+  opts?: SafeAtomicWriteOptions,
+): string {
+  const auditRoot = fs.realpathSync(auditRootInput);
+  const normalizedRel = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const dirRel = path.posix.dirname(normalizedRel);
+  const baseName = path.posix.basename(normalizedRel);
+  if (!baseName || baseName === "." || baseName === ".." || baseName.includes("\0")) {
+    throw new Error(`Unsafe audit filename: ${relPath}`);
+  }
+
+  const parentDir = dirRel && dirRel !== "." ? auditPath(auditRoot, dirRel) : auditRoot;
+  fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  // Re-validate parent directory after creation to guard against TOCTOU symlink swaps
+  if (dirRel && dirRel !== ".") {
+    auditPath(auditRoot, dirRel);
+  }
+
+  const target = path.join(parentDir, baseName);
+  const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (stat) {
+    if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink !== 1)) {
+      // Unlink untrusted link directly instead of following or archiving it
+      fs.unlinkSync(target);
+    } else if (stat.isDirectory()) {
+      throw new Error(`Unsafe audit write target is a directory: ${relPath}`);
+    } else if (opts?.archivePrevious && stat.isFile()) {
+      const ext = path.extname(baseName);
+      const stem = path.basename(baseName, ext);
+      for (let i = 1; i <= 99; i += 1) {
+        const archived = path.join(parentDir, `${stem}.prev-${i}${ext}`);
+        const archStat = fs.lstatSync(archived, { throwIfNoEntry: false });
+        if (!archStat) {
+          fs.renameSync(target, archived);
+          break;
+        }
+      }
+    }
+  }
+
+  const tmp = path.join(parentDir, `.${baseName}.${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(tmp, content, { flag: "wx", mode: opts?.mode ?? 0o600 });
+    fs.renameSync(tmp, target);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  return target;
+}
+
+export async function safeAtomicWriteAuditFile(
+  auditRootInput: string,
+  relPath: string,
+  content: string,
+  opts?: SafeAtomicWriteOptions,
+): Promise<string> {
+  return safeAtomicWriteAuditFileSync(auditRootInput, relPath, content, opts);
 }
 
 export interface PersistedEventScanOptions {

@@ -46,6 +46,7 @@ import {
   SEVERITY_LABELS,
   SEVERITY_ORDER,
   VERIFICATION_LABELS,
+  VERIFICATION_PROOF_MODE_LABELS,
   VERIFICATION_TIER_LABELS,
   claimKey,
   claimStatusLabel,
@@ -565,8 +566,12 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                   variant={confirmed ? "secondary" : "primary"}
                   icon={<FlaskConical className="size-3.5" />}
                   loading={verifying}
-                  disabled={claim.status === "verifying"}
-                  title="在断网容器内独立复现并生成可重跑 PoC"
+                  disabled={claim.status === "verifying" || runLive}
+                  title={
+                    runLive
+                      ? "当前运行尚未结束，请等待完成或中止后再执行按需验证"
+                      : "在断网容器内独立复现并生成可重跑 PoC"
+                  }
                   onClick={() => void verify()}
                 >
                   {verification ? "重新验证" : "动态验证"}
@@ -651,6 +656,12 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
               <>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <VerificationPill verdict={verification.verdict} />
+                  {verification.verdict === "ENV_BLOCKED" && verification.blockReason === "infra" ? (
+                    <Pill tone="warn">基础设施受阻</Pill>
+                  ) : null}
+                  {verification.proofMode ? (
+                    <Pill tone="neutral">{VERIFICATION_PROOF_MODE_LABELS[verification.proofMode]}</Pill>
+                  ) : null}
                   <Pill tone="neutral">{VERIFICATION_TIER_LABELS[verification.tier]}</Pill>
                   <span className="font-mono text-[11.5px] text-faint">{verification.model}</span>
                   <span className="font-mono text-[11.5px] tabular-nums text-faint">

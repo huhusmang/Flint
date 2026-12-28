@@ -21,6 +21,12 @@ const STATUS_ORDER: Record<string, number> = {
   duplicate: 9,
 };
 
+const PROOF_MODE_LABELS: Record<string, string> = {
+  real_service: "真实服务",
+  direct_import: "直接导入",
+  extracted_harness: "源码抽取验证",
+};
+
 export interface GenerateReportInput {
   config: AuditConfig;
   telemetry: TelemetrySnapshot;
@@ -117,9 +123,12 @@ export function generateAuditReport(input: GenerateReportInput): string {
       `| :--- | :---: | :---: | :--- | :--- | :--- |`,
     );
     for (const c of actionable) {
+      const proofLabel = c.verification?.proofMode ? PROOF_MODE_LABELS[c.verification.proofMode] : undefined;
       const badge =
         c.status === "confirmed"
-          ? "**CONFIRMED**"
+          ? proofLabel
+            ? `**CONFIRMED** (${proofLabel})`
+            : "**CONFIRMED**"
           : c.status === "env_blocked"
             ? c.verification?.blockReason === "infra"
               ? "`ENV_BLOCKED (INFRA)`"
@@ -156,8 +165,11 @@ export function generateAuditReport(input: GenerateReportInput): string {
       }
       if (c.verification) {
         const blockTag = c.verification.blockReason ? ` (${c.verification.blockReason})` : "";
+        const proofDetail = c.verification.proofMode
+          ? ` · 验证形态：${PROOF_MODE_LABELS[c.verification.proofMode] ?? c.verification.proofMode}`
+          : "";
         lines.push(
-          `- **动态验证官裁决**：\`${c.verification.verdict}\`${blockTag} [${c.verification.tier}] — ${c.verification.summary}`,
+          `- **动态验证官裁决**：\`${c.verification.verdict}\`${blockTag} [${c.verification.tier}]${proofDetail} — ${c.verification.summary}`,
         );
         if (c.verification.pocPath) {
           const hashPart = c.verification.pocSha256

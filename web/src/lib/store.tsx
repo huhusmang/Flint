@@ -18,6 +18,12 @@ import { api, mergeTelemetry, normalizeRunDetail, normalizeRuns } from "./api";
 import { claimKey, findClaim, recomputeSummary } from "./derive";
 import { errorMessage, isAbortError, scrubHostPaths } from "./errors";
 import { buildRoute, parseRoute, routeTitle, type ParsedRoute } from "./router";
+import {
+  applyBackfillEvents,
+  applyLiveStreamEvent,
+  type StreamItem,
+  type TimelineEntry,
+} from "./stream-reducer";
 import { FlintSocket, type WsStatus } from "./ws";
 import type {
   AdversaryVerdict,
@@ -26,12 +32,12 @@ import type {
   ClaimStatus,
   FactRecord,
   FlintEvent,
-  FlintEventType,
   NoteRecord,
   RoleName,
   Severity,
   VerificationVerdict,
 } from "../types/domain";
+export type { StreamItem, TimelineEntry } from "./stream-reducer";
 import type { ProjectRecord, RunDetail, RunSummary, WsServerMessage } from "../types/contract";
 import type { InboxTab } from "./derive";
 
@@ -66,25 +72,6 @@ export interface ChatIntent {
 }
 
 export type LiveCenterTab = "map" | "timeline" | "board" | "stream" | "report";
-
-export type StreamItem =
-  | { id: number; kind: "text"; text: string }
-  | { id: number; kind: "thinking"; text: string }
-  | {
-      id: number;
-      kind: "tool";
-      toolName: string;
-      argsPreview: string;
-      resultPreview?: string;
-      isError?: boolean;
-      done: boolean;
-      ts: string;
-    };
-
-export interface TimelineEntry {
-  key: string;
-  event: FlintEvent;
-}
 
 export type ToastTone = "ok" | "danger" | "warn" | "info";
 
@@ -137,6 +124,8 @@ export interface AppState {
   lastEventSeq: number;
   /** Highest event seq already covered by a persisted backfill. */
   backfilledSeq: number;
+  /** Exact set of already-applied event seqs so early live WS events never mask older HTTP backfill pages. */
+  seenEventSeqs: Set<number>;
   streams: Record<string, StreamItem[]>;
   budgetWarning: BudgetWarning | null;
   inbox: InboxFilter;
@@ -179,22 +168,10 @@ type Action =
   | { type: "toast_push"; toast: Toast }
   | { type: "toast_dismiss"; id: number };
 
-const MAX_TIMELINE = 5000;
-const MAX_STREAM_ITEMS = 2000;
-
-const TIMELINE_SKIP = new Set<FlintEventType>([
-  "agent_text_delta",
-  "agent_thinking_delta",
-  "agent_tool_start",
-  "agent_tool_end",
-  "telemetry_updated",
-]);
-
-let streamSeq = 0;
 let toastSeq = 0;
 let chatNonce = 0;
 
-function createInitialState(): AppState {
+export function createInitialState(): AppState {
   const initialRoute =
     typeof window !== "undefined"
       ? parseRoute(window.location.pathname, window.location.search)
@@ -222,6 +199,7 @@ function createInitialState(): AppState {
     timeline: [],
     lastEventSeq: 0,
     backfilledSeq: 0,
+    seenEventSeqs: new Set<number>(),
     streams: {},
     budgetWarning: null,
     inbox: {
@@ -237,84 +215,6 @@ function createInitialState(): AppState {
     chatIntent: null,
     toasts: [],
   };
-}
-
-function capStream(items: StreamItem[]): StreamItem[] {
-  return items.length > MAX_STREAM_ITEMS ? items.slice(items.length - MAX_STREAM_ITEMS) : items;
-}
-
-function appendStreamText(
-  streams: Record<string, StreamItem[]>,
-  agentId: string,
-  kind: "text" | "thinking",
-  delta: string,
-): Record<string, StreamItem[]> {
-  if (!delta) return streams;
-  const list = streams[agentId] ?? [];
-  const last = list[list.length - 1];
-  if (last && last.kind === kind) {
-    const merged = [...list.slice(0, -1), { ...last, text: last.text + delta }];
-    return { ...streams, [agentId]: capStream(merged) };
-  }
-  return {
-    ...streams,
-    [agentId]: capStream([...list, { id: ++streamSeq, kind, text: delta }]),
-  };
-}
-
-function pushStreamTool(
-  streams: Record<string, StreamItem[]>,
-  agentId: string,
-  toolName: string,
-  argsPreview: string,
-  ts: string,
-): Record<string, StreamItem[]> {
-  const list = streams[agentId] ?? [];
-  const item: StreamItem = {
-    id: ++streamSeq,
-    kind: "tool",
-    toolName,
-    argsPreview,
-    done: false,
-    ts,
-  };
-  return { ...streams, [agentId]: capStream([...list, item]) };
-}
-
-function completeStreamTool(
-  streams: Record<string, StreamItem[]>,
-  agentId: string,
-  toolName: string,
-  isError: boolean,
-  resultPreview: string,
-): Record<string, StreamItem[]> {
-  const list = streams[agentId] ?? [];
-  for (let index = list.length - 1; index >= 0; index -= 1) {
-    const item = list[index];
-    if (item && item.kind === "tool" && item.toolName === toolName && !item.done) {
-      const next = [...list];
-      next[index] = { ...item, done: true, isError, resultPreview };
-      return { ...streams, [agentId]: next };
-    }
-  }
-  const fallback: StreamItem = {
-    id: ++streamSeq,
-    kind: "tool",
-    toolName,
-    argsPreview: "",
-    resultPreview,
-    isError,
-    done: true,
-    ts: new Date().toISOString(),
-  };
-  return { ...streams, [agentId]: capStream([...list, fallback]) };
-}
-
-function appendTimeline(timeline: TimelineEntry[], event: FlintEvent): TimelineEntry[] {
-  const key = `${event.runId}:${event.seq}:${event.type}`;
-  if (timeline.some((entry) => entry.key === key)) return timeline;
-  const next = [...timeline, { key, event }];
-  return next.length > MAX_TIMELINE ? next.slice(next.length - MAX_TIMELINE) : next;
 }
 
 function patchAgent(
@@ -685,50 +585,20 @@ function withDetail(state: AppState, update: (detail: RunDetail) => RunDetail): 
 
 function applyEvent(state: AppState, event: FlintEvent): AppState {
   if (!state.detail || event.runId !== state.activeRunId) return state;
-  // Already covered by a persisted backfill: applying it twice would duplicate stream items.
-  if (event.seq <= state.backfilledSeq) return state;
+  const reduced = applyLiveStreamEvent(state, event);
+  if (!reduced) return state;
 
-  const lastEventSeq = Math.max(state.lastEventSeq, event.seq);
-
-  switch (event.type) {
-    case "agent_text_delta":
-      return {
-        ...state,
-        lastEventSeq,
-        streams: appendStreamText(state.streams, event.agentId, "text", event.delta),
-      };
-    case "agent_thinking_delta":
-      return {
-        ...state,
-        lastEventSeq,
-        streams: appendStreamText(state.streams, event.agentId, "thinking", event.delta),
-      };
-    case "agent_tool_start":
-      return {
-        ...state,
-        lastEventSeq,
-        streams: pushStreamTool(state.streams, event.agentId, event.toolName, event.argsPreview, event.ts),
-      };
-    case "agent_tool_end":
-      return {
-        ...state,
-        lastEventSeq,
-        streams: completeStreamTool(
-          state.streams,
-          event.agentId,
-          event.toolName,
-          event.isError,
-          event.resultPreview,
-        ),
-      };
-    default:
-      break;
+  if (
+    event.type === "agent_text_delta" ||
+    event.type === "agent_thinking_delta" ||
+    event.type === "agent_tool_start" ||
+    event.type === "agent_tool_end"
+  ) {
+    return { ...state, ...reduced };
   }
 
   const next = withDetail(state, (detail) => reduceDetailEvent(detail, event));
-  const extra: Partial<AppState> = { lastEventSeq };
-
-  if (!TIMELINE_SKIP.has(event.type)) extra.timeline = appendTimeline(state.timeline, event);
+  const extra: Partial<AppState> = { ...reduced };
 
   switch (event.type) {
     case "budget_warning":
@@ -765,6 +635,7 @@ function applyRunSelection(state: AppState, runId: string | null): AppState {
     timeline: [],
     lastEventSeq: 0,
     backfilledSeq: 0,
+    seenEventSeqs: new Set<number>(),
     streams: {},
     budgetWarning: null,
     liveAgentId: null,
@@ -772,7 +643,7 @@ function applyRunSelection(state: AppState, runId: string | null): AppState {
   };
 }
 
-function reducer(state: AppState, action: Action): AppState {
+export function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
     case "navigate":
       return { ...state, view: action.view, urlSyncMode: action.replace ? "replace" : "push" };
@@ -884,40 +755,8 @@ function reducer(state: AppState, action: Action): AppState {
         : state;
     case "events_backfilled": {
       if (action.runId !== state.activeRunId) return state;
-      // Everything at or below the floor was already applied, either from the live
-      // WebSocket stream or from an earlier backfill page — never hydrate it twice.
-      const floor = Math.max(state.lastEventSeq, state.backfilledSeq);
-      let nextTimeline = [...state.timeline];
-      let nextStreams = { ...state.streams };
-      let maxSeq = state.backfilledSeq;
-      for (const ev of action.events) {
-        maxSeq = Math.max(maxSeq, ev.seq);
-        if (ev.seq <= floor) continue;
-        switch (ev.type) {
-          case "agent_text_delta":
-            nextStreams = appendStreamText(nextStreams, ev.agentId, "text", ev.delta);
-            break;
-          case "agent_thinking_delta":
-            nextStreams = appendStreamText(nextStreams, ev.agentId, "thinking", ev.delta);
-            break;
-          case "agent_tool_start":
-            nextStreams = pushStreamTool(nextStreams, ev.agentId, ev.toolName, ev.argsPreview, ev.ts);
-            break;
-          case "agent_tool_end":
-            nextStreams = completeStreamTool(nextStreams, ev.agentId, ev.toolName, ev.isError, ev.resultPreview);
-            break;
-          default:
-            break;
-        }
-        if (!TIMELINE_SKIP.has(ev.type)) {
-          nextTimeline.push({ key: `${ev.runId}:${ev.seq}:${ev.type}`, event: ev });
-        }
-      }
-      nextTimeline.sort((a, b) => a.event.seq - b.event.seq);
-      if (nextTimeline.length > MAX_TIMELINE) {
-        nextTimeline = nextTimeline.slice(nextTimeline.length - MAX_TIMELINE);
-      }
-      return { ...state, timeline: nextTimeline, streams: nextStreams, backfilledSeq: maxSeq };
+      const reduced = applyBackfillEvents(state, action.events);
+      return { ...state, ...reduced };
     }
     case "event":
       return applyEvent(state, action.event);

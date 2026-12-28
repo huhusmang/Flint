@@ -495,7 +495,10 @@ export class StaticSandboxRunner {
 
     if (backend === "bwrap") {
       const bwrapArgs = await this.buildBwrapArgs(opts.command, opts.cwd);
+      // P0-1 FIX: Pass SAFE_SANDBOX_ENV to `bwrap` itself so PID 1 (`/proc/1/environ` inside `--unshare-pid`)
+      // NEVER inherits host `process.env` (API keys, proxy credentials, host paths)!
       return this.spawnControlled("bwrap", bwrapArgs, {
+        env: SAFE_SANDBOX_ENV,
         timeoutSec: opts.timeoutSec,
         signal: opts.signal,
         onData: opts.onData,

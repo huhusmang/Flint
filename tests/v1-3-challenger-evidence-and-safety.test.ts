@@ -17,6 +17,7 @@ import { AuditOrchestrator } from "../src/scheduler/orchestrator.js";
 import type { AgentSession, AgentSessionFactory, SessionStreamEvent } from "../src/session/types.js";
 import { TelemetryTracker } from "../src/telemetry.js";
 import type { AuditConfig, FlintEvent } from "../src/types.js";
+import { HAS_DOCKER } from "./helpers/docker-probe.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -359,9 +360,7 @@ describe("Flint V1.3 Challenger, Fact Supersede, Cancel Guard, Salvage & Evidenc
     expect(allWakeText).toContain("Challenger spotted missing check");
   }, 15_000);
 
-  it("3. Real Docker: Deterministic Replay computes SHA-256 of PoC & replay.log and embeds hashes into replay.log & REPORT.md", async () => {
-    const dockerOk = (await detectStaticSandboxBackend("docker", true)) === "docker";
-    if (!dockerOk) return;
+  it.skipIf(!HAS_DOCKER)("3. Real Docker: Deterministic Replay computes SHA-256 of PoC & replay.log and embeds hashes into replay.log & REPORT.md", async () => {
 
     const runId = `v13-sha-${Date.now()}`;
     const runtime = new DockerVerifierRuntime({

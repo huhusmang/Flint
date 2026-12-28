@@ -17,17 +17,9 @@ import type { AgentSession, AgentSessionFactory, SessionStreamEvent } from "../s
 import { TelemetryTracker } from "../src/telemetry.js";
 import { createVerifierReplayCheckHandler } from "../src/tools/handlers.js";
 import type { AuditConfig } from "../src/types.js";
+import { HAS_DOCKER } from "./helpers/docker-probe.js";
 
 const execFileAsync = promisify(execFile);
-
-async function isDockerAvailable(): Promise<boolean> {
-  try {
-    await execFileAsync("docker", ["info", "--format", "{{.ServerVersion}}"], { timeout: 5000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 async function pickLocalBaseImage(): Promise<string> {
   for (const candidate of ["node:22-slim", "python:3.12-slim", "python:3.11-slim", "alpine:3.20"]) {
@@ -97,8 +89,7 @@ describe("Flint V1.8 Verifier Sandbox Parity, Single-Flight Provisioning & Claim
     expect(joined).not.toContain("secretpass");
   });
 
-  it("2. Real Docker: non-root --tmpfs /work is writable, verify_poc_replay catches EROFS before exit and lets Verifier self-heal without touching final replay.log", async () => {
-    if (!(await isDockerAvailable())) return;
+  it.skipIf(!HAS_DOCKER)("2. Real Docker: non-root --tmpfs /work is writable, verify_poc_replay catches EROFS before exit and lets Verifier self-heal without touching final replay.log", async () => {
     const baseImage = await pickLocalBaseImage();
     const runId = `v18-parity-${Date.now()}`;
     const runtime = new DockerVerifierRuntime({
@@ -174,8 +165,7 @@ describe("Flint V1.8 Verifier Sandbox Parity, Single-Flight Provisioning & Claim
     }
   }, 60_000);
 
-  it("3. Real Docker: ref-counted single-flight prepareSnapshot survives cancelling caller A while B finishes, preserves /tmp & Go VCS defaults, never bakes proxy envs, and cleanup() leaks zero images", async () => {
-    if (!(await isDockerAvailable())) return;
+  it.skipIf(!HAS_DOCKER)("3. Real Docker: ref-counted single-flight prepareSnapshot survives cancelling caller A while B finishes, preserves /tmp & Go VCS defaults, never bakes proxy envs, and cleanup() leaks zero images", async () => {
     const baseImage = await pickLocalBaseImage();
     const runId = `v18-singleflight-${Date.now()}`;
     const runtime = new DockerVerifierRuntime({

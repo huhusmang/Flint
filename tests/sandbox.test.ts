@@ -8,6 +8,7 @@ import { DockerVerifierRuntime } from "../src/sandbox/docker.js";
 import { buildVirtualSkillMounts, discoverSkillsFromDirs } from "../src/roles/skills.js";
 import { buildRoleSystemPrompt } from "../src/roles/contracts.js";
 import { createPiAgentSessionFactory } from "../src/session/pi-session.js";
+import { HAS_DOCKER } from "./helpers/docker-probe.js";
 
 describe("Flint Security Boundaries, Sandboxes & Pi SDK Integration", () => {
   let tmpRoot: string;
@@ -217,9 +218,7 @@ describe("Flint Security Boundaries, Sandboxes & Pi SDK Integration", () => {
     await session.dispose();
   });
 
-  it("executes offline Docker Deterministic Replay check when Docker is available", async () => {
-    const dockerCheck = await detectStaticSandboxBackend("docker");
-    if (dockerCheck !== "docker") return;
+  it.skipIf(!HAS_DOCKER)("executes offline Docker Deterministic Replay check when Docker is available", async () => {
 
     // Only run if a minimal alpine or node image is already pulled locally (avoid network dependency in unit tests)
     const runtime = new DockerVerifierRuntime({

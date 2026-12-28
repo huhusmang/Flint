@@ -298,18 +298,48 @@ export async function removeContainerConfirmed(
   return false;
 }
 
+function isPidPhysicallyDead(rawPid: string | undefined): boolean {
+  if (!rawPid) return false;
+  const pid = Number.parseInt(rawPid.trim(), 10);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false; // Process is alive
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    // ONLY `ESRCH` proves the process no longer exists; `EPERM` means alive under another user!
+    return code === "ESRCH";
+  }
+}
+
 /**
- * Sweeps stale Flint containers (`Created` or exited/dead containers from crashed/aborted runs)
- * while strictly excluding any currently live run IDs.
+ * Sweeps stale Flint containers from crashed/aborted prior processes while strictly protecting
+ * containers owned by any live Flint process:
+ * - Containers with `flint.owner_pid`: reclaimed ONLY when that PID is physically dead (`ESRCH`),
+ *   including leaked `running` persistent keepalive containers!
+ * - Legacy unlabeled/PID-less `Created`/exited containers: reclaimed only if not excluded and older
+ *   than `minLegacyAgeMs` (default 5 min) so concurrent live startups are never touched.
  */
 export async function reclaimOrphanedFlintContainers(opts?: {
   excludeRunIds?: Iterable<string>;
   includeLegacyCreated?: boolean;
+  minLegacyAgeMs?: number;
 }): Promise<{ removed: number; failed: number }> {
   const excluded = new Set<string>(opts?.excludeRunIds ?? []);
+  const minLegacyAgeMs = Math.max(0, opts?.minLegacyAgeMs ?? 5 * 60_000);
+  const nowMs = Date.now();
   const targets = new Set<string>();
 
-  // 1. All label-managed containers whose run_id is not active
+  const parseAgeOk = (createdRaw: string | undefined): boolean => {
+    if (!createdRaw || minLegacyAgeMs === 0) return true;
+    // Docker `{{.CreatedAt}}` format e.g. `2026-12-26 17:13:33 +0000 UTC`
+    const normalized = createdRaw.replace(/\s+[A-Z]{2,5}$/, "").replace(" ", "T");
+    const ts = Date.parse(normalized);
+    if (!Number.isFinite(ts)) return true;
+    return nowMs - ts >= minLegacyAgeMs;
+  };
+
+  // 1. All label-managed containers
   try {
     const { stdout } = await execFileAsync(
       "docker",
@@ -319,17 +349,30 @@ export async function reclaimOrphanedFlintContainers(opts?: {
         "--filter",
         "label=flint.managed=true",
         "--format",
-        "{{.ID}}\t{{.Label \"flint.run_id\"}}\t{{.State}}",
+        "{{.ID}}\t{{.Label \"flint.run_id\"}}\t{{.Label \"flint.owner_pid\"}}\t{{.State}}\t{{.CreatedAt}}",
       ],
       { timeout: 15_000 },
     );
     for (const line of stdout.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      const [id, runId, state] = trimmed.split("\t");
+      const [id, runId, ownerPid, state, createdAt] = trimmed.split("\t");
       if (!id) continue;
       if (runId && excluded.has(runId)) continue;
-      if (state === "created" || state === "exited" || state === "dead" || !runId) {
+
+      if (ownerPid) {
+        if (isPidPhysicallyDead(ownerPid)) {
+          // Owning Flint process is dead (ESRCH) -> safe to sweep even `running` keepalive containers!
+          targets.add(id);
+        } else if (ownerPid === String(process.pid) && (state === "created" || state === "exited" || state === "dead")) {
+          targets.add(id);
+        }
+        // Alive foreign process -> never touch!
+        continue;
+      }
+
+      // Legacy label-managed container without `flint.owner_pid`
+      if ((state === "created" || state === "exited" || state === "dead") && parseAgeOk(createdAt)) {
         targets.add(id);
       }
     }
@@ -350,17 +393,20 @@ export async function reclaimOrphanedFlintContainers(opts?: {
           "--filter",
           "name=flint-",
           "--format",
-          "{{.ID}}\t{{.Label \"flint.run_id\"}}",
+          "{{.ID}}\t{{.Label \"flint.run_id\"}}\t{{.Label \"flint.owner_pid\"}}\t{{.CreatedAt}}",
         ],
         { timeout: 15_000 },
       );
       for (const line of stdout.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        const [id, runId] = trimmed.split("\t");
+        const [id, runId, ownerPid, createdAt] = trimmed.split("\t");
         if (!id) continue;
         if (runId && excluded.has(runId)) continue;
-        targets.add(id);
+        if (ownerPid && !isPidPhysicallyDead(ownerPid) && ownerPid !== String(process.pid)) continue;
+        if (parseAgeOk(createdAt)) {
+          targets.add(id);
+        }
       }
     } catch {
       // non-fatal

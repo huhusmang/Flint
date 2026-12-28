@@ -100,7 +100,11 @@ function specFromProfile(profile: ProviderProfileWithStatus, model: string): Mod
     api: profile.api,
     baseUrl: profile.baseUrl,
     apiKeyEnv: profile.apiKeyEnv,
-    family: profile.family,
+    family: inferModelFamily({
+      provider: profile.id,
+      model,
+      family: profile.family,
+    }),
   };
 }
 
@@ -129,6 +133,12 @@ function RoleRow({
       if (patch.model !== undefined || patch.provider !== undefined) {
         if (patch.model !== model.model || patch.provider !== model.provider) {
           delete nextModel.thinkingLevelMap;
+          const matchedProfile = matchProfile(nextModel, providers);
+          nextModel.family = inferModelFamily({
+            provider: nextModel.provider,
+            model: nextModel.model,
+            family: patch.family ?? matchedProfile?.family,
+          });
         }
         const nextSupport = resolveThinkingSupport(
           providers,

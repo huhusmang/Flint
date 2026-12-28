@@ -51,11 +51,8 @@ import {
 } from "./config.js";
 import { AuditEventBus } from "./blackboard/events.js";
 import { projectRunEventsFile } from "./blackboard/projection.js";
-import {
-  BlackboardStore,
-  derivePocPathFromCommand,
-  parseVerificationReport,
-} from "./blackboard/store.js";
+import { BlackboardStore } from "./blackboard/store.js";
+import { finalizeClaimVerification } from "./blackboard/verification-finalize.js";
 import { TelemetryTracker } from "./telemetry.js";
 import { AuditOrchestrator } from "./scheduler/orchestrator.js";
 import { DockerVerifierRuntime } from "./sandbox/docker.js";
@@ -299,12 +296,19 @@ export class FlintRunner implements IFlintRunner {
         wallClockMinutes: meta?.config?.wallClockMinutes,
         maxConcurrentAgents: meta?.config?.maxConcurrentAgents,
         enableDynamicVerification: meta?.config?.enableDynamicVerification,
+        businessContextPath: meta?.config?.businessContextPath,
+        businessContextText: meta?.config?.businessContextText,
+        skillsDirs: meta?.config?.skillsDirs,
+        unsafeHostBash: meta?.config?.unsafeHostBash,
         roles: meta?.config?.roles,
         freshRound: meta?.freshRound,
       },
       saved,
       runId,
     );
+    if (meta?.config?.staticSandboxMode) {
+      config.staticSandboxMode = meta.config.staticSandboxMode;
+    }
 
     let resumeBrief = scan.resumeBrief;
     const currentHead = await readGitHeadSafe(repoPath);
@@ -371,13 +375,18 @@ export class FlintRunner implements IFlintRunner {
         enableDynamicVerification:
           overrides.enableDynamicVerification ?? meta?.config?.enableDynamicVerification,
         roles: overrides.roles ?? meta?.config?.roles,
-        businessContextPath: overrides.businessContextPath,
-        businessContextText: overrides.businessContextText,
+        businessContextPath: overrides.businessContextPath ?? meta?.config?.businessContextPath,
+        businessContextText: overrides.businessContextText ?? meta?.config?.businessContextText,
+        skillsDirs: overrides.skillsDirs ?? meta?.config?.skillsDirs,
+        unsafeHostBash: overrides.unsafeHostBash ?? meta?.config?.unsafeHostBash,
         freshRound: true,
       },
       saved,
       runId,
     );
+    if (meta?.config?.staticSandboxMode) {
+      config.staticSandboxMode = meta.config.staticSandboxMode;
+    }
 
     // If caller didn't explicitly override roles and previous round had distinct investigator/adversary,
     // automatically swap investigator & adversary models for de-anchored second-pass hunting!
@@ -444,7 +453,13 @@ export class FlintRunner implements IFlintRunner {
     const agentId = `ask-${role}-${crypto.randomBytes(2).toString("hex")}`;
     const dockerRuntime =
       role === "verifier"
-        ? new DockerVerifierRuntime({ runId, repoPath, auditDir })
+        ? new DockerVerifierRuntime({
+            runId,
+            repoPath,
+            auditDir,
+            prepareNetwork: config.dockerPrepareNetwork,
+            scopeToOwnResources: true,
+          })
         : undefined;
 
     const sessionFactory =
@@ -551,7 +566,13 @@ export class FlintRunner implements IFlintRunner {
 
     const roleCfg = config.roles.verifier;
     const agentId = `ver-ondemand-${crypto.randomBytes(2).toString("hex")}`;
-    const dockerRuntime = new DockerVerifierRuntime({ runId, repoPath, auditDir });
+    const dockerRuntime = new DockerVerifierRuntime({
+      runId,
+      repoPath,
+      auditDir,
+      prepareNetwork: config.dockerPrepareNetwork,
+      scopeToOwnResources: true,
+    });
 
     const sessionFactory =
       this.customSessionFactory ??
@@ -602,94 +623,52 @@ export class FlintRunner implements IFlintRunner {
       ].join("\n");
 
       const rawText = await session.prompt(prompt);
-      let parsed;
-      try {
-        parsed = parseVerificationReport(rawText);
-      } catch {
-        parsed = {
-          verdict: "ENV_BLOCKED" as const,
-          tier: "L1" as const,
-          summary: rawText.replace(/\s+/g, " ").trim(),
-          pocPath: undefined,
-          pocCommand: undefined,
-          missingDependencies: ["unstructured verifier output"],
-          selfCheckCommands: undefined,
-        };
-      }
-
-      const resolvedPocPath = parsed.pocPath || derivePocPathFromCommand(parsed.pocCommand, claimId);
-      let finalVerdict = parsed.verdict;
-      let finalSummary = parsed.summary;
-      let blockReason: "target" | "platform" | "harness" | "infra" | undefined;
-      let replayExitCode: number | undefined;
-      let replayPassed: boolean | undefined;
-      let replayLogPath: string | undefined;
-
-      if (finalVerdict === "CONFIRMED") {
-        if (!resolvedPocPath || !parsed.pocCommand) {
-          finalVerdict = "ENV_BLOCKED";
-          blockReason = "harness";
-          replayPassed = false;
-          finalSummary = `Downgraded to ENV_BLOCKED: missing POC_PATH or POC_COMMAND. ${parsed.summary}`;
-        } else {
-          const replay = await dockerRuntime.runDeterministicReplay({
-            claimId,
-            pocRelPath: resolvedPocPath,
-            command: parsed.pocCommand,
-            mode: "final_gate",
-          });
-          replayExitCode = replay.exitCode;
-          replayPassed = replay.passed;
-          replayLogPath = replay.logPath;
-          eventBus.emit({
-            type: "replay_check",
-            claimId,
-            passed: replay.passed,
-            exitCode: replay.exitCode,
-            logPath: replay.logPath,
-          });
-          if (!replay.passed) {
-            finalVerdict = "ENV_BLOCKED";
-            blockReason = replay.infraFailure ? "infra" : "harness";
-            finalSummary = replay.infraFailure
-              ? `Deterministic Replay container failed to start (infra error, NOT a PoC failure). ${parsed.summary}`
-              : `Deterministic Replay FAILED (exit=${replay.exitCode}). ${parsed.summary}`;
-          }
-        }
-      } else if (finalVerdict === "ENV_BLOCKED") {
-        blockReason = /\[Flint Sandbox Infra:|container_start_timeout/i.test(parsed.summary)
-          ? "infra"
-          : "target";
-      }
-
-      const record = await blackboard.recordVerificationResult({
+      const finalized = await finalizeClaimVerification({
         claimId,
-        verdict: finalVerdict,
-        blockReason,
+        expectedClaimVersion: claim.version,
         agentId,
         model: roleCfg.model.model,
-        tier: parsed.tier,
-        pocPath: resolvedPocPath,
-        pocCommand: parsed.pocCommand,
-        replayExitCode,
-        replayPassed,
-        replayLogPath,
-        summary: finalSummary,
-        missingDependencies: parsed.missingDependencies,
-        selfCheckCommands: parsed.selfCheckCommands,
-        reportMarkdown: rawText,
+        rawText,
+        blackboard,
+        eventBus,
+        sandboxRuntime: dockerRuntime,
+        // On-demand verification always persists an updated record (including infra ENV_BLOCKED)
+        // so the caller gets an explicit VerificationRecord back.
+        keepPassedOnReplayInfraFailure: false,
       });
+      if (finalized.kind !== "recorded") {
+        throw new Error(`Verification finalization for ${claimId} returned ${finalized.kind}: ${finalized.summary}`);
+      }
+      const record = finalized.record;
 
-      // Regenerate REPORT.md with updated verification status
-      const [facts, claims] = await Promise.all([
+      // Preserve existing Lead summary and cumulative telemetry when regenerating REPORT.md
+      const [facts, claims, existingReport, priorTouchedFiles] = await Promise.all([
         blackboard.listFacts(false),
         blackboard.listClaims(true),
+        blackboard.readReport(),
+        blackboard.loadTouchedFiles(),
       ]);
+      const priorLeadSummaryMatch = existingReport.match(
+        /### 总审计官收口摘要\r?\n\r?\n([\s\S]*?)\r?\n\r?\n## 2\./,
+      );
+      const priorLeadSummary = priorLeadSummaryMatch?.[1]?.trim();
+      const updateNote = `> 按需验证更新：\`${claimId}\` -> **${record.verdict}**。`;
+      const leadSummary = priorLeadSummary
+        ? `${priorLeadSummary}\n\n${updateNote}`
+        : updateNote;
+
       const telemetry = new TelemetryTracker({
         repoPath,
         budgetUsd: config.budgetUsd,
         wallClockMinutes: config.wallClockMinutes,
         initialCostUsd: meta?.totalCostUsd ?? 0,
+        initialInputTokens: meta?.totalInputTokens ?? 0,
+        initialOutputTokens: meta?.totalOutputTokens ?? 0,
+        initialCacheReadTokens: meta?.totalCacheReadTokens ?? 0,
+        initialCacheWriteTokens: meta?.totalCacheWriteTokens ?? 0,
+        initialElapsedSec: meta?.elapsedSec ?? 0,
+        initialHasUnpricedUsage: meta?.hasUnpricedUsage ?? false,
+        initialTouchedFiles: priorTouchedFiles,
       }).getSnapshot({
         activeAgents: 0,
         queuedAgents: 0,
@@ -703,7 +682,7 @@ export class FlintRunner implements IFlintRunner {
           telemetry,
           facts,
           claims,
-          leadSummary: `Updated after on-demand verification of ${claimId} -> ${record.verdict}.`,
+          leadSummary,
         }),
       );
 

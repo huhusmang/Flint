@@ -12,9 +12,10 @@ import type {
   NoteRecord,
   ResumeScanResult,
   Severity,
+  VerificationProofMode,
   VerificationRecord,
 } from "../types.js";
-import { auditPath } from "./events.js";
+import { auditPath, safeAtomicWriteAuditFileSync } from "./events.js";
 import { projectRunEventsFile } from "./projection.js";
 
 type RunMeta = Partial<RunSummary> & { config?: Partial<AuditConfig> };
@@ -57,24 +58,6 @@ function resolveExistingClaimByRef(claims: ClaimRecord[], ref?: string): ClaimRe
     if (normalizeClaimStem(c.relPath) === targetStem) return true;
     return (c.previousRelPaths ?? []).some((p) => normalizeClaimStem(p) === targetStem);
   });
-}
-
-function archiveExistingFileSync(filePath: string): void {
-  if (!fs.existsSync(filePath)) return;
-  const dir = path.dirname(filePath);
-  const ext = path.extname(filePath);
-  const stem = path.basename(filePath, ext);
-  for (let i = 1; i <= 99; i += 1) {
-    const archived = path.join(dir, `${stem}.prev-${i}${ext}`);
-    if (!fs.existsSync(archived)) {
-      try {
-        fs.renameSync(filePath, archived);
-      } catch {
-        // non-fatal
-      }
-      return;
-    }
-  }
 }
 
 /**
@@ -173,8 +156,9 @@ function tryExtractVerdictHeader(markdown: string, choices: string): string | un
   const value = (explicit ?? markdown.trim().split("\n")[0] ?? "").replace(/^[#*`\s]+/, "");
   const verdict = value.match(new RegExp(`^(${choices})\\b`, "i"))?.[1]?.toUpperCase();
   if (verdict) return verdict;
+  // Case-sensitive fallback so lowercase prose like "does not pass scrutiny" never matches PASS.
   const head = markdown.split(/\r?\n/).slice(0, 15).join("\n");
-  return head.match(new RegExp(`\\b(${choices})\\b`, "i"))?.[1]?.toUpperCase();
+  return head.match(new RegExp(`\\b(${choices})\\b`))?.[1]?.toUpperCase();
 }
 
 function reconcileAuthoritativeVerificationMarkdown(
@@ -212,14 +196,8 @@ function reconcileAuthoritativeVerificationMarkdown(
 }
 
 function verdictHeader(markdown: string, choices: string): string {
-  const explicit = field(markdown, "(?:adversary[ _-]?|verification[ _-]?)?(?:verdict|result|status)");
-  const value = (explicit ?? markdown.trim().split("\n")[0] ?? "").replace(/^[#*`\s]+/, "");
-  const verdict = value.match(new RegExp(`^(${choices})\\b`, "i"))?.[1]?.toUpperCase();
+  const verdict = tryExtractVerdictHeader(markdown, choices);
   if (!verdict) {
-    // Fallback scan anywhere in the first 15 lines
-    const head = markdown.split(/\r?\n/).slice(0, 15).join("\n");
-    const fallback = head.match(new RegExp(`\\b(${choices})\\b`, "i"))?.[1]?.toUpperCase();
-    if (fallback) return fallback;
     throw new Error(`Expected verdict header (${choices})`);
   }
   return verdict;
@@ -244,10 +222,18 @@ export function parseAdversaryReport(markdown: string) {
 export function parseVerificationReport(markdown: string) {
   const verdict = verdictHeader(markdown, "CONFIRMED|REFUTED|ENV_BLOCKED") as VerificationRecord["verdict"];
   const tierVal = field(markdown, "tier")?.toUpperCase();
+  const rawProofMode = field(markdown, "proof[ _-]?mode")?.toLowerCase().replace(/[\s-]+/g, "_");
+  const proofMode: VerificationProofMode | undefined =
+    rawProofMode === "real_service" ||
+    rawProofMode === "direct_import" ||
+    rawProofMode === "extracted_harness"
+      ? rawProofMode
+      : undefined;
   return {
     verdict,
     summary: summaryOf(markdown),
     tier: (tierVal === "L2" ? "L2" : "L1") as VerificationRecord["tier"],
+    proofMode,
     pocPath: field(markdown, "poc(?:[ _-]?(?:path|script))?"),
     pocCommand: field(markdown, "(?:(?:poc|replay)[ _-]?)?(?:command|cmd)"),
     missingDependencies: listField(markdown, "missing(?:[ _-]?(?:dependencies|deps))?"),
@@ -288,15 +274,21 @@ function parseStored<T>(raw: string): { content: string; meta?: T } {
 
 function nextSequentialId(dir: string, prefix: string, existingIds: Iterable<string> = []): string {
   let max = 0;
-  const pattern = new RegExp(`^${prefix}-(\\d+)(?:-|\\.|\\b)`);
+  // For claims, scan only canonical `C-00N(.v2)?.md` filenames on disk so slug files like
+  // `C-001-xss.md` don't bump the counter before they're indexed (existingIds covers all indexed claims).
+  const dirPattern =
+    prefix === "C"
+      ? /^C-(\d+)(?:\.v\d+)?\.md$/
+      : new RegExp(`^${prefix}-(\\d+)(?:-|\\.|\\b)`);
+  const idPattern = new RegExp(`^${prefix}-(\\d+)(?:-|\\.|\\b)`);
   if (fs.existsSync(dir)) {
     for (const name of fs.readdirSync(dir)) {
-      const match = name.match(pattern);
+      const match = name.match(dirPattern);
       if (match) max = Math.max(max, Number(match[1]));
     }
   }
   for (const id of existingIds) {
-    const match = id.match(pattern);
+    const match = id.match(idPattern);
     if (match) max = Math.max(max, Number(match[1]));
   }
   return `${prefix}-${String(max + 1).padStart(3, "0")}`;
@@ -573,91 +565,180 @@ export class BlackboardStore implements IBlackboardStore {
     this.replace(INDEX_REL, JSON.stringify(claims, null, 2) + "\n");
   }
 
+  /**
+   * Single unified claim state transition shared by both live `indexExternalClaimWrite`
+   * and disk-recovery `reconcileClaims` (eliminates drift between live and resume paths).
+   *
+   * Hard invariants:
+   * - Never implicitly treat an unrelated `C-001.md` (without `meta.id`, `RESUBMIT_OF:`, or `.v2.md`)
+   *   as upgrading an already-indexed `C-001` — allocate a fresh sequential ID instead.
+   * - Never allow withdrawal or resubmission to downgrade or clobber a `confirmed` claim.
+   * - Enforce `^C-\d+$` canonical claim IDs on all claims.
+   */
+  private applyExternalClaimFile(
+    claims: ClaimRecord[],
+    relPath: string,
+    opts: { authorId: string; authorModelFamily?: string; strict: boolean },
+  ): { claim?: ClaimRecord; changed: boolean; emitSubmitted: boolean } {
+    const normalizedRel = relPath.replace(/\\/g, "/");
+    const owned = claims.find(
+      (c) => c.relPath === normalizedRel || (c.previousRelPaths ?? []).includes(normalizedRel),
+    );
+    if (owned) {
+      if (
+        owned.relPath === normalizedRel &&
+        owned.authorId === "unknown" &&
+        opts.authorId &&
+        opts.authorId !== "unknown"
+      ) {
+        owned.authorId = opts.authorId;
+        if (!owned.authorModelFamily && opts.authorModelFamily) {
+          owned.authorModelFamily = opts.authorModelFamily;
+        }
+        return { claim: owned, changed: true, emitSubmitted: true };
+      }
+      return { claim: owned, changed: false, emitSubmitted: false };
+    }
+
+    const filePath = this.file(normalizedRel);
+    const base = path.basename(normalizedRel);
+    const { meta, content } = parseStored<ClaimRecord>(this.read(normalizedRel));
+    const parsed = parseClaimMarkdown(content, base);
+
+    // Match an existing claim ONLY via explicit Flint metadata (`meta.id`) or explicit
+    // resubmission reference (`RESUBMIT_OF:` / `.v2.md` stem). A plain `C-001.md` written by
+    // another investigator when `C-001` already exists MUST NOT clobber `C-001`.
+    const matchedPrevious =
+      (meta?.id ? claims.find((c) => c.id.toUpperCase() === meta.id!.toUpperCase()) : undefined) ??
+      resolveExistingClaimByRef(claims, parsed.resubmitRef);
+
+    if (matchedPrevious) {
+      // Confirmed claims are immutable against withdrawal or resubmission in BOTH live & reconcile paths.
+      if (matchedPrevious.status === "confirmed") {
+        if (!parsed.isWithdrawn && opts.strict) {
+          throw new Error(`Cannot resubmit already confirmed claim ${matchedPrevious.id}.`);
+        }
+        matchedPrevious.previousRelPaths = [
+          ...new Set([...(matchedPrevious.previousRelPaths ?? []), normalizedRel]),
+        ];
+        return { claim: matchedPrevious, changed: true, emitSubmitted: false };
+      }
+
+      if (parsed.isWithdrawn) {
+        matchedPrevious.status = "rejected";
+        matchedPrevious.withdrawnReason = oneLine(parsed.title || "Withdrawn by investigator");
+        matchedPrevious.previousRelPaths = [
+          ...new Set([...(matchedPrevious.previousRelPaths ?? []), normalizedRel]),
+        ];
+        matchedPrevious.updatedAt = opts.strict ? nowIso() : fs.statSync(filePath).mtime.toISOString();
+        return { claim: matchedPrevious, changed: true, emitSubmitted: false };
+      }
+
+      if (matchedPrevious.version >= 2) {
+        if (opts.strict) {
+          throw new Error(`Claim ${matchedPrevious.id} already reached v2; resubmission cap exceeded.`);
+        }
+        return { claim: undefined, changed: false, emitSubmitted: false };
+      }
+
+      const version = matchedPrevious.version + 1;
+      const createdAt =
+        meta?.createdAt ?? (opts.strict ? nowIso() : fs.statSync(filePath).mtime.toISOString());
+      const previousRelPaths = [
+        ...new Set([...(matchedPrevious.previousRelPaths ?? []), matchedPrevious.relPath]),
+      ];
+      const upgraded: ClaimRecord = {
+        id: matchedPrevious.id,
+        version,
+        relPath: normalizedRel,
+        previousRelPaths,
+        filePath,
+        authorId: meta?.authorId ?? opts.authorId,
+        authorModelFamily: meta?.authorModelFamily ?? opts.authorModelFamily,
+        title: oneLine(meta?.title ?? parsed.title),
+        anchors: meta?.anchors ?? parsed.anchors,
+        severity: meta?.severity ?? parsed.severity,
+        status: "pending",
+        askHistory: matchedPrevious.askHistory ?? [],
+        createdAt,
+        updatedAt: createdAt,
+      };
+      claims[claims.indexOf(matchedPrevious)] = upgraded;
+      return { claim: upgraded, changed: true, emitSubmitted: true };
+    }
+
+    // Brand-new claim: enforce canonical ^C-\d+$ ID without colliding with existing IDs.
+    const usedIds = new Set(claims.map((c) => c.id.toUpperCase()));
+    const baseMatch = CLAIM_NAME_RE.exec(base);
+    const canonicalFromMeta =
+      meta?.id && CANONICAL_CLAIM_ID_RE.test(meta.id) && !usedIds.has(meta.id.toUpperCase())
+        ? meta.id.toUpperCase()
+        : undefined;
+    const canonicalFromName =
+      baseMatch?.[1] &&
+      CANONICAL_CLAIM_ID_RE.test(baseMatch[1]) &&
+      !usedIds.has(baseMatch[1].toUpperCase())
+        ? baseMatch[1].toUpperCase()
+        : undefined;
+    const id =
+      canonicalFromMeta ??
+      canonicalFromName ??
+      nextSequentialId(
+        this.file("claims"),
+        "C",
+        claims.map((c) => c.id),
+      );
+
+    const version = baseMatch?.[3] ? Number(baseMatch[3]) : meta?.version ?? 1;
+    if (version > 2) {
+      if (opts.strict) {
+        throw new Error(`Claim ${id} version v${version} exceeds v2 cap.`);
+      }
+      return { claim: undefined, changed: false, emitSubmitted: false };
+    }
+
+    const createdAt =
+      meta?.createdAt ?? (opts.strict ? nowIso() : fs.statSync(filePath).mtime.toISOString());
+    const claim: ClaimRecord = {
+      id,
+      version,
+      relPath: normalizedRel,
+      ...(meta?.previousRelPaths && meta.previousRelPaths.length > 0
+        ? { previousRelPaths: meta.previousRelPaths }
+        : {}),
+      filePath,
+      authorId: meta?.authorId ?? opts.authorId,
+      authorModelFamily: meta?.authorModelFamily ?? opts.authorModelFamily,
+      title: oneLine(meta?.title ?? parsed.title),
+      anchors: meta?.anchors ?? parsed.anchors,
+      severity: meta?.severity ?? parsed.severity,
+      status: meta?.status ?? "pending",
+      adversaryVerdict: meta?.adversaryVerdict,
+      verification: meta?.verification,
+      askHistory: meta?.askHistory ?? [],
+      createdAt,
+      updatedAt: createdAt,
+    };
+    claims.push(claim);
+    return { claim, changed: true, emitSubmitted: true };
+  }
+
   private reconcileClaims(): void {
     const claims = this.loadIndex();
-    const byId = new Map(claims.map((c) => [c.id.toUpperCase(), c]));
-    const byRelPath = new Set<string>();
-    for (const c of claims) {
-      byRelPath.add(c.relPath);
-      for (const prevRel of c.previousRelPaths ?? []) byRelPath.add(prevRel);
-    }
     const dir = this.file("claims");
     if (!fs.existsSync(dir)) return;
 
     let changed = false;
     for (const name of fs.readdirSync(dir).sort()) {
       if (!name.endsWith(".md") || name.startsWith(".")) continue;
-      const relPath = `claims/${name}`;
-      // P1-1 FIX: Skip any file whose relPath (or superseded v1 relPath) is already indexed
-      if (byRelPath.has(relPath)) continue;
-
-      const match = CLAIM_NAME_RE.exec(name);
-      const filePath = this.file(relPath);
-      const { meta, content } = parseStored<ClaimRecord>(this.read(relPath));
-      const parsed = parseClaimMarkdown(content, name);
-
-      const currentClaims = [...byId.values()];
-      const matchedPrevious =
-        (meta?.id ? byId.get(meta.id.toUpperCase()) : undefined) ??
-        resolveExistingClaimByRef(currentClaims, parsed.resubmitRef) ??
-        (match?.[1] ? byId.get(match[1].toUpperCase()) : undefined);
-
-      if (matchedPrevious && parsed.isWithdrawn) {
-        matchedPrevious.status = "rejected";
-        matchedPrevious.withdrawnReason = oneLine(parsed.title || "Withdrawn by investigator");
-        matchedPrevious.previousRelPaths = [
-          ...new Set([...(matchedPrevious.previousRelPaths ?? []), relPath]),
-        ];
-        matchedPrevious.updatedAt = fs.statSync(filePath).mtime.toISOString();
-        byRelPath.add(relPath);
-        changed = true;
-        continue;
-      }
-
-      const candidateId =
-        matchedPrevious?.id ??
-        (meta?.id && CANONICAL_CLAIM_ID_RE.test(meta.id) ? meta.id.toUpperCase() : undefined) ??
-        (match?.[1] && CANONICAL_CLAIM_ID_RE.test(match[1]) ? match[1].toUpperCase() : undefined) ??
-        nextSequentialId(
-          dir,
-          "C",
-          currentClaims.map((c) => c.id),
-        );
-      const previous = matchedPrevious ?? byId.get(candidateId.toUpperCase());
-      const id = previous?.id ?? candidateId;
-      const version = previous ? previous.version + 1 : match?.[3] ? Number(match[3]) : meta?.version ?? 1;
-      if (version > 2) continue;
-      if (previous && previous.version >= version && previous.relPath === relPath) continue;
-
-      const createdAt = meta?.createdAt ?? fs.statSync(filePath).mtime.toISOString();
-      const previousRelPaths = previous
-        ? [...new Set([...(previous.previousRelPaths ?? []), previous.relPath])]
-        : meta?.previousRelPaths;
-      byId.set(id.toUpperCase(), {
-        id,
-        version,
-        relPath,
-        ...(previousRelPaths && previousRelPaths.length > 0 ? { previousRelPaths } : {}),
-        filePath,
-        authorId: meta?.authorId ?? "unknown",
-        authorModelFamily: meta?.authorModelFamily,
-        title: oneLine(meta?.title ?? parsed.title),
-        anchors: meta?.anchors ?? parsed.anchors,
-        severity: meta?.severity ?? parsed.severity,
-        createdAt,
-        updatedAt: createdAt,
-        status: previous?.status && previous.version === version ? previous.status : "pending",
-        adversaryVerdict: previous?.version === version ? previous.adversaryVerdict : undefined,
-        verification: previous?.version === version ? previous.verification : undefined,
-        askHistory: previous?.askHistory ?? [],
+      const result = this.applyExternalClaimFile(claims, `claims/${name}`, {
+        authorId: "unknown",
+        strict: false,
       });
-      byRelPath.add(relPath);
-      changed = true;
+      if (result.changed) changed = true;
     }
 
-    const restored = [...byId.values()].sort((a, b) =>
-      a.id.localeCompare(b.id, "en", { numeric: true }),
-    );
+    const restored = claims.sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
     if (changed || !fs.existsSync(this.file(INDEX_REL))) {
       this.saveIndex(restored);
     }
@@ -721,98 +802,23 @@ export class BlackboardStore implements IBlackboardStore {
     authorId: string,
     authorModelFamily?: string,
   ): Promise<ClaimRecord> {
-    const normalizedRel = relPath.replace(/\\/g, "/");
-    const filePath = this.file(normalizedRel);
-    const raw = fs.readFileSync(filePath, "utf8");
-    const { meta, content } = parseStored<ClaimRecord>(raw);
-    const parsed = parseClaimMarkdown(content, path.basename(normalizedRel));
     const claims = this.loadIndex();
-
-    const already = claims.find((c) => c.relPath === normalizedRel);
-    if (already) {
-      if (already.authorId === "unknown" && authorId && authorId !== "unknown") {
-        already.authorId = authorId;
-        if (!already.authorModelFamily && authorModelFamily) {
-          already.authorModelFamily = authorModelFamily;
-        }
-        this.saveIndex(claims);
-        this.eventBus?.emit({ type: "claim_submitted", claim: already });
-      }
-      return already;
+    const { claim, changed, emitSubmitted } = this.applyExternalClaimFile(claims, relPath, {
+      authorId,
+      authorModelFamily,
+      strict: true,
+    });
+    if (!claim) {
+      throw new Error(`Failed to index claim file: ${relPath}`);
     }
-
-    const baseMatch = CLAIM_NAME_RE.exec(path.basename(normalizedRel));
-    const matchedPrevious =
-      (meta?.id ? claims.find((c) => c.id.toUpperCase() === meta.id!.toUpperCase()) : undefined) ??
-      resolveExistingClaimByRef(claims, parsed.resubmitRef) ??
-      (baseMatch?.[1] ? claims.find((c) => c.id.toUpperCase() === baseMatch[1].toUpperCase()) : undefined);
-
-    if (matchedPrevious && parsed.isWithdrawn) {
-      if (matchedPrevious.status !== "confirmed") {
-        matchedPrevious.status = "rejected";
-        matchedPrevious.withdrawnReason = oneLine(parsed.title || "Withdrawn by investigator");
-        matchedPrevious.previousRelPaths = [
-          ...new Set([...(matchedPrevious.previousRelPaths ?? []), normalizedRel]),
-        ];
-        matchedPrevious.updatedAt = nowIso();
-        this.saveIndex(claims);
-      }
-      return { ...matchedPrevious };
+    if (changed) {
+      claims.sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+      this.saveIndex(claims);
     }
-
-    // Hard ID invariant: never let raw slugs or `.md` filenames become ClaimRecord.id!
-    const canonicalFromMeta = meta?.id && CANONICAL_CLAIM_ID_RE.test(meta.id) ? meta.id.toUpperCase() : undefined;
-    const canonicalFromName =
-      baseMatch?.[1] && CANONICAL_CLAIM_ID_RE.test(baseMatch[1]) ? baseMatch[1].toUpperCase() : undefined;
-    const id =
-      matchedPrevious?.id ??
-      canonicalFromMeta ??
-      canonicalFromName ??
-      nextSequentialId(
-        this.file("claims"),
-        "C",
-        claims.map((c) => c.id),
-      );
-
-    const previous = matchedPrevious ?? claims.find((c) => c.id.toUpperCase() === id.toUpperCase());
-    if (previous && previous.version >= 2) {
-      throw new Error(`Claim ${id} already reached v2; resubmission cap exceeded.`);
+    if (emitSubmitted) {
+      this.eventBus?.emit({ type: "claim_submitted", claim });
     }
-
-    const version = previous ? 2 : baseMatch?.[3] ? Number(baseMatch[3]) : 1;
-    if (version > 2) {
-      throw new Error(`Claim ${id} version v${version} exceeds v2 cap.`);
-    }
-
-    const createdAt = meta?.createdAt ?? nowIso();
-    const previousRelPaths = previous
-      ? [...new Set([...(previous.previousRelPaths ?? []), previous.relPath])]
-      : undefined;
-    const claim: ClaimRecord = {
-      id,
-      version,
-      relPath: normalizedRel,
-      ...(previousRelPaths && previousRelPaths.length > 0 ? { previousRelPaths } : {}),
-      filePath,
-      authorId: meta?.authorId ?? authorId,
-      authorModelFamily: meta?.authorModelFamily ?? authorModelFamily,
-      title: oneLine(meta?.title ?? parsed.title),
-      severity: meta?.severity ?? parsed.severity,
-      anchors: meta?.anchors ?? parsed.anchors,
-      status: "pending",
-      askHistory: previous?.askHistory ?? [],
-      createdAt,
-      updatedAt: createdAt,
-    };
-
-    if (previous) {
-      claims[claims.indexOf(previous)] = claim;
-    } else {
-      claims.push(claim);
-    }
-    this.saveIndex(claims);
-    this.eventBus?.emit({ type: "claim_submitted", claim });
-    return claim;
+    return { ...claim };
   }
 
   private attachContent(claim: ClaimRecord, includeContent: boolean): ClaimRecord {
@@ -953,21 +959,29 @@ export class BlackboardStore implements IBlackboardStore {
 
     const safeId = input.claimId.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 64) || "claim";
     const relReport = `verified/${safeId}/verification.md`;
-    const reportPath = this.file(relReport);
-    fs.mkdirSync(path.dirname(reportPath), { recursive: true, mode: 0o700 });
-    // Lossless persistence: archive prior verification.md before writing a newer attempt
-    archiveExistingFileSync(reportPath);
-    this.replace(relReport, reconcileAuthoritativeVerificationMarkdown(input.reportMarkdown, input));
+    // Symlink-proof atomic write with lossless archiving of prior genuine verification reports
+    safeAtomicWriteAuditFileSync(
+      this.root,
+      relReport,
+      reconcileAuthoritativeVerificationMarkdown(input.reportMarkdown, input),
+      { archivePrevious: true },
+    );
 
     // Keep optional verifier-authored verified/<C>/verdict.md consistent when engine overrides CONFIRMED -> ENV_BLOCKED/REFUTED.
-    const relVerdictAlias = `verified/${safeId}/verdict.md`;
-    const verdictAliasPath = this.file(relVerdictAlias);
-    if (input.verdict !== "CONFIRMED" && fs.existsSync(verdictAliasPath)) {
+    // Guarded inside try + lstatSync so a hostile symlink at verdict.md can NEVER escape `/audit` or abort persistence.
+    if (input.verdict !== "CONFIRMED") {
       try {
-        const rawAlias = fs.readFileSync(verdictAliasPath, "utf8");
-        const reconciledAlias = reconcileAuthoritativeVerificationMarkdown(rawAlias, input);
-        if (reconciledAlias !== rawAlias) {
-          this.replace(relVerdictAlias, reconciledAlias);
+        const relVerdictAlias = `verified/${safeId}/verdict.md`;
+        const verdictAliasPath = this.file(relVerdictAlias);
+        const st = fs.lstatSync(verdictAliasPath, { throwIfNoEntry: false });
+        if (st && st.isFile() && !st.isSymbolicLink() && st.nlink === 1) {
+          const rawAlias = fs.readFileSync(verdictAliasPath, "utf8");
+          const reconciledAlias = reconcileAuthoritativeVerificationMarkdown(rawAlias, input);
+          if (reconciledAlias !== rawAlias) {
+            safeAtomicWriteAuditFileSync(this.root, relVerdictAlias, reconciledAlias, {
+              archivePrevious: false,
+            });
+          }
         }
       } catch {
         // non-fatal consistency sync
@@ -978,6 +992,7 @@ export class BlackboardStore implements IBlackboardStore {
       claimId: input.claimId,
       verdict: input.verdict,
       ...(input.blockReason ? { blockReason: input.blockReason } : {}),
+      ...(input.proofMode ? { proofMode: input.proofMode } : {}),
       agentId: input.agentId,
       model: input.model,
       tier: input.tier,

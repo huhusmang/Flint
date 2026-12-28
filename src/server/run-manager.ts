@@ -71,6 +71,8 @@ export class RunManagerError extends Error {
 
 export class RunManager {
   private readonly liveRuns = new Map<string, LiveRunEntry>();
+  /** Synchronous per-runId operation lock preventing concurrent resume / fresh-round / verifyClaim races. */
+  private readonly pendingRunOps = new Set<string>();
   private readonly eventListeners = new Set<(runId: string, event: FlintEvent) => void>();
   private readonly runsUpdatedListeners = new Set<(runs: RunSummary[]) => void>();
   private readonly eventsCache = new Map<string, { fingerprint: string; events: FlintEvent[] }>();
@@ -229,30 +231,47 @@ export class RunManager {
     return this.registerRun(run, req);
   }
 
-  async resumeRun(runId: string, opts?: { instruction?: string }): Promise<StartRunResponse> {
-    // P1-4 FIX: Reject resuming an already-active live run (prevents duplicate orchestrators & seq collisions!)
-    const existingLive = this.liveRuns.get(runId);
-    if (existingLive && isActiveState(existingLive.orchestrator.getLeadWorkState())) {
-      throw new RunManagerError("Run is already active; abort or wait for completion before resuming.", 409);
+  private async withExclusiveRunOp<T>(runId: string, opName: string, fn: () => Promise<T>): Promise<T> {
+    if (this.pendingRunOps.has(runId)) {
+      throw new RunManagerError(
+        `Another operation is already in progress for run ${runId}; retry ${opName} after it settles.`,
+        409,
+      );
     }
-    const auditDir = await this.requireAuditDir(runId);
-    const priorBaseline = await this.capturePriorBaseline(runId, auditDir);
-    const run = opts
-      ? await this.runner.resumeAudit(auditDir, opts)
-      : await this.runner.resumeAudit(auditDir);
-    return this.registerRun(run, undefined, priorBaseline);
+    this.pendingRunOps.add(runId);
+    try {
+      return await fn();
+    } finally {
+      this.pendingRunOps.delete(runId);
+    }
+  }
+
+  async resumeRun(runId: string, opts?: { instruction?: string }): Promise<StartRunResponse> {
+    return this.withExclusiveRunOp(runId, "resume", async () => {
+      const existingLive = this.liveRuns.get(runId);
+      if (existingLive && isActiveState(existingLive.orchestrator.getLeadWorkState())) {
+        throw new RunManagerError("Run is already active; abort or wait for completion before resuming.", 409);
+      }
+      const auditDir = await this.requireAuditDir(runId);
+      const priorBaseline = await this.capturePriorBaseline(runId, auditDir);
+      const run = opts
+        ? await this.runner.resumeAudit(auditDir, opts)
+        : await this.runner.resumeAudit(auditDir);
+      return this.registerRun(run, undefined, priorBaseline);
+    });
   }
 
   async freshRoundRun(runId: string, overrides?: Partial<StartRunRequest>): Promise<StartRunResponse> {
-    // P1-4 FIX: Reject starting a fresh round while the run is currently live!
-    const existingLive = this.liveRuns.get(runId);
-    if (existingLive && isActiveState(existingLive.orchestrator.getLeadWorkState())) {
-      throw new RunManagerError("Run is already active; abort or wait for completion before starting a fresh round.", 409);
-    }
-    const auditDir = await this.requireAuditDir(runId);
-    const priorBaseline = await this.capturePriorBaseline(runId, auditDir);
-    const run = await this.runner.startFreshRound(auditDir, overrides);
-    return this.registerRun(run, overrides, priorBaseline);
+    return this.withExclusiveRunOp(runId, "fresh-round", async () => {
+      const existingLive = this.liveRuns.get(runId);
+      if (existingLive && isActiveState(existingLive.orchestrator.getLeadWorkState())) {
+        throw new RunManagerError("Run is already active; abort or wait for completion before starting a fresh round.", 409);
+      }
+      const auditDir = await this.requireAuditDir(runId);
+      const priorBaseline = await this.capturePriorBaseline(runId, auditDir);
+      const run = await this.runner.startFreshRound(auditDir, overrides);
+      return this.registerRun(run, overrides, priorBaseline);
+    });
   }
 
   async abortRun(runId: string, reason?: string): Promise<boolean> {
@@ -320,8 +339,17 @@ export class RunManager {
   }
 
   async verifyClaim(runId: string, claimId: string): Promise<VerificationRecord> {
-    const auditDir = await this.requireAuditDir(runId);
-    return this.runner.verifyClaim(auditDir, claimId);
+    return this.withExclusiveRunOp(runId, "verify", async () => {
+      const existingLive = this.liveRuns.get(runId);
+      if (existingLive && isActiveState(existingLive.orchestrator.getLeadWorkState())) {
+        throw new RunManagerError(
+          "Run is currently active; wait for completion or abort before running on-demand verification.",
+          409,
+        );
+      }
+      const auditDir = await this.requireAuditDir(runId);
+      return this.runner.verifyClaim(auditDir, claimId);
+    });
   }
 
   subscribeEvents(listener: (runId: string, event: FlintEvent) => void): () => void {

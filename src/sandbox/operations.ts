@@ -527,14 +527,17 @@ export async function createFlintOperations(
         return false;
       }
     },
-    async glob(pattern: string, cwd: string, options: { ignore: string[]; limit: number }): Promise<string[]> {
+    async glob(pattern: string, cwd: string, options: { ignore?: string[]; limit: number }): Promise<string[]> {
       const realCwd = await assertReadable(cwd, true);
+      const ignoreList = options.ignore ?? [];
       // P1-9 FIX: Pi's `createFindToolDefinition` expects ABSOLUTE paths from `FindOperations.glob`!
       try {
-        const args = ["--glob", pattern, "--max-results", String(options.limit)];
-        for (const ign of options.ignore) {
+        const args = ["--glob", "--max-results", String(options.limit)];
+        for (const ign of ignoreList) {
           args.push("--exclude", ign);
         }
+        // `--` prevents patterns starting with `-` from being parsed as fd flags
+        args.push("--", pattern);
         const { stdout } = await execFileAsync("fd", args, { cwd: realCwd, timeout: 60000 });
         const rawLines = stdout
           .split(/\r?\n/)
@@ -552,7 +555,7 @@ export async function createFlintOperations(
         }
         return safeResults;
       } catch {
-        return walkMatchFiles(realCwd, pattern, options.ignore, options.limit, (p) =>
+        return walkMatchFiles(realCwd, pattern, ignoreList, options.limit, (p) =>
           assertReadable(p, false),
         );
       }

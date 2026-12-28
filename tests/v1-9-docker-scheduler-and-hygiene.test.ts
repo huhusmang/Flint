@@ -26,17 +26,9 @@ import { AuditOrchestrator } from "../src/scheduler/orchestrator.js";
 import type { AgentSessionFactory, SessionStreamEvent } from "../src/session/types.js";
 import { TelemetryTracker } from "../src/telemetry.js";
 import type { AuditConfig } from "../src/types.js";
+import { HAS_DOCKER } from "./helpers/docker-probe.js";
 
 const execFileAsync = promisify(execFile);
-
-async function isDockerAvailable(): Promise<boolean> {
-  try {
-    await execFileAsync("docker", ["info", "--format", "{{.ServerVersion}}"], { timeout: 5000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 async function pickLocalBaseImage(): Promise<string> {
   for (const candidate of ["node:22-slim", "python:3.12-slim", "alpine:3.20"]) {
@@ -145,8 +137,7 @@ describe("Flint V1.9 Host Docker Scheduler, Persistent Containers, Watchdog & Bl
     expect(isSandboxInfraError(new SandboxInfraError("container_start_timeout", "slow"))).toBe(true);
   });
 
-  it("2. Real Docker: persistent container reuses container via docker exec, cleans timed-out process trees, allows stock image selection with 0 commits, fixes /work exec in replay, and leaks 0 containers/images", async () => {
-    if (!(await isDockerAvailable())) return;
+  it.skipIf(!HAS_DOCKER)("2. Real Docker: persistent container reuses container via docker exec, cleans timed-out process trees, allows stock image selection with 0 commits, fixes /work exec in replay, and leaks 0 containers/images", async () => {
     const baseImage = await pickLocalBaseImage();
     const runId = `v19-persist-${Date.now()}`;
     const scheduler = new HostDockerScheduler({ maxConcurrentPrepares: 2, maxConcurrentCommits: 1, maxConcurrentStarts: 4 });
@@ -271,8 +262,7 @@ describe("Flint V1.9 Host Docker Scheduler, Persistent Containers, Watchdog & Bl
     expect(remContainers.trim()).toBe("");
   }, 90_000);
 
-  it("3. Real Docker 4-Run Concurrent Stress Test: 3 concurrent prepare+commit runs + 1 zero-prepare control run complete with 0 false timeouts and 0 leftover containers/images", async () => {
-    if (!(await isDockerAvailable())) return;
+  it.skipIf(!HAS_DOCKER)("3. Real Docker 4-Run Concurrent Stress Test: 3 concurrent prepare+commit runs + 1 zero-prepare control run complete with 0 false timeouts and 0 leftover containers/images", async () => {
     const baseImage = await pickLocalBaseImage();
     const sharedScheduler = new HostDockerScheduler({
       maxConcurrentPrepares: 2,

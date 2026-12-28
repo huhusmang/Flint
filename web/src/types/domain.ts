@@ -125,11 +125,13 @@ export interface AdversaryResult {
 }
 
 export type VerificationBlockReason = "target" | "platform" | "harness" | "infra";
+export type VerificationProofMode = "real_service" | "direct_import" | "extracted_harness";
 
 export interface VerificationRecord {
   claimId: string;
   verdict: VerificationVerdict;
   blockReason?: VerificationBlockReason;
+  proofMode?: VerificationProofMode;
   agentId: string;
   model: string;
   tier: "L1" | "L2";

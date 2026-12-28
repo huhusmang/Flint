@@ -121,7 +121,7 @@ export interface VerifierSandboxRuntime {
     mode?: "self_check" | "final_gate";
     signal?: AbortSignal;
   }): Promise<ReplayCheckResult>;
-  releaseClaimContainer?(claimId: string): Promise<void>;
+  releaseClaimContainer?(claimId: string, agentId?: string): Promise<void>;
   getHostPressureSummary?(): string;
   cleanup(): Promise<void>;
 }

@@ -14,6 +14,7 @@ import { AuditOrchestrator } from "../src/scheduler/orchestrator.js";
 import type { AgentSession, AgentSessionFactory, SessionStreamEvent } from "../src/session/types.js";
 import type { AuditConfig, DeliveryBehavior, RoleName, SandboxPrepareResult } from "../src/types.js";
 import type { VerifierSandboxRuntime } from "../src/core-interfaces.js";
+import { HAS_DOCKER } from "./helpers/docker-probe.js";
 
 function makeTestConfig(repoDir: string, auditDir: string, runId: string): AuditConfig {
   return buildAuditConfig(
@@ -48,9 +49,7 @@ describe("Flint V1.1 Reliability, Sandbox, Supervision & Blackboard Tests", () =
     await fs.rm(tmpRoot, { recursive: true, force: true });
   });
 
-  it("1-2. Real Docker: sandbox_prepare runs bash pipefail, reuses peer snapshot in 0ms, replays against reused snapshot, and aborts mid-run cleanly", async () => {
-    const dockerOk = (await detectStaticSandboxBackend("docker", true)) === "docker";
-    if (!dockerOk) return;
+  it.skipIf(!HAS_DOCKER)("1-2. Real Docker: sandbox_prepare runs bash pipefail, reuses peer snapshot in 0ms, replays against reused snapshot, and aborts mid-run cleanly", async () => {
 
     const runId = `v11-docker-${Date.now()}`;
     const runtime = new DockerVerifierRuntime({

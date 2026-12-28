@@ -23,10 +23,9 @@ import { inferModelFamily, isSameFamilyAdversary, stripSecretsFromRoles } from "
 import { ensureModelsCatalogFreshInBackground } from "../pricing.js";
 import {
   BlackboardStore,
-  derivePocPathFromCommand,
   parseAdversaryReport,
-  parseVerificationReport,
 } from "../blackboard/store.js";
+import { finalizeClaimVerification } from "../blackboard/verification-finalize.js";
 import { persistedEvents } from "../blackboard/events.js";
 import { generateAuditReport } from "../report.js";
 import { TaskQueue, withExponentialBackoff } from "./queue.js";
@@ -1191,7 +1190,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         await this.indexWrittenArtifacts(record.agentId, record.family, remaining).catch(() => {});
       }
       if (record.role === "verifier" && record.claimId && this.deps.sandboxRuntime?.releaseClaimContainer) {
-        await this.deps.sandboxRuntime.releaseClaimContainer(record.claimId).catch(() => {});
+        await this.deps.sandboxRuntime.releaseClaimContainer(record.claimId, record.agentId).catch(() => {});
       }
       unsub();
       await session.dispose().catch(() => {});
@@ -1331,72 +1330,36 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     signal: AbortSignal,
     emptyReceipt?: string,
   ): Promise<string> {
-    if (signal.aborted) {
-      throw new Error("aborted");
-    }
     const { record } = child;
     const claimId = record.claimId!;
-    const claim = await this.deps.blackboard.getClaim(claimId, false);
-    if (!claim) return rawText || emptyReceipt || "";
+    const replayToolKey = "__engine_deterministic_replay__";
+    let replayHeartbeat: NodeJS.Timeout | undefined;
 
-    let parsed;
-    try {
-      parsed = parseVerificationReport(rawText);
-    } catch {
-      parsed = {
-        verdict: "ENV_BLOCKED" as const,
-        tier: "L1" as const,
-        summary:
-          rawText.replace(/\s+/g, " ").trim() ||
-          emptyReceipt ||
-          "Verifier output lacked explicit verdict header.",
-        pocPath: undefined,
-        pocCommand: undefined,
-        missingDependencies: ["unstructured verifier response"],
-        selfCheckCommands: undefined,
-      };
-    }
-
-    // V1.9 FIX: Derive POC_PATH from POC_COMMAND when model omits `POC_PATH:` but references verified/<C>/<file>
-    const resolvedPocPath = parsed.pocPath || derivePocPathFromCommand(parsed.pocCommand, claimId);
-
-    let finalVerdict = parsed.verdict;
-    let finalSummary = parsed.summary;
-    let blockReason: "target" | "platform" | "harness" | "infra" | undefined;
-    let replayExitCode: number | undefined;
-    let replayPassed: boolean | undefined;
-    let replayLogPath: string | undefined;
-    let pocSha256: string | undefined;
-    let pocBytes: number | undefined;
-    let replayLogSha256: string | undefined;
-
-    // P0-2 + V1.9 FIX: Mandatory Deterministic Replay Gate — visible to Watchdog, abort-aware, infra-separated!
-    if (finalVerdict === "CONFIRMED") {
-      if (!this.deps.sandboxRuntime) {
-        finalVerdict = "ENV_BLOCKED";
-        blockReason = "infra";
-        replayPassed = false;
-        finalSummary = `Downgraded from CONFIRMED to ENV_BLOCKED: dynamic sandbox runtime is unavailable for independent replay. Original summary: ${parsed.summary}`;
-      } else if (!resolvedPocPath || !parsed.pocCommand) {
-        finalVerdict = "ENV_BLOCKED";
-        blockReason = "harness";
-        replayPassed = false;
-        finalSummary = `Downgraded from CONFIRMED to ENV_BLOCKED: missing reproducible POC_PATH or POC_COMMAND. Original summary: ${parsed.summary}`;
-      } else {
-        // Register engine-side replay phase in `child.activeTools` so Watchdog & Lead see live replay progress
-        // instead of firing false `idle_stall` at 240s while a 300s replay container is legitimately executing!
-        const replayToolKey = "__engine_deterministic_replay__";
+    const outcome = await finalizeClaimVerification({
+      blackboard: this.deps.blackboard,
+      eventBus: this.deps.eventBus,
+      sandboxRuntime: this.deps.sandboxRuntime,
+      claimId,
+      agentId: record.agentId,
+      model: record.model,
+      rawText,
+      emptyReceipt,
+      expectedClaimVersion: child.capturedClaimVersion,
+      recentHasInfraError: child.recentErrors.some((e) => e.detail.includes("[Flint Sandbox Infra:")),
+      signal,
+      keepPassedOnReplayInfraFailure: true,
+      onReplayStart: (command) => {
         const replayStartedAtMs = Date.now();
         child.lastActivityAtMs = replayStartedAtMs;
         child.activeTools.set(replayToolKey, {
           toolCallId: replayToolKey,
           toolName: "deterministic_replay",
-          argsPreview: parsed.pocCommand,
+          argsPreview: command,
           startedAtMs: replayStartedAtMs,
           lastOutputAtMs: replayStartedAtMs,
           liveTailLines: [`[flint] phase=deterministic_replay running clean-room offline replay for ${claimId}...`],
         });
-        const replayHeartbeat = setInterval(() => {
+        replayHeartbeat = setInterval(() => {
           const track = child.activeTools.get(replayToolKey);
           if (track) {
             const now = Date.now();
@@ -1411,90 +1374,21 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           }
         }, 15_000);
         replayHeartbeat.unref();
-
-        let replay;
-        try {
-          replay = await this.deps.sandboxRuntime.runDeterministicReplay({
-            claimId,
-            pocRelPath: resolvedPocPath,
-            command: parsed.pocCommand,
-            mode: "final_gate",
-            signal,
-          });
-        } finally {
+      },
+      onReplayEnd: () => {
+        if (replayHeartbeat) {
           clearInterval(replayHeartbeat);
-          child.activeTools.delete(replayToolKey);
-          child.lastActivityAtMs = Date.now();
+          replayHeartbeat = undefined;
         }
-
-        if (signal.aborted) {
-          throw new Error("aborted");
-        }
-
-        replayExitCode = replay.exitCode;
-        replayPassed = replay.passed;
-        replayLogPath = replay.logPath;
-        pocSha256 = replay.pocSha256;
-        pocBytes = replay.pocBytes;
-        replayLogSha256 = replay.replayLogSha256;
-
-        this.deps.eventBus.emit({
-          type: "replay_check",
-          claimId,
-          passed: replay.passed,
-          exitCode: replay.exitCode,
-          logPath: replay.logPath,
-        });
-
-        if (!replay.passed && replay.infraFailure) {
-          // Do NOT misclassify a Docker/host startup outage as a terminal target ENV_BLOCKED!
-          // Keep the claim in `passed` (awaiting retry) and report retryable infra status to Lead.
-          return `Verifier Infra Failure for ${claimId}: clean-room replay container failed to start under host Docker congestion (NOT a PoC or target failure; see ${replay.logPath}). Claim remains \`passed\` (unverified) — respawn verifier once Docker pressure clears.`;
-        }
-
-        if (!replay.passed) {
-          finalVerdict = "ENV_BLOCKED";
-          blockReason = "harness";
-          finalSummary = `Deterministic Replay FAILED (exit=${replay.exitCode}) — cannot promote to CONFIRMED. Inspect ${replay.logPath}. Original summary: ${parsed.summary}`;
-        }
-      }
-    } else if (finalVerdict === "ENV_BLOCKED") {
-      const recentHasInfra = child.recentErrors.some((e) => e.detail.includes("[Flint Sandbox Infra:"));
-      const combinedText = `${parsed.summary} ${(parsed.missingDependencies ?? []).join(" ")}`;
-      if (recentHasInfra || /\[Flint Sandbox Infra:|container_start_timeout|sandbox.*wedged|sandbox.*unusable/i.test(combinedText)) {
-        blockReason = "infra";
-      } else if (/\b(?:windows|cmd\.exe|wine|macos|darwin|ios|android)\b/i.test(combinedText)) {
-        blockReason = "platform";
-      } else if ((parsed.missingDependencies ?? []).includes("unstructured verifier response")) {
-        blockReason = "harness";
-      } else {
-        blockReason = "target";
-      }
-    }
-
-    const result = await this.deps.blackboard.recordVerificationResult({
-      claimId,
-      verdict: finalVerdict,
-      blockReason,
-      agentId: record.agentId,
-      model: record.model,
-      tier: parsed.tier,
-      pocPath: resolvedPocPath,
-      pocCommand: parsed.pocCommand,
-      pocSha256,
-      pocBytes,
-      replayExitCode,
-      replayPassed,
-      replayLogPath,
-      replayLogSha256,
-      summary: finalSummary,
-      missingDependencies: parsed.missingDependencies,
-      selfCheckCommands: parsed.selfCheckCommands,
-      reportMarkdown: rawText,
+        child.activeTools.delete(replayToolKey);
+        child.lastActivityAtMs = Date.now();
+      },
     });
-    await this.refreshBoardCache();
 
-    return `Verifier Result for ${claimId}: ${result.verdict}${result.blockReason ? ` (${result.blockReason})` : ""} [${result.tier}]${replayPassed !== undefined ? ` (replay=${replayPassed ? "PASS" : "FAIL"})` : ""} — ${result.summary}`;
+    if (outcome.kind === "recorded") {
+      await this.refreshBoardCache();
+    }
+    return outcome.summary;
   }
 
   private async executeReadOnlyProbe(
@@ -2243,6 +2137,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         maxConcurrentAgents: this.deps.config.maxConcurrentAgents,
         enableDynamicVerification: this.deps.config.enableDynamicVerification,
         freshRound: this.deps.config.freshRound,
+        businessContextPath: this.deps.config.businessContextPath,
+        businessContextText: this.deps.config.businessContextText,
+        skillsDirs: this.deps.config.skillsDirs,
+        unsafeHostBash: this.deps.config.unsafeHostBash,
+        staticSandboxMode: this.deps.config.staticSandboxMode,
         roles: stripSecretsFromRoles(this.deps.config.roles),
       },
     });
@@ -2468,10 +2367,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           if (this.leadPendingInterruptPrompt && !this.aborted) {
             nextPrompt = this.leadPendingInterruptPrompt;
             this.leadPendingInterruptPrompt = null;
-            // Preserve non-human wake items that were steered but unread before interrupt
-            const unreadWake = this.leadPendingSteers.filter((s) => !s.isHuman);
-            this.leadPendingSteers.length = 0;
-            for (const item of unreadWake) {
+            // Preserve ALL unread steered items (both human steers and wake notifications) across interrupt
+            const unreadSteers = this.leadPendingSteers.splice(0);
+            for (const item of unreadSteers) {
               this.wakeInbox.push({ priority: item.priority, text: item.text });
             }
             continue;
@@ -2490,9 +2388,8 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         if (this.leadPendingInterruptPrompt && !this.aborted) {
           nextPrompt = this.leadPendingInterruptPrompt;
           this.leadPendingInterruptPrompt = null;
-          const unreadWake = this.leadPendingSteers.filter((s) => !s.isHuman);
-          this.leadPendingSteers.length = 0;
-          for (const item of unreadWake) {
+          const unreadSteers = this.leadPendingSteers.splice(0);
+          for (const item of unreadSteers) {
             this.wakeInbox.push({ priority: item.priority, text: item.text });
           }
           continue;

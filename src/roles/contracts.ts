@@ -108,6 +108,7 @@ Begin your final response with these exact lines:
 \`\`\`
 VERDICT: CONFIRMED | REFUTED | ENV_BLOCKED
 TIER: L1 | L2
+PROOF_MODE: real_service | direct_import | extracted_harness   (required if CONFIRMED: real_service=ran actual target daemon/HTTP/CLI, direct_import=imported/invoked real /repo module directly, extracted_harness=exercised extracted target logic with shims/stubs)
 POC_PATH: verified/{{CLAIM_ID}}/poc.<ext>    (required if CONFIRMED, else "none")
 POC_COMMAND: <exact shell command referencing /audit/verified/{{CLAIM_ID}}/poc.<ext>>   (required if CONFIRMED, else "none")
 MISSING_DEPS: <comma-separated missing deps/secrets, or "none">

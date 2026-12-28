@@ -15,6 +15,7 @@ import {
 import { api } from "../lib/api";
 import { ROLE_LABELS, ROLE_ORDER } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
+import { inferModelFamily } from "../lib/family";
 import { formatRelative, formatUsd, shortId } from "../lib/format";
 import { projectSourceLabel, projectSourceSummary } from "../lib/projectDisplay";
 import { useApp } from "../lib/store";
@@ -362,7 +363,11 @@ export function NewAuditDrawer() {
               api: profile.api,
               baseUrl: profile.baseUrl,
               apiKeyEnv: profile.apiKeyEnv,
-              family: profile.family,
+              family: inferModelFamily({
+                provider: resolvedProvider,
+                model: resolvedModel,
+                family: profile.family,
+              }),
               ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
             }
           : {

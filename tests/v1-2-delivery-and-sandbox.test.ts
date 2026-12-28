@@ -14,6 +14,7 @@ import { resolveTerminalAssistantDelivery } from "../src/session/pi-session.js";
 import type { AgentSession, AgentSessionFactory, SessionStreamEvent } from "../src/session/types.js";
 import { TelemetryTracker } from "../src/telemetry.js";
 import type { AuditConfig, DeliveryBehavior, FlintEvent } from "../src/types.js";
+import { HAS_DOCKER } from "./helpers/docker-probe.js";
 
 function makeTestConfig(repoDir: string, auditDir: string, runId: string): AuditConfig {
   return buildAuditConfig(
@@ -48,9 +49,7 @@ describe("Flint V1.2 Sandbox, Subagent Delivery, Race & Supervision Tests", () =
     await fs.rm(tmpRoot, { recursive: true, force: true });
   });
 
-  it("1. Real Docker: sandbox_prepare preserves set -e, omits host logPath, emits phase markers, avoids lower-layer chmod copy-up, and sets writable cache envs", async () => {
-    const dockerOk = (await detectStaticSandboxBackend("docker", true)) === "docker";
-    if (!dockerOk) return;
+  it.skipIf(!HAS_DOCKER)("1. Real Docker: sandbox_prepare preserves set -e, omits host logPath, emits phase markers, avoids lower-layer chmod copy-up, and sets writable cache envs", async () => {
 
     const runId = `v12-docker-${Date.now()}`;
     const runtime = new DockerVerifierRuntime({

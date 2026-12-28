@@ -27,6 +27,9 @@ import type {
   StartRunRequest,
 } from "./api/contract.js";
 import { resolveModelCapabilities } from "./model-capabilities.js";
+import { inferModelFamily } from "./shared/model-family.js";
+
+export { inferModelFamily };
 
 const execFileAsync = promisify(execFile);
 
@@ -77,43 +80,6 @@ const PROVIDER_SUGGESTED_MODELS: Record<string, string[]> = {
   minimax: ["MiniMax-M1"],
   "openai-compatible": ["custom-model"],
 };
-
-export function inferModelFamily(spec: Pick<ModelSpec, "provider" | "model" | "family">): string {
-  if (spec.family && spec.family.trim()) return spec.family.trim().toLowerCase();
-  const model = spec.model.toLowerCase();
-  const provider = spec.provider.toLowerCase();
-
-  // Check explicit model identifiers BEFORE provider so `openai-compatible/deepseek-r1`
-  // or `openai-compatible/glm-4.5` is classified by its true model family rather than `openai`.
-  if (model.includes("claude") || model.includes("anthropic")) return "anthropic";
-  if (model.includes("deepseek")) return "deepseek";
-  if (model.includes("qwen")) return "qwen";
-  if (model.includes("glm")) return "glm";
-  if (model.includes("kimi")) return "kimi";
-  if (model.includes("minimax")) return "minimax";
-  if (model.includes("gemini")) return "google";
-  if (model.includes("llama")) return "llama";
-  if (model.includes("mistral") || model.includes("codestral")) return "mistral";
-  if (model.includes("grok")) return "xai";
-  if (model.includes("step-") || model.includes("stepfun")) return "stepfun";
-  if (model.includes("gpt") || model.includes("codex") || /(?:^|[/:_-])o[134](?:$|[-._])/.test(model)) {
-    return "openai";
-  }
-
-  // Fallback to provider identity (exclude generic `openai-compatible` so unknown custom models don't collide with OpenAI)
-  if (provider.includes("anthropic")) return "anthropic";
-  if (provider === "openai") return "openai";
-  if (provider.includes("google") || provider.includes("gemini")) return "google";
-  if (provider.includes("deepseek")) return "deepseek";
-  if (provider.includes("qwen") || provider.includes("dashscope")) return "qwen";
-  if (provider.includes("zhipu") || provider.includes("glm")) return "glm";
-  if (provider.includes("moonshot") || provider.includes("kimi")) return "kimi";
-  if (provider.includes("minimax")) return "minimax";
-  if (provider.includes("meta")) return "llama";
-  if (provider.includes("mistral")) return "mistral";
-  if (provider.includes("xai")) return "xai";
-  return provider;
-}
 
 const PROVIDER_LABELS: Record<string, string> = {
   deepseek: "DeepSeek",
@@ -728,7 +694,11 @@ function applyProviderProfileToRole(role: RoleConfig, providers?: ProviderProfil
       api: role.model.api ?? matched.api,
       baseUrl: role.model.baseUrl || matched.baseUrl,
       apiKeyEnv: role.model.apiKeyEnv || matched.apiKeyEnv,
-      family: role.model.family || matched.family || inferModelFamily(role.model),
+      family: inferModelFamily({
+        provider: role.model.provider,
+        model: role.model.model,
+        family: role.model.family || matched.family,
+      }),
     },
   };
 }

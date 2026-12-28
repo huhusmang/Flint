@@ -565,6 +565,12 @@ describe("Flint control-plane server", () => {
     expect(asked.body).toMatchObject({ claimId: "C-001", entry: { role: "verifier", answer: "Answer for C-001" } });
     expect(runner.askClaim).toHaveBeenCalledWith(started.auditDir, "C-001", "What proves reachability?", "verifier");
 
+    // On-demand verify must reject active live runs with 409 (prevents container & event seq interference)
+    const busyVerify = await api("POST", `/api/runs/${started.runId}/claims/C-001/verify`);
+    expect(busyVerify.status).toBe(409);
+
+    // Once inactive, on-demand verify succeeds
+    await api("POST", `/api/runs/${started.runId}/abort`, { reason: "finish before on-demand verify" });
     const verified = await api("POST", `/api/runs/${started.runId}/claims/C-001/verify`);
     expect(verified.status).toBe(200);
     expect(verified.body.verification).toMatchObject({ claimId: "C-001", verdict: "CONFIRMED", replayPassed: true });

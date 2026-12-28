@@ -1825,6 +1825,7 @@ export class WorkspaceStore {
               runId: session.id,
               repoPath,
               auditDir: effectiveAuditDir,
+              scopeToOwnResources: true,
             })
           : undefined;
         const factory = createPiAgentSessionFactory({

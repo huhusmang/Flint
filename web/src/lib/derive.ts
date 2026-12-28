@@ -10,6 +10,7 @@ import type {
   LeadWorkState,
   RoleName,
   Severity,
+  VerificationProofMode,
   VerificationVerdict,
 } from "../types/domain";
 import type { RunDetail, RunSummary } from "../types/contract";
@@ -78,6 +79,13 @@ export const VERIFICATION_LABELS: Record<VerificationVerdict, string> = {
 export const VERIFICATION_TIER_LABELS: Record<"L1" | "L2", string> = {
   L1: "L1 离线执行",
   L2: "L2 按需构建",
+};
+
+/** Honest proof fidelity for dynamically verified claims. */
+export const VERIFICATION_PROOF_MODE_LABELS: Record<VerificationProofMode, string> = {
+  real_service: "真实服务",
+  direct_import: "直接导入",
+  extracted_harness: "源码抽取验证",
 };
 
 export const DELIVERY_LABELS: Record<DeliveryBehavior, string> = {

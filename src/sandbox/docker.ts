@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { ReplayCheckResult, SandboxPrepareResult } from "../types.js";
 import type { VerifierSandboxRuntime } from "../core-interfaces.js";
+import { safeAtomicWriteAuditFile } from "../blackboard/events.js";
 import {
   HostDockerScheduler,
   SandboxInfraError,
@@ -30,6 +31,8 @@ export interface DockerVerifierRuntimeOptions {
   startupTimeoutSec?: number;
   /** Optional host-wide Docker scheduler override (defaults to process-global `hostDockerScheduler`). */
   scheduler?: HostDockerScheduler;
+  /** When true (e.g. on-demand `verifyClaim`), `cleanup()` only tears down containers/images created by this instance. */
+  scopeToOwnResources?: boolean;
 }
 
 const BUILD_PROXY_ENV_KEYS = [
@@ -98,7 +101,15 @@ interface InFlightPreparation {
   promise: Promise<SandboxPrepareResult>;
 }
 
-interface PersistentClaimContainer {
+/**
+ * Per-execution Verifier sandbox lease (V2-aligned execution-plane ownership unit).
+ * Keyed by `agentId` (falling back to `claimKey` only for direct runtime callers without `agentId`)
+ * so a cancelling old verifier (`ver-1`) can NEVER destroy a replacement verifier's (`ver-2`) container.
+ */
+interface PersistentSandboxLease {
+  leaseKey: string;
+  claimKey: string;
+  ownerAgentId?: string;
   containerId: string;
   containerName: string;
   image: string;
@@ -188,24 +199,51 @@ async function allocateNonOverwritingLogFile(
   return { filePath: path.join(dir, fileName), fileName };
 }
 
-async function archiveExistingFile(filePath: string): Promise<void> {
-  try {
-    await fs.access(filePath);
-  } catch {
-    return;
-  }
-  const dir = path.dirname(filePath);
-  const ext = path.extname(filePath);
-  const stem = path.basename(filePath, ext);
-  for (let i = 1; i <= 99; i += 1) {
-    const archived = path.join(dir, `${stem}.prev-${i}${ext}`);
-    try {
-      await fs.access(archived);
-    } catch {
-      await fs.rename(filePath, archived).catch(() => {});
-      return;
+/**
+ * Strips unquoted `#` shell comments while respecting `'...'`, `"..."`, and `\` escapes.
+ * Prevents comment-only PoC bypasses like `true # poc.sh` while preserving legitimate L2 interpreter
+ * commands and quoted `#` arguments (e.g. `python3 /audit/verified/C-001/poc.py --tag "#1"`).
+ */
+export function stripUnquotedShellComments(command: string): string {
+  const outLines: string[] = [];
+  for (const line of command.split(/\r?\n/)) {
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    let cut = line.length;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && !inSingle) {
+        escaped = true;
+        continue;
+      }
+      if (ch === "'" && !inDouble) {
+        inSingle = !inSingle;
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (ch === "#" && !inSingle && !inDouble) {
+        const prev = i === 0 ? "" : line[i - 1];
+        if (i === 0 || /[\s;|&()]/.test(prev)) {
+          cut = i;
+          break;
+        }
+      }
     }
+    outLines.push(line.slice(0, cut));
   }
+  return outLines.join("\n").trim();
+}
+
+function isContainerDeadExecError(stderrText: string): boolean {
+  return /container\s+\S+\s+is not running|no such container|is restarting|is paused/i.test(stderrText);
 }
 
 /**
@@ -227,13 +265,14 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
   private readonly runSnapshots = new Map<string, SandboxPrepareResult>();
   private readonly preparedByClaim = new Map<string, SandboxPrepareResult>();
   private readonly inFlightPreparations = new Map<string, InFlightPreparation>();
-  private readonly persistentContainers = new Map<string, PersistentClaimContainer>();
-  private readonly persistentContainerInits = new Map<string, Promise<PersistentClaimContainer>>();
+  private readonly persistentLeases = new Map<string, PersistentSandboxLease>();
+  private readonly persistentLeaseInits = new Map<string, Promise<PersistentSandboxLease>>();
   private readonly lastSelfCheckConfigByClaim = new Map<string, SelfCheckReplayConfig>();
   private readonly createdImages = new Set<string>();
   private readonly activeContainers = new Set<string>();
   private readonly pendingCleanups = new Set<Promise<void>>();
   private internalNetworkName: string | null = null;
+  private internalNetworkPromise: Promise<string> | null = null;
   private workRoot: string | null = null;
 
   constructor(opts: DockerVerifierRuntimeOptions) {
@@ -247,6 +286,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       verifyMemory: opts.verifyMemory ?? "4g",
       commitHeartbeatMs: Math.max(250, opts.commitHeartbeatMs ?? 30_000),
       startupTimeoutSec: Math.max(15, opts.startupTimeoutSec ?? 120),
+      scopeToOwnResources: opts.scopeToOwnResources ?? false,
     };
     this.scheduler = opts.scheduler ?? hostDockerScheduler;
   }
@@ -264,7 +304,14 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
   }
 
   private getRunLabelArgs(): string[] {
-    return ["--label", "flint.managed=true", "--label", `flint.run_id=${this.opts.runId}`];
+    return [
+      "--label",
+      "flint.managed=true",
+      "--label",
+      `flint.run_id=${this.opts.runId}`,
+      "--label",
+      `flint.owner_pid=${process.pid}`,
+    ];
   }
 
   getHostPressureSummary(): string {
@@ -282,10 +329,21 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
 
   private async ensureInternalNetwork(): Promise<string> {
     if (this.internalNetworkName) return this.internalNetworkName;
-    const netName = `flint-int-${sanitizeDockerTag(this.opts.runId)}-${crypto.randomBytes(3).toString("hex")}`;
-    await execFileAsync("docker", ["network", "create", "--internal", netName], { timeout: 20_000 });
-    this.internalNetworkName = netName;
-    return netName;
+    if (this.internalNetworkPromise) return this.internalNetworkPromise;
+    const creating = (async () => {
+      const netName = `flint-int-${sanitizeDockerTag(this.opts.runId)}-${crypto.randomBytes(3).toString("hex")}`;
+      await execFileAsync("docker", ["network", "create", "--internal", netName], { timeout: 20_000 });
+      this.internalNetworkName = netName;
+      return netName;
+    })();
+    this.internalNetworkPromise = creating;
+    try {
+      return await creating;
+    } finally {
+      if (this.internalNetworkPromise === creating) {
+        this.internalNetworkPromise = null;
+      }
+    }
   }
 
   getPreparedSnapshot(claimId?: string): SandboxPrepareResult | undefined {
@@ -351,14 +409,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     if (inFlightLines.length > 0) {
       lines.push("", "## In-Progress Peer Builds (Not Yet Committed)", ...inFlightLines);
     }
-    const target = path.join(envDir, "_snapshots.md");
-    const tmp = path.join(envDir, `._snapshots.${crypto.randomUUID()}.tmp`);
-    try {
-      await fs.writeFile(tmp, lines.join("\n") + "\n", { flag: "wx", mode: 0o600 });
-      await fs.rename(tmp, target);
-    } finally {
-      await fs.rm(tmp, { force: true }).catch(() => {});
-    }
+    await safeAtomicWriteAuditFile(this.opts.auditDir, "verified/_env/_snapshots.md", lines.join("\n") + "\n");
   }
 
   async formatPeerEnvIndex(): Promise<string> {
@@ -570,21 +621,46 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     }
   }
 
-  private async destroyPersistentContainer(claimKey: string): Promise<void> {
-    const existing = this.persistentContainers.get(claimKey);
+  private async destroyPersistentLease(leaseKey: string): Promise<void> {
+    const existing = this.persistentLeases.get(leaseKey);
     if (!existing) return;
-    this.persistentContainers.delete(claimKey);
+    this.persistentLeases.delete(leaseKey);
     this.activeContainers.delete(existing.containerId);
     await removeContainerConfirmed(existing.containerId, { attempts: 3, timeoutMs: 20_000 });
   }
 
-  async releaseClaimContainer(claimId: string): Promise<void> {
+  /**
+   * Releases the persistent sandbox lease for a finished/cancelled verifier.
+   * When `agentId` is provided, destroys ONLY that agent's lease so a cancelling old verifier
+   * can NEVER touch a newly spawned replacement verifier's container for the same claim!
+   */
+  async releaseClaimContainer(claimId: string, agentId?: string): Promise<void> {
     const claimKey = sanitizePathSegment(claimId || "general");
-    const pendingInit = this.persistentContainerInits.get(claimKey);
-    if (pendingInit) {
-      await pendingInit.catch(() => {});
+    if (agentId) {
+      const leaseKey = sanitizePathSegment(agentId);
+      const pendingInit = this.persistentLeaseInits.get(leaseKey);
+      if (pendingInit) {
+        await pendingInit.catch(() => {});
+      }
+      await this.destroyPersistentLease(leaseKey);
+      return;
     }
-    await this.destroyPersistentContainer(claimKey);
+
+    // No agentId specified (direct runtime caller / pre-final-replay cleanup): release all leases bound to `claimKey`
+    const matchingKeys: string[] = [];
+    for (const [key, lease] of this.persistentLeases.entries()) {
+      if (lease.claimKey === claimKey || key === claimKey) matchingKeys.push(key);
+    }
+    for (const key of matchingKeys) {
+      const pendingInit = this.persistentLeaseInits.get(key);
+      if (pendingInit) await pendingInit.catch(() => {});
+      await this.destroyPersistentLease(key);
+    }
+    const directPending = this.persistentLeaseInits.get(claimKey);
+    if (directPending) {
+      await directPending.catch(() => {});
+      await this.destroyPersistentLease(claimKey);
+    }
   }
 
   private async attachWaiterToInFlight(
@@ -655,11 +731,12 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     desiredImage: string,
     useInternalNetwork: boolean,
   ): Promise<void> {
-    const existing = this.persistentContainers.get(claimKey);
-    if (!existing) return;
     const desiredNet = useInternalNetwork ? (this.internalNetworkName ?? "internal-pending") : "none";
-    if (existing.image !== desiredImage || existing.network !== desiredNet) {
-      await this.destroyPersistentContainer(claimKey);
+    for (const [leaseKey, lease] of [...this.persistentLeases.entries()]) {
+      if (lease.claimKey !== claimKey) continue;
+      if (lease.image !== desiredImage || lease.network !== desiredNet) {
+        await this.destroyPersistentLease(leaseKey);
+      }
     }
   }
 
@@ -784,7 +861,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     const runBuild = async (): Promise<SandboxPrepareResult> => {
       const repoReal = await fs.realpath(this.opts.repoPath);
       const logsDir = path.join(this.opts.auditDir, "logs");
-      const { filePath: logFilePath, fileName: logFileName } = await allocateNonOverwritingLogFile(
+      const { fileName: logFileName } = await allocateNonOverwritingLogFile(
         logsDir,
         `sandbox-prepare-${cacheKey}`,
         ".log",
@@ -1017,7 +1094,11 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
           "",
         ].join("\n");
         const body = Buffer.concat(chunks).toString("utf8");
-        await fs.writeFile(logFilePath, `${header}${body || "(no container output)"}\n`, "utf8").catch(() => {});
+        await safeAtomicWriteAuditFile(
+          this.opts.auditDir,
+          logRelPath,
+          `${header}${body || "(no container output)"}\n`,
+        ).catch(() => {});
 
         if (containerId) {
           this.activeContainers.delete(containerId);
@@ -1100,27 +1181,16 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     return args;
   }
 
-  private async isContainerRunning(containerId: string): Promise<boolean> {
-    try {
-      const { stdout } = await execFileAsync(
-        "docker",
-        ["inspect", "--format", "{{.State.Running}}", containerId],
-        { timeout: 10_000 },
-      );
-      return stdout.trim() === "true";
-    } catch {
-      return false;
-    }
-  }
-
   /**
-   * Ensures a single persistent offline container exists and is running for `claimKey`.
-   * Coalesces concurrent callers for the same claim, runs create+start under host `startLane`
-   * with its own startup timeout (NEVER charged to command `timeoutSec`), and destroys stale
-   * containers cleanly when image/network/compactDir changes.
+   * Ensures a single persistent offline container lease exists for `leaseKey`.
+   * Does NOT issue a redundant `docker inspect` RPC before every `docker exec` (which falsely
+   * destroys healthy containers when inspect slows under HDD load); instead `execVerifierCommand`
+   * runs `docker exec` directly and recreates only if Docker reports the container is dead.
    */
-  private async ensurePersistentVerifierContainer(params: {
+  private async ensurePersistentVerifierLease(params: {
+    leaseKey: string;
     claimKey: string;
+    ownerAgentId?: string;
     image: string;
     network: string;
     repoReal: string;
@@ -1129,40 +1199,38 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     envNotesDir: string;
     compactDir?: { hostPath: string; containerPath: string };
     signal?: AbortSignal;
-  }): Promise<PersistentClaimContainer> {
-    const existing = this.persistentContainers.get(params.claimKey);
+  }): Promise<PersistentSandboxLease> {
+    const existing = this.persistentLeases.get(params.leaseKey);
     if (
       existing &&
       existing.image === params.image &&
       existing.network === params.network &&
       existing.compactDirHost === params.compactDir?.hostPath
     ) {
-      if (await this.isContainerRunning(existing.containerId)) {
-        return existing;
-      }
-      await this.destroyPersistentContainer(params.claimKey);
-    } else if (existing) {
-      await this.destroyPersistentContainer(params.claimKey);
+      return existing;
+    }
+    if (existing) {
+      await this.destroyPersistentLease(params.leaseKey);
     }
 
-    const inFlight = this.persistentContainerInits.get(params.claimKey);
+    const inFlight = this.persistentLeaseInits.get(params.leaseKey);
     if (inFlight) {
-      const container = await inFlight;
+      const lease = await inFlight;
       if (
-        container.image === params.image &&
-        container.network === params.network &&
-        container.compactDirHost === params.compactDir?.hostPath &&
-        (await this.isContainerRunning(container.containerId))
+        lease.image === params.image &&
+        lease.network === params.network &&
+        lease.compactDirHost === params.compactDir?.hostPath
       ) {
-        return container;
+        return lease;
       }
+      await this.destroyPersistentLease(params.leaseKey);
     }
 
-    const initPromise = (async (): Promise<PersistentClaimContainer> => {
+    const initPromise = (async (): Promise<PersistentSandboxLease> => {
       const startAttemptMs = Date.now();
       return this.scheduler.startLane.run(
         async () => {
-          const containerName = `flint-ver-${sanitizeDockerTag(this.opts.runId)}-${sanitizeDockerTag(params.claimKey)}-${crypto.randomBytes(2).toString("hex")}`;
+          const containerName = `flint-ver-${sanitizeDockerTag(this.opts.runId)}-${sanitizeDockerTag(params.leaseKey)}-${crypto.randomBytes(2).toString("hex")}`;
           const createArgs = this.buildOfflineContainerCreateArgs({
             containerName,
             network: params.network,
@@ -1214,26 +1282,29 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
           }
 
           this.scheduler.recordStartLatency(Date.now() - startAttemptMs);
-          const created: PersistentClaimContainer = {
+          const created: PersistentSandboxLease = {
+            leaseKey: params.leaseKey,
+            claimKey: params.claimKey,
+            ownerAgentId: params.ownerAgentId,
             containerId,
             containerName,
             image: params.image,
             network: params.network,
             compactDirHost: params.compactDir?.hostPath,
           };
-          this.persistentContainers.set(params.claimKey, created);
+          this.persistentLeases.set(params.leaseKey, created);
           return created;
         },
         { signal: params.signal },
       );
     })();
 
-    this.persistentContainerInits.set(params.claimKey, initPromise);
+    this.persistentLeaseInits.set(params.leaseKey, initPromise);
     try {
       return await initPromise;
     } finally {
-      if (this.persistentContainerInits.get(params.claimKey) === initPromise) {
-        this.persistentContainerInits.delete(params.claimKey);
+      if (this.persistentLeaseInits.get(params.leaseKey) === initPromise) {
+        this.persistentLeaseInits.delete(params.leaseKey);
       }
     }
   }
@@ -1306,53 +1377,84 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       }
     }
 
-    // Phase 1: Ensure persistent container is running (separate startup timeout; never billed to command timeout!)
-    const container = await this.ensurePersistentVerifierContainer({
-      claimKey: safeClaim,
-      image,
-      network,
-      repoReal,
-      workDir,
-      verifiedClaimDir,
-      envNotesDir,
-      compactDir,
-      signal: input.signal,
-    });
+    const leaseKey = input.agentId ? sanitizePathSegment(input.agentId) : safeClaim;
 
-    // Phase 2: Execute command via fast `docker exec` — command timer starts ONLY NOW!
-    const execToken = crypto.randomUUID();
-    const execArgs = [
-      "exec",
-      "-w",
-      "/work",
-      "-e",
-      `FLINT_EXEC_TOKEN=${execToken}`,
-      container.containerId,
-      ...preferBashShellArgs(input.command),
-    ];
-
-    let cleanupPromise: Promise<void> | null = null;
-    try {
-      return await this.spawnDocker(execArgs, {
-        timeoutSec: input.timeoutSec ?? 0,
-        minTimeoutSec: 1,
+    // Try up to 2 attempts: if a cached persistent lease died (e.g. OOM-killed), recreate once cleanly.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const hadCachedLease = this.persistentLeases.has(leaseKey);
+      // Phase 1: Ensure persistent container lease is ready (separate startup timeout; never billed to command timeout!)
+      const lease = await this.ensurePersistentVerifierLease({
+        leaseKey,
+        claimKey: safeClaim,
+        ownerAgentId: input.agentId,
+        image,
+        network,
+        repoReal,
+        workDir,
+        verifiedClaimDir,
+        envNotesDir,
+        compactDir,
         signal: input.signal,
-        onData: input.onData,
-        onTerminate: () => {
-          cleanupPromise = (async () => {
-            const clean = await this.terminateVerifierExec(container.containerId, execToken);
-            if (!clean) {
-              // Tainted or wedged container: destroy immediately so next command gets a clean sandbox
-              await this.destroyPersistentContainer(safeClaim);
-            }
-          })();
-        },
       });
-    } finally {
-      if (cleanupPromise) {
-        await cleanupPromise;
+
+      // Phase 2: Execute command via fast `docker exec` — command timer starts ONLY NOW!
+      const execToken = crypto.randomUUID();
+      const execArgs = [
+        "exec",
+        "-w",
+        "/work",
+        "-e",
+        `FLINT_EXEC_TOKEN=${execToken}`,
+        lease.containerId,
+        ...preferBashShellArgs(input.command),
+      ];
+
+      let cleanupPromise: Promise<void> | null = null;
+      const stderrChunks: Buffer[] = [];
+      let receivedStdout = false;
+      try {
+        const res = await this.spawnDockerSplit(execArgs, {
+          timeoutSec: input.timeoutSec ?? 0,
+          minTimeoutSec: 1,
+          signal: input.signal,
+          onStdout: (c) => {
+            receivedStdout = true;
+            input.onData?.(c);
+          },
+          onStderr: (c) => {
+            stderrChunks.push(c);
+            input.onData?.(c);
+          },
+          onTerminate: () => {
+            cleanupPromise = (async () => {
+              const clean = await this.terminateVerifierExec(lease.containerId, execToken);
+              if (!clean) {
+                // Tainted or wedged container: destroy immediately so next command gets a clean sandbox
+                await this.destroyPersistentLease(leaseKey);
+              }
+            })();
+          },
+        });
+
+        // If cached container had silently died before this exec, recreate once transparently
+        if (
+          attempt === 0 &&
+          hadCachedLease &&
+          res.exitCode !== 0 &&
+          !receivedStdout &&
+          isContainerDeadExecError(Buffer.concat(stderrChunks).toString("utf8"))
+        ) {
+          await this.destroyPersistentLease(leaseKey);
+          continue;
+        }
+        return res;
+      } finally {
+        if (cleanupPromise) {
+          await cleanupPromise;
+        }
       }
     }
+    throw new SandboxInfraError("container_unhealthy", "Persistent verifier container failed after recreation.");
   }
 
   /**
@@ -1381,7 +1483,6 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     const auditReal = await fs.realpath(this.opts.auditDir);
     const claimDir = path.join(auditReal, "verified", safeClaim);
     await fs.mkdir(claimDir, { recursive: true });
-    const logPath = path.join(claimDir, "replay.log");
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -1420,7 +1521,13 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       const pocBase = path.basename(realPoc);
       const containerPocPath = `/audit/verified/${safeClaim}/${path.relative(claimDir, realPoc).replace(/\\/g, "/")}`;
       const cmd = input.command.trim();
-      if (!cmd || (!cmd.includes(pocBase) && !cmd.includes(containerPocPath) && !cmd.includes(normalizedRel))) {
+      const uncommentedCmd = stripUnquotedShellComments(cmd);
+      if (
+        !uncommentedCmd ||
+        (!uncommentedCmd.includes(pocBase) &&
+          !uncommentedCmd.includes(containerPocPath) &&
+          !uncommentedCmd.includes(normalizedRel))
+      ) {
         throw new Error(
           `Replay rejected: POC_COMMAND must execute the PoC artifact (${containerPocPath} or ${pocBase}), got: "${cmd}"`,
         );
@@ -1477,6 +1584,28 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       const durationMs = Date.now() - startMs;
       const resolvedExit = exitCode ?? -1;
 
+      // Physical check: if `docker start -a` failed because the container NEVER actually started
+      // (daemon/overlay2 error), classify as `infraFailure` rather than PoC assertion failure!
+      let startInfraFailure = false;
+      if (resolvedExit !== 0) {
+        try {
+          const { stdout: stateOut } = await execFileAsync(
+            "docker",
+            ["inspect", "--format", "{{.State.StartedAt}}\t{{.State.Error}}", containerId],
+            { timeout: 10_000 },
+          );
+          const [startedAt = "", stateErr = ""] = stateOut.trim().split("\t");
+          if (startedAt.startsWith("0001-01-01") || stateErr.trim().length > 0) {
+            startInfraFailure = true;
+          }
+        } catch {
+          // If stderr clearly reports daemon start failure, honor that physical fact too
+          if (/error response from daemon:/i.test(stderr)) {
+            startInfraFailure = true;
+          }
+        }
+      }
+
       if (isSelfCheck) {
         if (resolvedExit === 0) {
           this.lastSelfCheckConfigByClaim.set(safeClaim, {
@@ -1493,6 +1622,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
           pocSha256,
           pocBytes,
           durationMs,
+          ...(startInfraFailure ? { infraFailure: true } : {}),
         };
       }
 
@@ -1506,6 +1636,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         `network: ${network}`,
         `command: ${cmd}`,
         `exit_code: ${resolvedExit}`,
+        `infra_failure: ${startInfraFailure}`,
         `duration_ms: ${durationMs}`,
         ``,
         `## STDOUT`,
@@ -1515,8 +1646,10 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         stderr,
       ].join("\n");
 
-      await archiveExistingFile(logPath);
-      await fs.writeFile(logPath, fullLog, "utf8");
+      const replayRelPath = `verified/${safeClaim}/replay.log`;
+      await safeAtomicWriteAuditFile(this.opts.auditDir, replayRelPath, fullLog, {
+        archivePrevious: true,
+      });
       const replayLogSha256 = crypto.createHash("sha256").update(fullLog, "utf8").digest("hex");
 
       return {
@@ -1524,11 +1657,12 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         exitCode: resolvedExit,
         stdout,
         stderr,
-        logPath: `verified/${safeClaim}/replay.log`,
+        logPath: replayRelPath,
         pocSha256,
         pocBytes,
         replayLogSha256,
         durationMs,
+        ...(startInfraFailure ? { infraFailure: true } : {}),
       };
     } catch (err) {
       const durationMs = Date.now() - startMs;
@@ -1536,22 +1670,21 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       const infraFailure = isSandboxInfraError(err);
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
       const stderr = `${Buffer.concat(stderrChunks).toString("utf8")}\n[Flint Replay Error]: ${errMsg}`.trim();
+      const replayRelPath = `verified/${safeClaim}/replay.log`;
       if (!isSelfCheck && !input.signal?.aborted) {
-        await archiveExistingFile(logPath);
-        await fs
-          .writeFile(
-            logPath,
-            `exit_code: -1\ninfra_failure: ${infraFailure}\nerror: ${errMsg}\n\nSTDOUT:\n${stdout}\n\nSTDERR:\n${stderr}\n`,
-            "utf8",
-          )
-          .catch(() => {});
+        await safeAtomicWriteAuditFile(
+          this.opts.auditDir,
+          replayRelPath,
+          `exit_code: -1\ninfra_failure: ${infraFailure}\nerror: ${errMsg}\n\nSTDOUT:\n${stdout}\n\nSTDERR:\n${stderr}\n`,
+          { archivePrevious: true },
+        ).catch(() => {});
       }
       return {
         passed: false,
         exitCode: -1,
         stdout,
         stderr,
-        logPath: isSelfCheck ? "" : `verified/${safeClaim}/replay.log`,
+        logPath: isSelfCheck ? "" : replayRelPath,
         durationMs,
         infraFailure,
       };
@@ -1673,23 +1806,25 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       await Promise.allSettled([...this.pendingCleanups]);
     }
 
-    // Tear down all persistent verifier containers first
-    for (const key of [...this.persistentContainers.keys()]) {
-      await this.destroyPersistentContainer(key);
+    // Tear down all persistent verifier leases first
+    for (const key of [...this.persistentLeases.keys()]) {
+      await this.destroyPersistentLease(key);
     }
 
     const containersToRemove = new Set<string>(this.activeContainers);
-    try {
-      const { stdout } = await execFileAsync(
-        "docker",
-        ["ps", "-aq", "--filter", `label=flint.run_id=${this.opts.runId}`],
-        { timeout: 20_000 },
-      );
-      for (const id of stdout.split(/\s+/)) {
-        if (id.trim()) containersToRemove.add(id.trim());
+    if (!this.opts.scopeToOwnResources) {
+      try {
+        const { stdout } = await execFileAsync(
+          "docker",
+          ["ps", "-aq", "--filter", `label=flint.run_id=${this.opts.runId}`],
+          { timeout: 20_000 },
+        );
+        for (const id of stdout.split(/\s+/)) {
+          if (id.trim()) containersToRemove.add(id.trim());
+        }
+      } catch {
+        // ignore docker query failures during teardown
       }
-    } catch {
-      // ignore docker query failures during teardown
     }
     for (const container of containersToRemove) {
       await removeContainerConfirmed(container, { attempts: 3, timeoutMs: 20_000 });
@@ -1697,19 +1832,21 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     }
 
     const imagesToRemove = new Set<string>(this.createdImages);
-    const runSnapPattern = `flint-snap-${sanitizeDockerTag(this.opts.runId)}:*`;
-    for (const filterArgs of [
-      ["images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", `reference=${runSnapPattern}`],
-      ["images", "-q", "--filter", `label=flint.run_id=${this.opts.runId}`],
-    ]) {
-      try {
-        const { stdout } = await execFileAsync("docker", filterArgs, { timeout: 20_000 });
-        for (const img of stdout.split(/\r?\n/)) {
-          const clean = img.trim();
-          if (clean && clean !== "<none>:<none>") imagesToRemove.add(clean);
+    if (!this.opts.scopeToOwnResources) {
+      const runSnapPattern = `flint-snap-${sanitizeDockerTag(this.opts.runId)}:*`;
+      for (const filterArgs of [
+        ["images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", `reference=${runSnapPattern}`],
+        ["images", "-q", "--filter", `label=flint.run_id=${this.opts.runId}`],
+      ]) {
+        try {
+          const { stdout } = await execFileAsync("docker", filterArgs, { timeout: 20_000 });
+          for (const img of stdout.split(/\r?\n/)) {
+            const clean = img.trim();
+            if (clean && clean !== "<none>:<none>") imagesToRemove.add(clean);
+          }
+        } catch {
+          // ignore docker query failures during teardown
         }
-      } catch {
-        // ignore docker query failures during teardown
       }
     }
     for (const image of imagesToRemove) {
