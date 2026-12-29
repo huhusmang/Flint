@@ -260,8 +260,11 @@ export class StaticSandboxRunner {
       // facts index not created yet
     }
 
-    // claims/: Lead & Investigator see claims/ RO (with .index.json masked); Adversary sees ONLY its target claim file!
-    if (this.policy.role === "adversary") {
+    // claims/: Lead & Investigator see claims/ RO (with .index.json masked); Adversary sees ONLY its target claim file;
+    // Provisioner is 100% blind to claims/ (vulnerability-blind runtime provisioning)!
+    if (this.policy.role === "provisioner") {
+      // Do NOT mount /audit/claims at all
+    } else if (this.policy.role === "adversary") {
       if (this.policy.targetClaimRelPath) {
         const targetHost = path.resolve(auditReal, this.policy.targetClaimRelPath);
         try {
@@ -287,9 +290,13 @@ export class StaticSandboxRunner {
       }
     }
 
-    // verified/: Lead sees verified/ RO; Adversary sees ONLY verified/<targetClaimId>/ RO!
+    // verified/: Lead sees verified/ RO; Provisioner sees ONLY verified/_env/ RO; Adversary sees ONLY verified/<targetClaimId>/ RO!
     if (this.policy.role === "lead") {
       mountRoZone(verifiedDir, "verified");
+    } else if (this.policy.role === "provisioner") {
+      const envDir = path.join(verifiedDir, "_env");
+      await fs.mkdir(envDir, { recursive: true });
+      mountRoZone(envDir, path.join("verified", "_env"));
     } else if (this.policy.role === "adversary" && this.policy.targetClaimId) {
       const claimVerDir = path.join(verifiedDir, sanitizeCasePreservingSegment(this.policy.targetClaimId));
       await fs.mkdir(claimVerDir, { recursive: true });
@@ -442,7 +449,12 @@ export class StaticSandboxRunner {
       // ignore if missing
     }
 
-    if (this.policy.role === "adversary") {
+    if (this.policy.role === "provisioner") {
+      const envDir = path.join(auditReal, "verified", "_env");
+      await fs.mkdir(envDir, { recursive: true });
+      args.push("-v", `${envDir}:/audit/verified/_env:ro`);
+      args.push("-v", `${emptyNotesDir}:/audit/notes:ro`);
+    } else if (this.policy.role === "adversary") {
       if (this.policy.targetClaimRelPath) {
         const targetHost = path.resolve(auditReal, this.policy.targetClaimRelPath);
         try {

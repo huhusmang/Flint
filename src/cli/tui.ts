@@ -260,6 +260,11 @@ export class FlintTerminalUI {
           `${prefix} ${ev.passed ? ANSI.green : ANSI.red}↻ Replay ${ev.claimId}: ${ev.passed ? "VERIFIED (exit 0)" : `FAILED (exit ${ev.exitCode})`}${ANSI.reset} (${ev.logPath})`,
         );
         break;
+      case "runtime_ready":
+        this.writeLine(
+          `${prefix} ${ev.runtime.status === "ready" ? ANSI.green : ANSI.amber}⚙ Runtime ${ev.runtime.profile}: ${ev.runtime.status.toUpperCase()}${ANSI.reset}${ev.runtime.image ? ` (${ev.runtime.image})` : ""}${ev.runtime.serviceUrl ? ` -> ${ev.runtime.serviceUrl}` : ""}`,
+        );
+        break;
       case "coverage_review":
         this.writeLine(
           `${prefix} ${ev.hasGaps ? ANSI.amber : ANSI.green}◎ Coverage Review (${ev.model}): ${ev.hasGaps ? "gaps flagged" : "no material gaps"}${ANSI.reset}`,

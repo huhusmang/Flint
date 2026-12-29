@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   Activity,
+  Box,
   ChevronDown,
   ChevronRight,
   Compass,
@@ -40,10 +41,11 @@ const ROLE_ICON: Record<RoleName, LucideIcon> = {
   lead: Compass,
   investigator: Search,
   adversary: Scale,
+  provisioner: Box,
   verifier: FlaskConical,
 };
 
-const GROUP_ORDER: RoleName[] = ["investigator", "adversary", "verifier"];
+const GROUP_ORDER: RoleName[] = ["investigator", "adversary", "provisioner", "verifier"];
 
 function AgentRow({
   agent,

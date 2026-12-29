@@ -41,6 +41,7 @@ import {
 import { api } from "../lib/api";
 import { parseAnchor } from "../lib/anchors";
 import {
+  ATTACKER_CLASS_LABELS,
   INBOX_TABS,
   ROLE_LABELS,
   SEVERITY_LABELS,
@@ -52,6 +53,7 @@ import {
   claimStatusLabel,
   evidenceTier,
   findClaim,
+  isLocalReproduced,
   isRunLive,
   matchesInboxTab,
   relativeToAudit,
@@ -87,10 +89,21 @@ const TIER_DOT: Record<EvidenceTier, string> = {
 
 const ANCHOR_PREVIEW = 5;
 
+function claimTierTone(claim: ClaimRecord): Tone {
+  if (claim.status === "duplicate") return "neutral";
+  if (isLocalReproduced(claim)) return "info";
+  return TIER_TONE[evidenceTier(claim)];
+}
+
 function TierStatusPill({ claim, runLive }: { claim: ClaimRecord; runLive: boolean }) {
   const tier = evidenceTier(claim);
-  const tone: Tone = claim.status === "duplicate" ? "neutral" : TIER_TONE[tier];
-  const dot = claim.status === "duplicate" ? "bg-faint" : TIER_DOT[tier];
+  const tone = claimTierTone(claim);
+  const dot =
+    claim.status === "duplicate"
+      ? "bg-faint"
+      : isLocalReproduced(claim)
+        ? "bg-info"
+        : TIER_DOT[tier];
   return (
     <Pill tone={tone}>
       <span aria-hidden="true" className={cx("size-1.5 shrink-0 rounded-full", dot)} />
@@ -342,6 +355,9 @@ function ConfirmedProof({
   auditDir: string;
   verification: VerificationRecord;
 }) {
+  const isRealService = verification.proofMode === "real_service";
+  const isLocal =
+    verification.proofMode === "direct_import" || verification.proofMode === "extracted_harness";
   const replay =
     verification.replayPassed === undefined
       ? "复跑结果未知"
@@ -351,19 +367,54 @@ function ConfirmedProof({
 
   return (
     <>
-      <div className="flex items-start gap-2.5 rounded-lg bg-ok-tint px-3 py-2.5">
-        <ShieldCheck className="mt-0.5 size-4 shrink-0 text-ok" />
+      <div
+        className={cx(
+          "flex items-start gap-2.5 rounded-lg px-3 py-2.5",
+          isLocal ? "border border-line bg-subtle" : "bg-ok-tint",
+        )}
+      >
+        <ShieldCheck className={cx("mt-0.5 size-4 shrink-0", isLocal ? "text-info" : "text-ok")} />
         <div className="min-w-0">
-          <p className="text-[13px] font-medium text-ok">已确认</p>
+          <p className={cx("text-[13px] font-medium", isLocal ? "text-info" : "text-ok")}>
+            {isRealService
+              ? "真实实例端到端实锤"
+              : isLocal
+                ? `局部代码复现（${VERIFICATION_PROOF_MODE_LABELS[verification.proofMode!]}）`
+                : "已确认"}
+          </p>
           <p className="mt-1 text-[12px] leading-relaxed text-muted">
             全新断网容器内独立复跑 PoC，
             <span className="font-mono tabular-nums text-ink">
               exit_code: {verification.replayExitCode ?? "—"}
             </span>
-            ，{replay}。
+            ，{replay}
+            {verification.runtimeProfile ? ` · 运行时 ${verification.runtimeProfile}` : ""}。
           </p>
         </div>
       </div>
+
+      {verification.observedImpact || verification.negativeControl || verification.configDiff ? (
+        <dl className="grid gap-2 rounded-lg bg-subtle px-3 py-2.5 text-[12px]">
+          {verification.observedImpact ? (
+            <div>
+              <dt className="text-[11px] text-faint">实测影响</dt>
+              <dd className="mt-0.5 break-words text-ink">{compactHostPaths(verification.observedImpact)}</dd>
+            </div>
+          ) : null}
+          {verification.negativeControl ? (
+            <div>
+              <dt className="text-[11px] text-faint">负向对照</dt>
+              <dd className="mt-0.5 break-words text-muted">{compactHostPaths(verification.negativeControl)}</dd>
+            </div>
+          ) : null}
+          {verification.configDiff ? (
+            <div>
+              <dt className="text-[11px] text-warn">配置偏离</dt>
+              <dd className="mt-0.5 break-words text-ink">{compactHostPaths(verification.configDiff)}</dd>
+            </div>
+          ) : null}
+        </dl>
+      ) : null}
 
       {verification.pocCommand ? (
         <div className="flex items-start gap-2 rounded-lg bg-subtle px-3 py-2">
@@ -581,11 +632,31 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
 
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <SeverityPill severity={claim.severity} />
+              {claim.originalSeverity && claim.originalSeverity !== claim.severity ? (
+                <Pill tone="neutral" title="独立复核官依据现实外部攻击面已校准严重度">
+                  原申报 {SEVERITY_LABELS[claim.originalSeverity]}
+                </Pill>
+              ) : null}
               <TierStatusPill claim={claim} runLive={runLive} />
+              {claim.attackerClass ? (
+                <Pill tone={claim.attackerClass === "privileged_or_local" ? "warn" : "neutral"}>
+                  {ATTACKER_CLASS_LABELS[claim.attackerClass]}
+                </Pill>
+              ) : null}
+              {claim.defaultConfig === false ? (
+                <Pill tone="warn" title={claim.configPrecondition}>
+                  非默认配置
+                </Pill>
+              ) : null}
               <span className="font-mono text-[11.5px] text-faint">
                 {claim.id} · v{claim.version}
               </span>
             </div>
+            {claim.configPrecondition ? (
+              <p className="mt-2 text-[12px] text-muted">
+                触发前提：{compactHostPaths(claim.configPrecondition)}
+              </p>
+            ) : null}
 
             {claim.status === "duplicate" && claim.duplicateOf ? (
               <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-line bg-subtle px-3 py-2 text-[12px] text-muted">
@@ -951,7 +1022,6 @@ export function FindingsView() {
         ) : (
           <ul>
             {filtered.map((claim) => {
-              const tier = evidenceTier(claim);
               const active = selected ? claimKey(selected) === claimKey(claim) : false;
               return (
                 <li key={claimKey(claim)}>
@@ -972,10 +1042,16 @@ export function FindingsView() {
                         {compactHostPaths(claim.title)}
                       </span>
                     </div>
-                    <div className="mt-1.5 flex items-center gap-2 pl-3.5">
-                      <Pill tone={claim.status === "duplicate" ? "neutral" : TIER_TONE[tier]}>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 pl-3.5">
+                      <Pill tone={claimTierTone(claim)}>
                         {claimStatusLabel(claim, detail ? isRunLive(detail.summary) : false)}
                       </Pill>
+                      {claim.attackerClass ? (
+                        <Pill tone={claim.attackerClass === "privileged_or_local" ? "warn" : "neutral"}>
+                          {ATTACKER_CLASS_LABELS[claim.attackerClass]}
+                        </Pill>
+                      ) : null}
+                      {claim.defaultConfig === false ? <Pill tone="warn">非默认</Pill> : null}
                       <span className="font-mono text-[11px] text-faint">
                         {claim.id} · v{claim.version}
                       </span>

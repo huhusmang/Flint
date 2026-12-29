@@ -15,7 +15,7 @@ import {
   cx,
 } from "../components/ui/primitives";
 import { api } from "../lib/api";
-import { ROLE_LABELS, ROLE_ORDER } from "../lib/derive";
+import { ROLE_LABELS, ROLE_ORDER, resolveWebRoleConfig } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { inferModelFamily } from "../lib/family";
 import { useApp } from "../lib/store";
@@ -433,9 +433,13 @@ export function RolesView() {
   const updateRole = (role: RoleName, patch: Partial<RoleConfig>) => {
     setDraft((current) => {
       if (!current) return current;
+      const baseRole = resolveWebRoleConfig(current.roles, role) ?? {
+        role,
+        model: { ...current.roles.verifier.model },
+      };
       return {
         ...current,
-        roles: { ...current.roles, [role]: { ...current.roles[role], ...patch } },
+        roles: { ...current.roles, [role]: { ...baseRole, ...patch, role } },
       };
     });
   };
@@ -591,16 +595,20 @@ export function RolesView() {
         ) : null}
 
         <ul className="divide-y divide-line">
-          {ROLE_ORDER.map((role) => (
-            <RoleRow
-              key={role}
-              role={role}
-              config={draft.roles[role]}
-              providers={providers}
-              sameFamily={sameFamily}
-              onChange={(patch) => updateRole(role, patch)}
-            />
-          ))}
+          {ROLE_ORDER.map((role) => {
+            const roleConfig = resolveWebRoleConfig(draft.roles, role);
+            if (!roleConfig) return null;
+            return (
+              <RoleRow
+                key={role}
+                role={role}
+                config={roleConfig}
+                providers={providers}
+                sameFamily={sameFamily}
+                onChange={(patch) => updateRole(role, patch)}
+              />
+            );
+          })}
         </ul>
 
         <section className="border-t border-line">

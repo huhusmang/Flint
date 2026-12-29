@@ -19,7 +19,7 @@ import type {
   VerifierSandboxRuntime,
 } from "../core-interfaces.js";
 import type { AgentSession, AgentSessionFactory, SessionStreamEvent } from "../session/types.js";
-import { inferModelFamily, isSameFamilyAdversary, stripSecretsFromRoles } from "../config.js";
+import { inferModelFamily, isSameFamilyAdversary, resolveRoleConfig, stripSecretsFromRoles } from "../config.js";
 import { ensureModelsCatalogFreshInBackground } from "../pricing.js";
 import {
   BlackboardStore,
@@ -32,6 +32,7 @@ import { TaskQueue, withExponentialBackoff } from "./queue.js";
 import {
   createInvestigatorProbeHandler,
   createLeadToolHandlers,
+  createProvisionerTools,
   createVerifierPrepareHandler,
   createVerifierReplayCheckHandler,
   type SpawnAgentParams,
@@ -204,7 +205,7 @@ function seedChildCounterFromEvents(eventsFilePath: string): number {
             ? ev.agentId
             : undefined;
       if (!candidate) continue;
-      const m = candidate.match(/^(?:inv|adv|ver)-(\d+)$/);
+      const m = candidate.match(/^(?:inv|adv|env|ver)-(\d+)$/);
       if (m) maxId = Math.max(maxId, Number(m[1]));
     }
   } catch {
@@ -601,7 +602,19 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       .map((c) => {
         const statusLabel =
           c.status === "duplicate" && c.duplicateOf ? `duplicate->${c.duplicateOf}` : c.status;
-        return `- ${c.id} (v${c.version}) [${c.severity}|${statusLabel}] (${c.relPath}) ${c.title}`;
+        const sevLabel =
+          c.originalSeverity && c.originalSeverity !== c.severity
+            ? `${c.originalSeverity}->${c.severity}`
+            : c.severity;
+        const posture = [
+          c.attackerClass,
+          c.defaultConfig === false ? "non-default" : undefined,
+          c.verification?.proofMode ? `proof=${c.verification.proofMode}` : undefined,
+        ]
+          .filter(Boolean)
+          .join("|");
+        const meta = posture ? `${sevLabel}|${statusLabel}|${posture}` : `${sevLabel}|${statusLabel}`;
+        return `- ${c.id} (v${c.version}) [${meta}] (${c.relPath}) ${c.title}`;
       })
       .join("\n");
   }
@@ -777,7 +790,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     summary?: string;
     error?: string;
   }> {
-    const roleCfg = this.deps.config.roles[params.role];
+    const roleCfg = resolveRoleConfig(this.deps.config.roles, params.role);
     const family = inferModelFamily(roleCfg.model);
 
     // P1-2 FIX: Refuse new child spawns once global hard budget/wall-clock limit is hit!
@@ -792,8 +805,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       };
     }
 
-    // P0-2 FIX: Refuse verifier spawns when dynamic verification or sandboxRuntime is disabled!
-    if (params.role === "verifier" && (!this.deps.config.enableDynamicVerification || !this.deps.sandboxRuntime)) {
+    // P0-2 FIX: Refuse provisioner/verifier spawns when dynamic verification or sandboxRuntime is disabled!
+    if (
+      (params.role === "verifier" || params.role === "provisioner") &&
+      (!this.deps.config.enableDynamicVerification || !this.deps.sandboxRuntime)
+    ) {
       return {
         agentId: "rejected-dynamic-disabled",
         status: "cancelled",
@@ -803,6 +819,31 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         error:
           "Dynamic verification is disabled for this run (or Docker sandbox runtime unavailable). Keep vetted claims as static PASS / ENV_BLOCKED.",
       };
+    }
+
+    // Provisioner single-flight guard per runtimeProfile (vulnerability-blind; never bound to a claimId)
+    const runtimeProfile =
+      params.role === "provisioner"
+        ? (params.runtimeProfile?.trim() || "default")
+        : params.runtimeProfile?.trim() || undefined;
+    if (params.role === "provisioner") {
+      const existingProvisioner = [...this.activeChildren.values()].find(
+        (c) =>
+          c.record.role === "provisioner" &&
+          (c.record.runtimeProfile ?? "default") === runtimeProfile &&
+          (c.record.status === "queued" || c.record.status === "running") &&
+          !this.queue.isCancelling(c.record.agentId),
+      );
+      if (existingProvisioner) {
+        return {
+          agentId: existingProvisioner.record.agentId,
+          status: "cancelled",
+          role: params.role,
+          model: roleCfg.model.model,
+          family,
+          error: `Runtime profile "${runtimeProfile}" already has an active provisioner (${existingProvisioner.record.agentId}, status=${existingProvisioner.record.status}). Wait for it to finish or inspect/cancel it instead of spawning a duplicate.`,
+        };
+      }
     }
 
     // V1.8 Claim-Scoped Dispatch Guard (pure physical state-machine invariants):
@@ -906,7 +947,14 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     }
 
     this.childCounter += 1;
-    const prefix = params.role === "investigator" ? "inv" : params.role === "adversary" ? "adv" : "ver";
+    const prefix =
+      params.role === "investigator"
+        ? "inv"
+        : params.role === "adversary"
+          ? "adv"
+          : params.role === "provisioner"
+            ? "env"
+            : "ver";
     const agentId = `${prefix}-${this.childCounter}`;
     if (params.role === "investigator") {
       this.hasSpawnedInvestigatorThisRun = true;
@@ -925,13 +973,18 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       agentId,
       parentId: "lead",
       role: params.role,
-      title: params.title?.trim() || `${params.role} ${params.claimId ?? `#${this.childCounter}`}`,
+      title:
+        params.title?.trim() ||
+        (params.role === "provisioner"
+          ? `provisioner ${runtimeProfile ?? "default"}`
+          : `${params.role} ${params.claimId ?? `#${this.childCounter}`}`),
       brief: params.brief,
       status: "queued",
       provider: roleCfg.model.provider,
       model: roleCfg.model.model,
       family,
-      claimId: params.claimId,
+      claimId: params.role === "provisioner" ? undefined : params.claimId,
+      runtimeProfile,
       factPaths: params.factPaths,
       challengeMode: params.role === "investigator" ? Boolean(params.challengeMode) : undefined,
       expectedObservable: params.expectedObservable?.trim() || undefined,
@@ -982,13 +1035,15 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     this.activeChildren.set(agentId, childState);
 
     const rolePriority =
-      params.role === "verifier"
-        ? 10
-        : params.role === "adversary"
-          ? 20
-          : params.challengeMode
-            ? 40
-            : 50;
+      params.role === "provisioner"
+        ? 5
+        : params.role === "verifier"
+          ? 10
+          : params.role === "adversary"
+            ? 20
+            : params.challengeMode
+              ? 40
+              : 50;
 
     const donePromise = this.queue.enqueue({
       record,
@@ -1025,13 +1080,41 @@ export class AuditOrchestrator implements IAuditOrchestrator {
 
   private async executeChildTask(child: ActiveChildState, signal: AbortSignal): Promise<string> {
     const { record } = child;
-    const roleCfg = this.deps.config.roles[record.role];
+    const roleCfg = resolveRoleConfig(this.deps.config.roles, record.role);
+
+    // If Lead dispatched a verifier bound to a specific ready runtime profile, pre-bind its image (0ms reuse)
+    if (
+      record.role === "verifier" &&
+      record.claimId &&
+      record.runtimeProfile &&
+      this.deps.sandboxRuntime?.getRuntimeProfile
+    ) {
+      const rt = this.deps.sandboxRuntime.getRuntimeProfile(record.runtimeProfile);
+      if (rt && rt.status === "ready" && rt.bootVerifiedOffline && rt.image) {
+        await this.deps.sandboxRuntime
+          .prepareSnapshot({
+            baseImage: rt.image,
+            useInternalNetwork: rt.useInternalNetwork,
+            claimId: record.claimId,
+            signal,
+          })
+          .catch(() => {});
+      }
+    }
 
     const customTools = [];
     if (record.role === "investigator") {
       customTools.push(
         createInvestigatorProbeHandler(async ({ question, scopePaths }) =>
           this.executeReadOnlyProbe(child, question, scopePaths, signal),
+        ),
+      );
+    } else if (record.role === "provisioner" && this.deps.sandboxRuntime) {
+      customTools.push(
+        ...createProvisionerTools(
+          this.deps.sandboxRuntime,
+          record.agentId,
+          record.runtimeProfile ?? "default",
         ),
       );
     } else if (record.role === "verifier" && this.deps.sandboxRuntime) {
@@ -1043,6 +1126,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
 
     const hideNotesDir =
       record.role === "adversary" ||
+      record.role === "provisioner" ||
       record.role === "verifier" ||
       Boolean(record.challengeMode) ||
       this.deps.config.freshRound;
@@ -1074,7 +1158,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       allowFactWrite: record.role === "investigator",
       allowClaimWrite: record.role === "investigator",
       allowVerifiedWrite: record.role === "adversary" || record.role === "verifier",
-      allowEnvNotesWrite: record.role === "verifier",
+      allowEnvNotesWrite: record.role === "verifier" || record.role === "provisioner",
       onBlackboardWrite: async (kind, relPath) => {
         const normalized = relPath.replace(/\\/g, "/");
         if (!child.artifactsWritten.includes(normalized)) {
@@ -1175,6 +1259,9 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       if (record.role === "adversary" && record.claimId) {
         return await this.finalizeAdversaryOutput(child, resolvedFinalText, emptyReceipt);
       }
+      if (record.role === "provisioner") {
+        return await this.finalizeProvisionerOutput(child, resolvedFinalText, emptyReceipt);
+      }
       if (record.role === "verifier" && record.claimId) {
         return await this.finalizeVerifierOutput(child, resolvedFinalText, signal, emptyReceipt);
       }
@@ -1239,6 +1326,11 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           `## Active Blackboard Facts Index (Navigation Coordinates ONLY)\n` +
             `Use ONLY to locate global middleware, auth, or config files quickly. NEVER trust prose assertions in \`facts/\` without reading the raw source yourself.\n${factLines}`,
         );
+      } else if (record.role === "provisioner") {
+        sections.push(
+          `## Active Blackboard Facts Index (Architecture & Runtime Coordinates)\n` +
+            `Read on demand for service entrypoints, ports, config files, and build instructions. Remember: you are vulnerability-blind and must keep default security settings intact.\n${factLines}`,
+        );
       } else if (record.role === "verifier") {
         sections.push(
           `## Active Blackboard Facts Index (Read On Demand)\n` +
@@ -1252,12 +1344,31 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       }
     }
 
+    if (record.role === "provisioner") {
+      const profileName = record.runtimeProfile ?? "default";
+      sections.push(
+        `## Target Runtime Profile\n- Profile name: \`${profileName}\`\n- Deliverable boot script path: \`/audit/verified/_env/${profileName}/boot.sh\`\n- Deliverable README path (optional): \`/audit/verified/_env/${profileName}/README.md\``,
+      );
+      const existingRuntimes = this.deps.sandboxRuntime?.formatRuntimeProfilesIndex?.().trim();
+      if (existingRuntimes) {
+        sections.push(`## Existing Runtime Profiles\n${existingRuntimes}`);
+      }
+    }
+
     if (record.claimId && (record.role === "adversary" || record.role === "verifier")) {
       const claim = await this.deps.blackboard.getClaim(record.claimId, true);
       if (claim) {
+        const metaParts = [
+          `v${claim.version}`,
+          claim.originalSeverity && claim.originalSeverity !== claim.severity
+            ? `${claim.originalSeverity.toUpperCase()} -> ${claim.severity.toUpperCase()} (calibrated)`
+            : claim.severity.toUpperCase(),
+          claim.attackerClass ? `attacker=${claim.attackerClass}` : null,
+          claim.defaultConfig === false ? "NON-DEFAULT CONFIG" : claim.defaultConfig === true ? "default-config" : null,
+        ].filter(Boolean);
         sections.push(
-          `## Target Claim (${claim.id} v${claim.version} — ${claim.severity.toUpperCase()})\n` +
-            `File: \`${claim.relPath}\`\n\n${claim.content ?? claim.title}`,
+          `## Target Claim (${claim.id} — ${metaParts.join(" | ")})\n` +
+            `File: \`${claim.relPath}\`${claim.configPrecondition ? `\nConfig Precondition: ${claim.configPrecondition}` : ""}\n\n${claim.content ?? claim.title}`,
         );
       }
     }
@@ -1310,6 +1421,10 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       claimId,
       claimVersion: targetVersion,
       verdict: parsed.verdict,
+      calibratedSeverity: parsed.calibratedSeverity,
+      attackerClass: parsed.attackerClass,
+      defaultConfig: parsed.defaultConfig,
+      configPrecondition: parsed.configPrecondition,
       agentId: record.agentId,
       model: record.model,
       family: record.family,
@@ -1321,7 +1436,74 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     });
     await this.refreshBoardCache();
 
-    return `Adversary Verdict for ${claimId} (v${targetVersion}): ${result.verdict} (${heterogeneous ? "heterogeneous" : "WARN: same-family"}) — ${result.summary}`;
+    const metaTags = [
+      heterogeneous ? "heterogeneous" : "WARN: same-family",
+      result.calibratedSeverity && result.calibratedSeverity !== claim.severity
+        ? `severity calibrated ${claim.severity.toUpperCase()} -> ${result.calibratedSeverity.toUpperCase()}`
+        : result.calibratedSeverity
+          ? `severity=${result.calibratedSeverity.toUpperCase()}`
+          : null,
+      result.attackerClass ? `attacker=${result.attackerClass}` : null,
+      result.defaultConfig === false ? "NON-DEFAULT" : result.defaultConfig === true ? "default-config" : null,
+    ].filter(Boolean);
+
+    return `Adversary Verdict for ${claimId} (v${targetVersion}): ${result.verdict} (${metaTags.join(", ")}) — ${result.summary}`;
+  }
+
+  private async finalizeProvisionerOutput(
+    child: ActiveChildState,
+    rawText: string,
+    emptyReceipt?: string,
+  ): Promise<string> {
+    const { record } = child;
+    const profile = record.runtimeProfile ?? "default";
+    const rtApi = this.deps.sandboxRuntime;
+    let runtime = rtApi?.getRuntimeProfile?.(profile);
+
+    if (runtime && runtime.status === "ready" && runtime.bootVerifiedOffline) {
+      this.deps.eventBus.emit({ type: "runtime_ready", runtime });
+      const parts = [
+        `Provisioner Runtime "${runtime.profile}" READY (offline cold-boot verified)`,
+        `image=${runtime.image}`,
+        runtime.bootScriptRelPath ? `boot=/audit/${runtime.bootScriptRelPath}` : null,
+        runtime.serviceUrl ? `url=${runtime.serviceUrl}` : null,
+        runtime.bootDurationMs !== undefined
+          ? `boot=${Math.max(1, Math.round(runtime.bootDurationMs / 1000))}s`
+          : null,
+      ].filter(Boolean);
+      return `${parts.join(" | ")}${runtime.summary ? ` — ${runtime.summary}` : ""}`;
+    }
+
+    // Parse optional ENV_UNBUILDABLE summary from Provisioner prose
+    const statusMatch = rawText.match(/^\s*STATUS\s*:\s*(READY|ENV_UNBUILDABLE)\b/im);
+    const summaryMatch = rawText.match(/^\s*SUMMARY\s*:\s*(.+)$/im);
+    const depsMatch = rawText.match(/^\s*MISSING_DEPENDENCIES\s*:\s*(.+)$/im);
+    const summaryText =
+      summaryMatch?.[1]?.trim() ||
+      rawText.replace(/\s+/g, " ").trim().slice(0, 600) ||
+      emptyReceipt ||
+      `Provisioner finished without passing env_verify_boot for profile "${profile}".`;
+    const missingDeps = depsMatch?.[1]
+      ? depsMatch[1]
+          .split(/[,;\n]/)
+          .map((s) => s.trim())
+          .filter((s) => s && s.toLowerCase() !== "none")
+      : undefined;
+
+    if (rtApi?.recordUnbuildableRuntime) {
+      runtime = await rtApi.recordUnbuildableRuntime({
+        profile,
+        summary:
+          statusMatch?.[1]?.toUpperCase() === "READY"
+            ? `Provisioner reported READY but offline env_verify_boot did not pass: ${summaryText}`
+            : summaryText,
+        missingDependencies: missingDeps,
+        agentId: record.agentId,
+      });
+      this.deps.eventBus.emit({ type: "runtime_ready", runtime });
+    }
+
+    return `Provisioner Runtime "${profile}" ENV_UNBUILDABLE — ${runtime?.summary ?? summaryText}`;
   }
 
   private async finalizeVerifierOutput(
@@ -1801,7 +1983,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         const phase = extractFlintPhase(tool.liveTailLines);
         const isExpectedQuietPhase =
           tool.toolName === "deterministic_replay" ||
-          (tool.toolName === "sandbox_prepare" &&
+          ((tool.toolName === "sandbox_prepare" || tool.toolName === "env_build") &&
             (phase === "docker_commit" ||
               phase === "wait_commit_slot" ||
               phase === "wait_docker_queue" ||
@@ -2867,6 +3049,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     const items = this.wakeInbox.splice(0);
     const snap = this.getTelemetry();
     const activeSummary = this.formatActiveChildrenHealthSummary();
+    const runtimesSummary = this.deps.sandboxRuntime?.formatRuntimeProfilesIndex?.().trim() ?? "";
     const claimsBoard =
       this.cachedClaims.length > 0
         ? `Current Claims Index:\n${this.formatCachedClaimsIndex()}`
@@ -2875,6 +3058,7 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       `## Reactive Wakeup (${items.length} event${items.length > 1 ? "s" : ""})`,
       ...items.map((it) => it.text),
       ...(activeSummary ? [activeSummary] : []),
+      ...(runtimesSummary ? [`## Runtime Profiles\n${runtimesSummary}`] : []),
       ...(claimsBoard ? [claimsBoard] : []),
       ``,
       snap.formatted,

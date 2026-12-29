@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { AuditConfig, ClaimRecord, FactRecord, TelemetrySnapshot } from "./types.js";
+import type { AttackerClass, AuditConfig, ClaimRecord, FactRecord, TelemetrySnapshot } from "./types.js";
 
 const SEVERITY_ORDER: Record<string, number> = {
   critical: 0,
@@ -21,11 +21,49 @@ const STATUS_ORDER: Record<string, number> = {
   duplicate: 9,
 };
 
-const PROOF_MODE_LABELS: Record<string, string> = {
-  real_service: "真实服务",
-  direct_import: "直接导入",
-  extracted_harness: "源码抽取验证",
+const ATTACKER_CLASS_ORDER: Record<AttackerClass, number> = {
+  external_unauth: 0,
+  external_interaction: 1,
+  authenticated_low: 2,
+  privileged_or_local: 3,
 };
+
+const ATTACKER_CLASS_LABELS: Record<AttackerClass, string> = {
+  external_unauth: "外部未认证",
+  external_interaction: "外部需交互",
+  authenticated_low: "低权已认证",
+  privileged_or_local: "高权/内部",
+};
+
+const PROOF_MODE_LABELS: Record<string, string> = {
+  real_service: "真实服务实例",
+  direct_import: "直接导入（局部）",
+  extracted_harness: "源码抽取（局部）",
+};
+
+function isRealServiceConfirmed(c: ClaimRecord): boolean {
+  return c.status === "confirmed" && c.verification?.proofMode === "real_service";
+}
+
+function formatAttackerPrecondition(c: ClaimRecord): string {
+  const parts: string[] = [];
+  if (c.attackerClass) {
+    parts.push(ATTACKER_CLASS_LABELS[c.attackerClass]);
+  }
+  if (c.defaultConfig === false) {
+    parts.push("非默认配置");
+  } else if (c.defaultConfig === true && parts.length > 0) {
+    parts.push("默认配置");
+  }
+  return parts.length > 0 ? parts.join(" · ") : "—";
+}
+
+function formatSeverityCell(c: ClaimRecord): string {
+  if (c.originalSeverity && c.originalSeverity !== c.severity) {
+    return `${c.severity.toUpperCase()} *(原 ${c.originalSeverity.toUpperCase()})*`;
+  }
+  return c.severity.toUpperCase();
+}
 
 export interface GenerateReportInput {
   config: AuditConfig;
@@ -37,10 +75,11 @@ export interface GenerateReportInput {
 
 /**
  * Generates a decision-grade /audit/REPORT.md:
- * 1. Concise posture headline (NO fake numerical security score!)
+ * 1. Concise posture headline distinguishing real-service E2E proofs vs local reproductions
  * 2. Honest coverage & blind-spot declaration (untouched dirs, same-family warning, dynamic status)
- * 3. Tiered actionable findings table (CONFIRMED -> ENV_BLOCKED -> Static PASS)
- * 4. Detailed finding dossiers (anchors, Adversary review, Verifier PoC + independent replay proof)
+ * 3. Tiered actionable findings table (Real-Service E2E -> Local Repro -> ENV_BLOCKED -> Static PASS),
+ *    prioritizing external default-config threats over privileged/non-default preconditions
+ * 4. Detailed finding dossiers (threat posture, Adversary calibration, Verifier PoC + configDiff + negativeControl)
  * 5. Excluded/Refuted log with counter-evidence anchors for human spot-checking
  */
 export function generateAuditReport(input: GenerateReportInput): string {
@@ -48,10 +87,25 @@ export function generateAuditReport(input: GenerateReportInput): string {
   const sorted = [...claims].sort((a, b) => {
     const sDiff = (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9);
     if (sDiff !== 0) return sDiff;
+    // Within confirmed claims, real-service E2E proofs always rank above local module reproductions
+    if (a.status === "confirmed" && b.status === "confirmed") {
+      const pDiff = (isRealServiceConfirmed(a) ? 0 : 1) - (isRealServiceConfirmed(b) ? 0 : 1);
+      if (pDiff !== 0) return pDiff;
+    }
+    // External attacker threats rank ahead of privileged/local preconditions
+    const aAtk = a.attackerClass ? ATTACKER_CLASS_ORDER[a.attackerClass] : 2;
+    const bAtk = b.attackerClass ? ATTACKER_CLASS_ORDER[b.attackerClass] : 2;
+    if (aAtk !== bAtk) return aAtk - bAtk;
+    // Default-config exploitable findings rank ahead of non-default config findings
+    const aDef = a.defaultConfig === false ? 1 : 0;
+    const bDef = b.defaultConfig === false ? 1 : 0;
+    if (aDef !== bDef) return aDef - bDef;
     return (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9);
   });
 
   const confirmed = sorted.filter((c) => c.status === "confirmed");
+  const realServiceConfirmed = confirmed.filter(isRealServiceConfirmed);
+  const localReproConfirmed = confirmed.filter((c) => !isRealServiceConfirmed(c));
   const envBlocked = sorted.filter((c) => c.status === "env_blocked");
   const infraBlocked = envBlocked.filter((c) => c.verification?.blockReason === "infra");
   const targetEnvBlocked = envBlocked.filter((c) => c.verification?.blockReason !== "infra");
@@ -59,15 +113,33 @@ export function generateAuditReport(input: GenerateReportInput): string {
   const excluded = sorted.filter((c) => c.status === "rejected" || c.status === "refuted");
   const duplicates = sorted.filter((c) => c.status === "duplicate");
   const actionable = [...confirmed, ...envBlocked, ...staticPassed];
+  const externalActionable = actionable.filter(
+    (c) => c.attackerClass !== "privileged_or_local" && c.defaultConfig !== false,
+  );
+  const conditionalOrPrivileged = actionable.filter(
+    (c) => c.attackerClass === "privileged_or_local" || c.defaultConfig === false,
+  );
 
   const repoDisplayName = path.basename(config.repoPath.replace(/[\\/]+$/, "")) || "repo";
   const infraClause = infraBlocked.length > 0 ? `、${infraBlocked.length} 条验证基础设施受阻待重跑项` : "";
+  const condClause =
+    conditionalOrPrivileged.length > 0
+      ? `（其中 ${externalActionable.length} 条属外部/默认配置可触达，${conditionalOrPrivileged.length} 条需高权/内部或非默认配置前提）`
+      : "";
+
+  const confirmedSummaryParts: string[] = [];
+  if (realServiceConfirmed.length > 0) {
+    confirmedSummaryParts.push(`${realServiceConfirmed.length} 条真实实例端到端实锤`);
+  }
+  if (localReproConfirmed.length > 0) {
+    confirmedSummaryParts.push(`${localReproConfirmed.length} 条局部代码复现`);
+  }
 
   const postureHeadline =
     confirmed.length > 0
-      ? `发现 ${confirmed.length} 条经断网容器独立复跑实锤（CONFIRMED）的高确定性漏洞，另保留 ${targetEnvBlocked.length} 条目标/平台环境受限项${infraClause}与 ${staticPassed.length} 条静态放行待验项。`
+      ? `发现 ${confirmed.length} 条经断网容器独立复跑通过的漏洞（${confirmedSummaryParts.join("，")}），另保留 ${targetEnvBlocked.length} 条目标/平台环境受限项${infraClause}与 ${staticPassed.length} 条静态放行待验项${condClause}。`
       : envBlocked.length + staticPassed.length > 0
-        ? `未产生动态实锤 PoC，但有 ${targetEnvBlocked.length} 条目标/平台环境受限项（ENV_BLOCKED）${infraClause}与 ${staticPassed.length} 条经反方证伪放行（PASS）的静态候选洞需结合现场环境确认。`
+        ? `未产生动态复跑通过的 PoC，但有 ${targetEnvBlocked.length} 条目标/平台环境受限项（ENV_BLOCKED）${infraClause}与 ${staticPassed.length} 条经反方证伪放行（PASS）的静态候选洞需结合现场环境确认${condClause}。`
         : `本次审计共审阅 ${telemetry.touchedFilesCount}/${telemetry.totalSourceFilesCount} 个源码文件，未发现穿过独立证伪官的高确定性漏洞（已排除 ${excluded.length} 条误报/撤回/运行时拦截线索）。`;
 
   const totalInput = telemetry.totalInputTokens ?? 0;
@@ -97,6 +169,7 @@ export function generateAuditReport(input: GenerateReportInput): string {
     `| **墙钟耗时** | ${Math.floor(telemetry.elapsedSec / 60)}m${String(telemetry.elapsedSec % 60).padStart(2, "0")}s |`,
     `| **源码文件触达** | ${telemetry.touchedFilesCount} / ${telemetry.totalSourceFilesCount} |`,
     `| **动态验证开关** | ${config.enableDynamicVerification ? "已开启（断网 Docker + 独立复跑验真）" : "未开启（仅静态异构证伪）"} |`,
+    `| **实证分级统计** | 真实实例实锤 ${realServiceConfirmed.length} · 局部代码复现 ${localReproConfirmed.length} · 环境受限 ${envBlocked.length} · 静态放行 ${staticPassed.length} |`,
     `| **异构证伪状态** | ${telemetry.sameFamilyWarning ? "**⚠ 同源证伪模式**（Investigator 与 Adversary 同模型家族，建议配第二模型家族以消除同源盲区）" : "已启用跨模型家族异构证伪"} |`,
     `| **去锚定复探轮次** | ${config.freshRound ? "是（物理屏蔽上一轮 notes/）" : "否（常规轮次）"} |`,
     ``,
@@ -119,16 +192,17 @@ export function generateAuditReport(input: GenerateReportInput): string {
     lines.push(`*无穿过独立证伪官的高确定性漏洞。*`, ``);
   } else {
     lines.push(
-      `| ID | 严重度 | 证据状态 | 标题 | 关键源码锚点 | 一键复现 / 自检 |`,
-      `| :--- | :---: | :---: | :--- | :--- | :--- |`,
+      `| ID | 严重度 | 攻击前提 | 证据状态 | 标题 | 关键源码锚点 | 一键复现 / 自检 |`,
+      `| :--- | :---: | :---: | :---: | :--- | :--- | :--- |`,
     );
     for (const c of actionable) {
-      const proofLabel = c.verification?.proofMode ? PROOF_MODE_LABELS[c.verification.proofMode] : undefined;
       const badge =
         c.status === "confirmed"
-          ? proofLabel
-            ? `**CONFIRMED** (${proofLabel})`
-            : "**CONFIRMED**"
+          ? isRealServiceConfirmed(c)
+            ? "**CONFIRMED** (真实服务)"
+            : c.verification?.proofMode
+              ? `**局部复现** (${PROOF_MODE_LABELS[c.verification.proofMode] ?? c.verification.proofMode})`
+              : "**CONFIRMED**"
           : c.status === "env_blocked"
             ? c.verification?.blockReason === "infra"
               ? "`ENV_BLOCKED (INFRA)`"
@@ -141,7 +215,9 @@ export function generateAuditReport(input: GenerateReportInput): string {
           : c.verification?.selfCheckCommands?.[0]
             ? `自检: \`${c.verification.selfCheckCommands[0]}\``
             : "—";
-      lines.push(`| ${c.id} (v${c.version}) | ${c.severity.toUpperCase()} | ${badge} | ${c.title} | ${anchors} | ${action} |`);
+      lines.push(
+        `| ${c.id} (v${c.version}) | ${formatSeverityCell(c)} | ${formatAttackerPrecondition(c)} | ${badge} | ${c.title} | ${anchors} | ${action} |`,
+      );
     }
     lines.push(``);
   }
@@ -151,16 +227,40 @@ export function generateAuditReport(input: GenerateReportInput): string {
     lines.push(`*无高确定性漏洞详情。*`, ``);
   } else {
     for (const c of actionable) {
+      const sevLine =
+        c.originalSeverity && c.originalSeverity !== c.severity
+          ? `\`${c.severity.toUpperCase()}\`（独立复核校准，原申报 \`${c.originalSeverity.toUpperCase()}\`）`
+          : `\`${c.severity.toUpperCase()}\``;
       lines.push(
         `### ${c.id} — ${c.title}`,
         ``,
-        `- **严重度**：\`${c.severity.toUpperCase()}\` | **状态**：\`${c.status.toUpperCase()}\` | **版本**：v${c.version}`,
+        `- **严重度**：${sevLine} | **状态**：\`${c.status.toUpperCase()}\` | **版本**：v${c.version}`,
+        ...(c.attackerClass || c.defaultConfig !== undefined || c.configPrecondition
+          ? [
+              `- **攻击前提**：${formatAttackerPrecondition(c)}${c.configPrecondition ? `（${c.configPrecondition}）` : ""}`,
+            ]
+          : []),
         `- **源码锚点**：${c.anchors.length > 0 ? c.anchors.map((a) => `\`${a}\``).join(", ") : "无"}`,
         `- **声明文件**：\`${c.relPath}\``,
       );
       if (c.adversaryVerdict) {
+        const advCal = [
+          c.adversaryVerdict.calibratedSeverity
+            ? `校准严重度 \`${c.adversaryVerdict.calibratedSeverity.toUpperCase()}\``
+            : null,
+          c.adversaryVerdict.attackerClass
+            ? `攻击者身份 \`${ATTACKER_CLASS_LABELS[c.adversaryVerdict.attackerClass]}\``
+            : null,
+          c.adversaryVerdict.defaultConfig === false
+            ? "非默认配置"
+            : c.adversaryVerdict.defaultConfig === true
+              ? "默认配置"
+              : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
         lines.push(
-          `- **独立证伪官裁决**：\`${c.adversaryVerdict.verdict}\`（模型 \`${c.adversaryVerdict.model}\`，${c.adversaryVerdict.heterogeneous ? "异构家族" : "⚠ 同源模型"}）— ${c.adversaryVerdict.summary}`,
+          `- **独立证伪官裁决**：\`${c.adversaryVerdict.verdict}\`（模型 \`${c.adversaryVerdict.model}\`，${c.adversaryVerdict.heterogeneous ? "异构家族" : "⚠ 同源模型"}${advCal ? ` · ${advCal}` : ""}）— ${c.adversaryVerdict.summary}`,
         );
       }
       if (c.verification) {
@@ -168,9 +268,23 @@ export function generateAuditReport(input: GenerateReportInput): string {
         const proofDetail = c.verification.proofMode
           ? ` · 验证形态：${PROOF_MODE_LABELS[c.verification.proofMode] ?? c.verification.proofMode}`
           : "";
+        const runtimeDetail = c.verification.runtimeProfile
+          ? ` · 运行时：\`${c.verification.runtimeProfile}\``
+          : "";
         lines.push(
-          `- **动态验证官裁决**：\`${c.verification.verdict}\`${blockTag} [${c.verification.tier}]${proofDetail} — ${c.verification.summary}`,
+          `- **动态验证官裁决**：\`${c.verification.verdict}\`${blockTag} [${c.verification.tier}]${proofDetail}${runtimeDetail} — ${c.verification.summary}`,
         );
+        if (c.verification.observedImpact) {
+          lines.push(`- **实测影响**：${c.verification.observedImpact}`);
+        }
+        if (c.verification.negativeControl) {
+          lines.push(`- **负向对照**：${c.verification.negativeControl}`);
+        }
+        if (c.verification.configDiff || c.verification.defaultConfig === false) {
+          lines.push(
+            `- **验证配置偏离**：${c.verification.configDiff || "非默认配置（详见验证报告）"}`,
+          );
+        }
         if (c.verification.pocPath) {
           const hashPart = c.verification.pocSha256
             ? `（SHA-256: \`${c.verification.pocSha256}\`${c.verification.pocBytes ? `, ${c.verification.pocBytes} B` : ""}）`

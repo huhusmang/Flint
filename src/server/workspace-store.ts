@@ -36,6 +36,7 @@ import {
   resolveApiKeyForModel,
   resolveFlintHome,
   resolveProviderProfiles,
+  resolveRoleConfig,
 } from "../config.js";
 import { completeSimple, type Message as PiMessage } from "@mariozechner/pi-ai";
 import { AuthStorage, ModelRegistry } from "@mariozechner/pi-coding-agent";
@@ -1611,7 +1612,7 @@ export class WorkspaceStore {
     if (req.focusClaimId !== undefined) session.focusClaimId = req.focusClaimId || undefined;
 
     const activeRole: RoleName = session.agentRole ?? "investigator";
-    const roleCfg = ctx.config.roles[activeRole];
+    const roleCfg = resolveRoleConfig(ctx.config.roles, activeRole);
 
     const now = new Date().toISOString();
     const userMsg: ChatMessageRecord = {

@@ -27,12 +27,15 @@ import {
 } from "../components/ui/primitives";
 import { api } from "../lib/api";
 import {
-  EVIDENCE_TIER_LABELS,
+  ATTACKER_CLASS_LABELS,
   ROLE_LABELS,
   SEVERITY_LABELS,
   SEVERITY_ORDER,
+  claimStatusLabel,
   countByTier,
   evidenceTier,
+  isLocalReproduced,
+  isRealServiceConfirmed,
   isRunLive,
   matchesInboxTab,
   sortClaims,
@@ -242,6 +245,14 @@ export function OverviewView() {
     () => (detail ? countByTier(detail.claims) : null),
     [detail],
   );
+
+  const detailConfirmedSplit = useMemo(() => {
+    if (!detail) return { real: 0, local: 0 };
+    return {
+      real: detail.claims.filter(isRealServiceConfirmed).length,
+      local: detail.claims.filter(isLocalReproduced).length,
+    };
+  }, [detail]);
 
   const recentProjects = useMemo(() => {
     const source = projects.length > 0 ? projects : state.projects;
@@ -570,7 +581,15 @@ export function OverviewView() {
                         {detailTierTotals ? (
                           <div className="flex items-center gap-1.5 font-mono text-[11.5px] text-faint tabular-nums">
                             {[
-                              detailTierTotals.confirmed > 0
+                              detailConfirmedSplit.real > 0
+                                ? { key: "real", text: `${detailConfirmedSplit.real} 真实实锤`, cls: "text-ok" }
+                                : null,
+                              detailConfirmedSplit.local > 0
+                                ? { key: "local", text: `${detailConfirmedSplit.local} 局部复现`, cls: "text-info" }
+                                : null,
+                              detailTierTotals.confirmed > 0 &&
+                              detailConfirmedSplit.real === 0 &&
+                              detailConfirmedSplit.local === 0
                                 ? { key: "confirmed", text: `${detailTierTotals.confirmed} 已确认`, cls: "text-ok" }
                                 : null,
                               detailTierTotals.env_blocked > 0
@@ -596,6 +615,7 @@ export function OverviewView() {
                     <div className="-mx-6 mt-4 divide-y divide-line border-t border-line">
                       {topFindings.map((claim) => {
                         const tier = evidenceTier(claim);
+                        const badgeTone: Tone = isLocalReproduced(claim) ? "info" : TIER_TONE[tier];
                         const title = cleanClaimTitle(claim.title);
                         const anchor = claim.anchors[0];
                         return (
@@ -619,8 +639,13 @@ export function OverviewView() {
                                 </p>
                               ) : null}
                             </div>
-                            <div className="flex shrink-0 items-center gap-2">
-                              <Pill tone={TIER_TONE[tier]}>{EVIDENCE_TIER_LABELS[tier]}</Pill>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {claim.attackerClass ? (
+                                <Pill tone={claim.attackerClass === "privileged_or_local" ? "warn" : "neutral"}>
+                                  {ATTACKER_CLASS_LABELS[claim.attackerClass]}
+                                </Pill>
+                              ) : null}
+                              <Pill tone={badgeTone}>{claimStatusLabel(claim, false)}</Pill>
                               <ChevronRight className="size-3.5 text-faint transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-ink" />
                             </div>
                           </button>

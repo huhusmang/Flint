@@ -40,12 +40,14 @@ import type {
 } from "./core-interfaces.js";
 import type { AgentSessionFactory } from "./session/types.js";
 import {
+  ALL_ROLE_NAMES,
   buildAuditConfig,
   DEFAULT_CONFIG_PATH,
   DEFAULT_RUNS_DIR,
   inferModelFamily,
   isSameFamilyAdversary,
   loadSavedConfig,
+  resolveRoleConfig,
   runDoctor,
   saveConfigToDisk,
 } from "./config.js";
@@ -123,11 +125,12 @@ export class FlintRunner implements IFlintRunner {
       lead: [...globalSkills],
       investigator: [...globalSkills],
       adversary: [...globalSkills],
+      provisioner: [...globalSkills],
       verifier: [...globalSkills],
     };
 
-    for (const role of ["lead", "investigator", "adversary", "verifier"] as RoleName[]) {
-      const roleDirs = config.roles[role].skills ?? [];
+    for (const role of ALL_ROLE_NAMES) {
+      const roleDirs = resolveRoleConfig(config.roles, role).skills ?? [];
       if (roleDirs.length > 0) {
         const extra = await discoverSkillsFromDirs(roleDirs, disabled);
         const seen = new Set(out[role].map((s) => s.dirPath));
@@ -239,7 +242,7 @@ export class FlintRunner implements IFlintRunner {
           isChallenger,
           useVirtualPaths: roleVirtual,
           businessContext,
-          customPrompt: config.roles[role].customPrompt,
+          customPrompt: resolveRoleConfig(config.roles, role).customPrompt,
           skills: isProbe ? [] : roleSkills[role],
           enableDynamicVerification: config.enableDynamicVerification,
           freshRound: config.freshRound,
@@ -449,7 +452,7 @@ export class FlintRunner implements IFlintRunner {
       runId,
     );
 
-    const roleCfg = config.roles[role];
+    const roleCfg = resolveRoleConfig(config.roles, role);
     const agentId = `ask-${role}-${crypto.randomBytes(2).toString("hex")}`;
     const dockerRuntime =
       role === "verifier"

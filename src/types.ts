@@ -1,4 +1,16 @@
-export type RoleName = "lead" | "investigator" | "adversary" | "verifier";
+export type RoleName = "lead" | "investigator" | "adversary" | "provisioner" | "verifier";
+
+export type CoreRoleName = Exclude<RoleName, "provisioner">;
+
+export type RolesConfigMap = Record<CoreRoleName, RoleConfig> & {
+  provisioner?: RoleConfig;
+};
+
+export type AttackerClass =
+  | "external_unauth"
+  | "external_interaction"
+  | "authenticated_low"
+  | "privileged_or_local";
 
 export type LeadWorkState =
   | "idle"
@@ -77,7 +89,7 @@ export interface AuditConfig {
   wallClockMinutes: number;
   maxConcurrentAgents: number;
   childBudgetShare: number;
-  roles: Record<RoleName, RoleConfig>;
+  roles: RolesConfigMap;
   businessContextPath?: string;
   businessContextText?: string;
   skillsDirs: string[];
@@ -108,6 +120,10 @@ export interface AdversaryResult {
   claimId: string;
   claimVersion: number;
   verdict: AdversaryVerdict;
+  calibratedSeverity?: Severity;
+  attackerClass?: AttackerClass;
+  defaultConfig?: boolean;
+  configPrecondition?: string;
   agentId: string;
   model: string;
   family: string;
@@ -122,11 +138,38 @@ export interface AdversaryResult {
 export type VerificationBlockReason = "target" | "platform" | "harness" | "infra";
 export type VerificationProofMode = "real_service" | "direct_import" | "extracted_harness";
 
+export interface RuntimeProfileRecord {
+  profile: string;
+  status: "building" | "ready" | "unbuildable";
+  image: string;
+  buildKind: "dockerfile" | "script" | "stock";
+  dockerfilePath?: string;
+  bootScriptRelPath?: string;
+  healthcheckCmd?: string;
+  serviceUrl?: string;
+  useInternalNetwork: boolean;
+  bootVerifiedOffline: boolean;
+  bootDurationMs?: number;
+  sizeLabel?: string;
+  buildLogPath?: string;
+  bootLogPath?: string;
+  summary?: string;
+  missingDependencies?: string[];
+  agentId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface VerificationRecord {
   claimId: string;
   verdict: VerificationVerdict;
   blockReason?: VerificationBlockReason;
   proofMode?: VerificationProofMode;
+  runtimeProfile?: string;
+  defaultConfig?: boolean;
+  configDiff?: string;
+  observedImpact?: string;
+  negativeControl?: string;
   agentId: string;
   model: string;
   tier: "L1" | "L2";
@@ -165,6 +208,10 @@ export interface ClaimRecord {
   authorModelFamily?: string;
   title: string;
   severity: Severity;
+  originalSeverity?: Severity;
+  attackerClass?: AttackerClass;
+  defaultConfig?: boolean;
+  configPrecondition?: string;
   anchors: string[];
   status: ClaimStatus;
   duplicateOf?: string;
@@ -204,6 +251,7 @@ export interface AgentTaskRecord {
   model: string;
   family: string;
   claimId?: string;
+  runtimeProfile?: string;
   factPaths?: string[];
   challengeMode?: boolean;
   expectedObservable?: string;
@@ -386,6 +434,7 @@ export type FlintEvent =
   | (BaseEvent & { type: "adversary_verdict"; result: AdversaryResult })
   | (BaseEvent & { type: "verification_result"; result: VerificationRecord })
   | (BaseEvent & { type: "replay_check"; claimId: string; passed: boolean; exitCode: number; logPath: string })
+  | (BaseEvent & { type: "runtime_ready"; runtime: RuntimeProfileRecord })
   | (BaseEvent & { type: "budget_warning"; scope: "global" | "agent"; agentId?: string; ratio: number; costUsd: number; limitUsd: number })
   | (BaseEvent & {
       type: "watchdog_alert";

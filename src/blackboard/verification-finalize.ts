@@ -68,6 +68,11 @@ export async function finalizeClaimVerification(
       verdict: "ENV_BLOCKED" as const,
       tier: "L1" as const,
       proofMode: undefined,
+      runtimeProfile: undefined,
+      defaultConfig: undefined,
+      configDiff: undefined,
+      observedImpact: undefined,
+      negativeControl: undefined,
       summary:
         input.rawText.replace(/\s+/g, " ").trim() ||
         input.emptyReceipt ||
@@ -115,6 +120,15 @@ export async function finalizeClaimVerification(
         throw new Error("aborted");
       }
 
+      const resolvedRuntimeProfile =
+        parsed.runtimeProfile &&
+        input.sandboxRuntime.getRuntimeProfile?.(parsed.runtimeProfile)?.status === "ready"
+          ? parsed.runtimeProfile
+          : undefined;
+      const runtimeImage = resolvedRuntimeProfile
+        ? input.sandboxRuntime.getRuntimeProfile?.(resolvedRuntimeProfile)?.image
+        : undefined;
+
       input.onReplayStart?.(parsed.pocCommand);
       let replay;
       try {
@@ -122,6 +136,8 @@ export async function finalizeClaimVerification(
           claimId: input.claimId,
           pocRelPath: resolvedPocPath,
           command: parsed.pocCommand,
+          ...(runtimeImage ? { image: runtimeImage } : {}),
+          ...(resolvedRuntimeProfile ? { runtimeProfile: resolvedRuntimeProfile } : {}),
           mode: "final_gate",
           signal: input.signal,
         });
@@ -174,11 +190,23 @@ export async function finalizeClaimVerification(
     }
   }
 
+  const resolvedDefaultConfig =
+    parsed.configDiff
+      ? false
+      : typeof parsed.defaultConfig === "boolean"
+        ? parsed.defaultConfig
+        : undefined;
+
   const record = await input.blackboard.recordVerificationResult({
     claimId: input.claimId,
     verdict: finalVerdict,
     blockReason,
     proofMode: finalVerdict === "CONFIRMED" ? parsed.proofMode : undefined,
+    runtimeProfile: parsed.runtimeProfile,
+    defaultConfig: resolvedDefaultConfig,
+    configDiff: parsed.configDiff,
+    observedImpact: parsed.observedImpact,
+    negativeControl: parsed.negativeControl,
     agentId: input.agentId,
     model: input.model,
     tier: parsed.tier,
@@ -197,6 +225,10 @@ export async function finalizeClaimVerification(
   });
 
   const proofTag = record.proofMode ? `/${record.proofMode}` : "";
-  const summary = `Verifier Result for ${input.claimId}: ${record.verdict}${record.blockReason ? ` (${record.blockReason})` : ""} [${record.tier}${proofTag}]${replayPassed !== undefined ? ` (replay=${replayPassed ? "PASS" : "FAIL"})` : ""} — ${record.summary}`;
+  const cfgTag =
+    record.defaultConfig === false
+      ? ` [non-default${record.configDiff ? `: ${record.configDiff}` : ""}]`
+      : "";
+  const summary = `Verifier Result for ${input.claimId}: ${record.verdict}${record.blockReason ? ` (${record.blockReason})` : ""} [${record.tier}${proofTag}]${cfgTag}${replayPassed !== undefined ? ` (replay=${replayPassed ? "PASS" : "FAIL"})` : ""} — ${record.summary}`;
   return { kind: "recorded", record, summary };
 }

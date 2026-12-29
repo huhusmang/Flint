@@ -9,6 +9,7 @@ export interface SpawnAgentParams {
   brief: string;
   factPaths?: string[];
   claimId?: string;
+  runtimeProfile?: string;
   mode?: "async" | "wait";
   challengeMode?: boolean;
   expectedObservable?: string;
@@ -88,7 +89,7 @@ export function createLeadToolHandlers(ctx: LeadToolsContext): SessionToolDefini
     name: "spawn_agent",
     label: "Spawn Child Agent",
     description:
-      "Spawn a specialized child agent (`investigator`, `adversary`, or `verifier`). " +
+      "Spawn a specialized child agent (`investigator`, `adversary`, `provisioner`, or `verifier`). " +
       "Defaults to `mode: \"async\"` (`notifyOnFinish: true`): enqueue multiple concurrent children, " +
       "then END YOUR TURN cleanly to enter `waiting_for_children` and receive automatic completion notifications. " +
       "NEVER poll running children.",
@@ -96,12 +97,13 @@ export function createLeadToolHandlers(ctx: LeadToolsContext): SessionToolDefini
       role: Type.Union([
         Type.Literal("investigator"),
         Type.Literal("adversary"),
+        Type.Literal("provisioner"),
         Type.Literal("verifier"),
       ]),
       title: Type.Optional(Type.String({ description: "Short 2-6 word label for this child task." })),
       brief: Type.String({
         description:
-          "Focused mission brief specifying exact trust boundary, security invariant, or claim to examine.",
+          "Focused mission brief specifying exact trust boundary, security invariant, runtime profile to provision, or claim to examine.",
       }),
       factPaths: Type.Optional(
         Type.Array(Type.String(), {
@@ -110,7 +112,13 @@ export function createLeadToolHandlers(ctx: LeadToolsContext): SessionToolDefini
       ),
       claimId: Type.Optional(
         Type.String({
-          description: "Required when spawning `adversary` or `verifier` (e.g. `C-001`).",
+          description: "Required when spawning `adversary` or `verifier` (e.g. `C-001`). Do NOT pass for `provisioner`.",
+        }),
+      ),
+      runtimeProfile: Type.Optional(
+        Type.String({
+          description:
+            "Optional runtime profile name (default `\"default\"`) for `provisioner` (profile to build) or `verifier` (ready runtime profile to boot).",
         }),
       ),
       mode: Type.Optional(
@@ -400,6 +408,225 @@ export function createInvestigatorProbeHandler(
 }
 
 /**
+ * Provisioner tools (`env_build` + `env_verify_boot`):
+ * Seam #3 (V1 -> V2): pure-logic handlers with zero framework lock-in.
+ * Builds an immutable target-service Docker image (preferring native `/repo` Dockerfile)
+ * and verifies idempotent cold-boot in a brand-new offline non-root container.
+ */
+export function createProvisionerTools(
+  sandboxRuntime: VerifierSandboxRuntime,
+  agentId: string,
+  defaultProfile = "default",
+): SessionToolDefinition[] {
+  const buildTool: SessionToolDefinition = {
+    name: "env_build",
+    label: "Build Target Service Runtime Image",
+    description:
+      "Build an immutable target-service runtime Docker image for offline real-service verification. " +
+      "Mode 1 (preferred): provide `dockerfilePath` (relative to `/repo`, e.g. `Dockerfile` or `docker/Dockerfile`) to run `docker build` directly on the repo's native Dockerfile. " +
+      "Mode 2 (fallback): provide `baseImage` + `setupScript` to compile/install dependencies under `/opt/flint` and commit a reusable snapshot image. " +
+      "Mode 3: provide `baseImage` alone to select a stock image. " +
+      "Next step after `env_build`: write `/audit/verified/_env/<profile>/boot.sh` and validate it with `env_verify_boot`.",
+    parameters: Type.Object({
+      profile: Type.Optional(
+        Type.String({
+          description: `Runtime profile name (default "${defaultProfile}", e.g. "default", "web", "worker").`,
+        }),
+      ),
+      dockerfilePath: Type.Optional(
+        Type.String({
+          description: "Path to a native Dockerfile inside `/repo` (e.g. `Dockerfile` or `deploy/Dockerfile`).",
+        }),
+      ),
+      buildContextSubdir: Type.Optional(
+        Type.String({
+          description: "Optional build context subdirectory inside `/repo` (default `.` = `/repo` root).",
+        }),
+      ),
+      buildTarget: Type.Optional(
+        Type.String({
+          description: "Optional multi-stage Dockerfile `--target` stage name.",
+        }),
+      ),
+      buildArgs: Type.Optional(
+        Type.Record(Type.String(), Type.String(), {
+          description: "Optional non-secret Docker `--build-arg` key-value pairs.",
+        }),
+      ),
+      baseImage: Type.Optional(
+        Type.String({
+          description: "Fallback base image when no usable Dockerfile exists (e.g. `golang:1.24-bookworm`, `python:3.12-slim`, `node:22-slim`).",
+        }),
+      ),
+      setupScript: Type.Optional(
+        Type.String({
+          description: "Fallback build/install shell script run inside `baseImage` with `/repo:ro` to persist artifacts under `/opt/flint`.",
+        }),
+      ),
+      useInternalNetwork: Type.Optional(
+        Type.Boolean({
+          description: "Set true only if the runtime requires `--internal` (no-internet) networking.",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal, onUpdate) {
+      if (!sandboxRuntime.buildRuntimeImage) {
+        throw new Error("Sandbox runtime does not support env_build.");
+      }
+      let bufferedChunk = "";
+      let lastPushAt = 0;
+      const pushProgress = (chunk: string, force = false) => {
+        if (!onUpdate) return;
+        bufferedChunk += chunk;
+        const now = Date.now();
+        if (force || now - lastPushAt >= 1000 || bufferedChunk.length >= 2048) {
+          const text = bufferedChunk.slice(-2048);
+          bufferedChunk = "";
+          lastPushAt = now;
+          try {
+            onUpdate({ content: [{ type: "text", text }] });
+          } catch {
+            // ignore streaming callback errors
+          }
+        }
+      };
+
+      const profile = typeof params.profile === "string" && params.profile.trim()
+        ? params.profile.trim()
+        : defaultProfile;
+      const rec = await sandboxRuntime.buildRuntimeImage({
+        profile,
+        dockerfilePath: typeof params.dockerfilePath === "string" ? params.dockerfilePath : undefined,
+        buildContextSubdir: typeof params.buildContextSubdir === "string" ? params.buildContextSubdir : undefined,
+        buildTarget: typeof params.buildTarget === "string" ? params.buildTarget : undefined,
+        buildArgs:
+          params.buildArgs && typeof params.buildArgs === "object" && !Array.isArray(params.buildArgs)
+            ? (params.buildArgs as Record<string, string>)
+            : undefined,
+        baseImage: typeof params.baseImage === "string" ? params.baseImage : undefined,
+        setupScript: typeof params.setupScript === "string" ? params.setupScript : undefined,
+        useInternalNetwork: Boolean(params.useInternalNetwork),
+        agentId,
+        signal,
+        onOutput: (chunk) => pushProgress(chunk),
+      });
+      if (bufferedChunk) pushProgress("", true);
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: [
+              `Runtime image built: ${rec.image} (profile=${rec.profile}, kind=${rec.buildKind}${rec.sizeLabel ? `, size=${rec.sizeLabel}` : ""})`,
+              `Status: ${rec.status} (offline cold-boot NOT yet verified)`,
+              ...(rec.buildLogPath ? [`Build log: /audit/${rec.buildLogPath}`] : []),
+              `Next: write an idempotent non-root cold-boot script at /audit/verified/_env/${rec.profile}/boot.sh (keeping default security settings intact and writing runtime state to /work), then call \`env_verify_boot\`.`,
+            ].join("\n"),
+          },
+        ],
+        details: rec as unknown as Record<string, unknown>,
+      };
+    },
+  };
+
+  const verifyBootTool: SessionToolDefinition = {
+    name: "env_verify_boot",
+    label: "Verify Offline Service Cold Boot",
+    description:
+      "Validate that your built runtime image + `/audit/verified/_env/<profile>/boot.sh` cold-boots the REAL target service " +
+      "inside a brand-new offline (`--network none` or `--internal`), non-root (`--user uid:gid`, `--cap-drop=ALL`), read-only `/repo` container " +
+      "with a fresh writable `/work` tmpfs, and passes `healthcheckCmd`. Only passing `env_verify_boot` promotes the profile to READY.",
+    parameters: Type.Object({
+      profile: Type.Optional(
+        Type.String({
+          description: `Runtime profile name previously built via env_build (default "${defaultProfile}").`,
+        }),
+      ),
+      bootScriptPath: Type.String({
+        description: `Path to the boot script under /audit/verified/_env/<profile>/ (e.g. \`verified/_env/${defaultProfile}/boot.sh\`).`,
+      }),
+      healthcheckCmd: Type.String({
+        description:
+          "Shell command executed inside the same offline container to prove the real target service is listening and serving requests (e.g. `curl -fsS http://127.0.0.1:8080/health` or a python/node socket+HTTP probe).",
+      }),
+      serviceUrl: Type.Optional(
+        Type.String({
+          description: "Base URL or address where the booted service listens (e.g. `http://127.0.0.1:8080`).",
+        }),
+      ),
+      readinessTimeoutSec: Type.Optional(
+        Type.Number({
+          description: "Seconds to poll healthcheckCmd before failing (default 45, max 300).",
+        }),
+      ),
+      useInternalNetwork: Type.Optional(
+        Type.Boolean({
+          description: "Optional override: true only if boot requires `--internal` (no-internet) networking.",
+        }),
+      ),
+      summary: Type.Optional(
+        Type.String({
+          description: "Concise operator summary of what service/port/defaults this runtime boots.",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal) {
+      if (!sandboxRuntime.verifyRuntimeBoot) {
+        throw new Error("Sandbox runtime does not support env_verify_boot.");
+      }
+      const profile = typeof params.profile === "string" && params.profile.trim()
+        ? params.profile.trim()
+        : defaultProfile;
+      const res = await sandboxRuntime.verifyRuntimeBoot({
+        profile,
+        bootScriptRelPath: String(params.bootScriptPath ?? ""),
+        healthcheckCmd: String(params.healthcheckCmd ?? ""),
+        serviceUrl: typeof params.serviceUrl === "string" ? params.serviceUrl : undefined,
+        readinessTimeoutSec: typeof params.readinessTimeoutSec === "number" ? params.readinessTimeoutSec : undefined,
+        useInternalNetwork:
+          typeof params.useInternalNetwork === "boolean" ? params.useInternalNetwork : undefined,
+        summary: typeof params.summary === "string" ? params.summary : undefined,
+        agentId,
+        signal,
+      });
+
+      const sections = [
+        res.passed
+          ? `OFFLINE COLD-BOOT VERIFIED — RUNTIME PROFILE "${res.runtime.profile}" IS READY (${res.durationMs}ms)`
+          : `OFFLINE COLD-BOOT FAILED for profile "${res.runtime.profile}" (${res.durationMs}ms)`,
+        `Image: ${res.runtime.image}`,
+        `Boot script: /audit/${res.runtime.bootScriptRelPath ?? params.bootScriptPath}`,
+        ...(res.runtime.serviceUrl ? [`Service URL: ${res.runtime.serviceUrl}`] : []),
+        `Boot log: /audit/${res.bootLogPath}`,
+        res.passed
+          ? "Shared runtime ledger updated (`/audit/verified/_env/_runtimes.md`). Write a concise `/audit/verified/_env/<profile>/README.md` if helpful, then output your final `STATUS: READY` summary."
+          : "Diagnose the failure from STDOUT/STDERR below (common causes: hardcoded root-only write path instead of `/work`, missing env var, or wrong port), fix `boot.sh` or rebuild the image, and re-run `env_verify_boot`.",
+        "",
+        "## STDOUT",
+        res.stdout || "(empty)",
+        "",
+        "## STDERR",
+        res.stderr || "(empty)",
+      ];
+
+      return {
+        content: [{ type: "text", text: sections.join("\n") }],
+        details: {
+          passed: res.passed,
+          profile: res.runtime.profile,
+          status: res.runtime.status,
+          image: res.runtime.image,
+          bootLogPath: res.bootLogPath,
+          durationMs: res.durationMs,
+        },
+      };
+    },
+  };
+
+  return [buildTool, verifyBootTool];
+}
+
+/**
  * Verifier on-demand L2 snapshot builder (only invoked when dependencies/service boot are truly needed).
  */
 export function createVerifierPrepareHandler(
@@ -521,6 +748,12 @@ export function createVerifierReplayCheckHandler(
       command: Type.String({
         description: "Exact shell command to execute (must invoke the saved PoC script, e.g. `python3 /audit/verified/C-001/poc.py`).",
       }),
+      runtimeProfile: Type.Optional(
+        Type.String({
+          description:
+            "Optional ready Provisioner runtime profile name (e.g. `default`) to run this replay against.",
+        }),
+      ),
       useInternalNetwork: Type.Optional(
         Type.Boolean({
           description: "Optional override: true only if PoC requires `--internal` (no-internet) networking.",
@@ -540,6 +773,7 @@ export function createVerifierReplayCheckHandler(
         claimId,
         pocRelPath: String(params.pocPath ?? ""),
         command: String(params.command ?? ""),
+        runtimeProfile: typeof params.runtimeProfile === "string" ? params.runtimeProfile : undefined,
         useInternalNetwork:
           typeof params.useInternalNetwork === "boolean" ? params.useInternalNetwork : undefined,
         timeoutSec: typeof params.timeoutSec === "number" ? params.timeoutSec : undefined,

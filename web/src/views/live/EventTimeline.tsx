@@ -254,6 +254,22 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         title: `独立复跑${event.passed ? "通过" : "未通过"}`,
         badge: `exit_code: ${event.exitCode}`,
       };
+    case "runtime_ready": {
+      const ok = event.runtime.status === "ready" && event.runtime.bootVerifiedOffline;
+      return {
+        category: "agents",
+        icon: FlaskConical,
+        tone: ok ? "ok" : "warn",
+        title: ok
+          ? `运行时环境就绪 · ${event.runtime.profile}`
+          : `运行时环境受阻 · ${event.runtime.profile}`,
+        badge: ok ? "离线冷启已验" : "构建受阻",
+        agentId: event.runtime.agentId,
+        detail: [event.runtime.image, event.runtime.serviceUrl, event.runtime.summary]
+          .filter(Boolean)
+          .join(" · "),
+      };
+    }
     case "coverage_review":
       return {
         category: "verdicts",

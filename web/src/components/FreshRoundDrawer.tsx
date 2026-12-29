@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { api } from "../lib/api";
+import { resolveWebRoleConfig } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { useApp } from "../lib/store";
 import { clampThinkingLevel, resolveThinkingSupport, THINKING_LABELS } from "../lib/thinking";
@@ -72,7 +73,7 @@ export function FreshRoundDrawer({
 
   const modelGroupsFor = (role: RoleName): PopoverGroup[] => {
     const selection = selections[role];
-    const current = config?.config.roles[role].model;
+    const current = resolveWebRoleConfig(config?.config.roles, role)?.model;
     return [
       {
         id: "inherit",
@@ -116,7 +117,7 @@ export function FreshRoundDrawer({
 
   const thinkingSupportFor = (role: RoleName) => {
     const selection = selections[role];
-    const base = config?.config.roles[role].model;
+    const base = resolveWebRoleConfig(config?.config.roles, role)?.model;
     const [profileId, modelName] = selection?.modelKey
       ? selection.modelKey.split("::")
       : [undefined, undefined];
@@ -167,7 +168,7 @@ export function FreshRoundDrawer({
       for (const { role } of ROLES) {
         const selection = selections[role];
         if (!selection || (!selection.modelKey && !selection.thinkingLevel)) continue;
-        const base = config?.config.roles[role].model;
+        const base = resolveWebRoleConfig(config?.config.roles, role)?.model;
         const [profileId, modelName] = selection.modelKey ? selection.modelKey.split("::") : [undefined, undefined];
         const profile = profileId ? profiles.find((item) => item.id === profileId) : undefined;
         const support = thinkingSupportFor(role);

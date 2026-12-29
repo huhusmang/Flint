@@ -24,9 +24,12 @@ import type {
   UpdateSkillsSettingsRequest,
 } from "../api/contract.js";
 import {
+  ALL_ROLE_NAMES,
+  CORE_ROLE_NAMES,
   fetchProviderModels,
   getProviderCatalog,
   resolveProviderProfiles,
+  resolveRoleConfig,
   saveProvidersWithSecrets,
   testProviderConnection,
 } from "../config.js";
@@ -39,7 +42,7 @@ import { WorkspaceStore } from "./workspace-store.js";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 200 * 1024 * 1024;
-const ROLE_NAMES: RoleName[] = ["lead", "investigator", "adversary", "verifier"];
+const ROLE_NAMES: RoleName[] = ALL_ROLE_NAMES;
 const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
 const LOOPBACK_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
@@ -171,8 +174,16 @@ export function createApiHandler(opts: ApiHandlerOptions) {
         const body = await readJsonObject(req);
         assertSavedConfig(body);
         const existing = await runner.getSavedConfig();
+        const mergedRoles = {
+          ...body.roles,
+          provisioner:
+            body.roles.provisioner ??
+            existing.config.roles.provisioner ??
+            resolveRoleConfig(body.roles, "provisioner"),
+        };
         const merged: FlintSavedConfig = {
           ...body,
+          roles: mergedRoles,
           providers: body.providers ?? existing.config.providers,
           skillsDirs: resolveDirectories(body.skillsDirs, existing.config.skillsDirs),
           disabledSkills: existing.config.disabledSkills,
@@ -860,20 +871,26 @@ function assertSavedConfig(value: Record<string, unknown>): asserts value is Rec
     throw new HttpError("roles is required", 400);
   }
   const roles = value.roles as Record<string, unknown>;
-  for (const roleName of ROLE_NAMES) {
-    const role = roles[roleName];
-    if (typeof role !== "object" || role === null || Array.isArray(role)) {
-      throw new HttpError(`roles.${roleName} is required`, 400);
-    }
-    const record = role as Record<string, unknown>;
-    if (record.role !== roleName) throw new HttpError(`roles.${roleName}.role must be ${roleName}`, 400);
-    if (typeof record.model !== "object" || record.model === null || Array.isArray(record.model)) {
-      throw new HttpError(`roles.${roleName}.model is required`, 400);
-    }
-    const model = record.model as Record<string, unknown>;
-    if (typeof model.provider !== "string" || !model.provider.trim() || typeof model.model !== "string" || !model.model.trim()) {
-      throw new HttpError(`roles.${roleName}.model requires provider and model`, 400);
-    }
+  for (const roleName of CORE_ROLE_NAMES) {
+    validateRoleEntry(roles[roleName], roleName);
+  }
+  if (roles.provisioner !== undefined) {
+    validateRoleEntry(roles.provisioner, "provisioner");
+  }
+}
+
+function validateRoleEntry(role: unknown, roleName: RoleName): void {
+  if (typeof role !== "object" || role === null || Array.isArray(role)) {
+    throw new HttpError(`roles.${roleName} is required`, 400);
+  }
+  const record = role as Record<string, unknown>;
+  if (record.role !== roleName) throw new HttpError(`roles.${roleName}.role must be ${roleName}`, 400);
+  if (typeof record.model !== "object" || record.model === null || Array.isArray(record.model)) {
+    throw new HttpError(`roles.${roleName}.model is required`, 400);
+  }
+  const model = record.model as Record<string, unknown>;
+  if (typeof model.provider !== "string" || !model.provider.trim() || typeof model.model !== "string" || !model.model.trim()) {
+    throw new HttpError(`roles.${roleName}.model requires provider and model`, 400);
   }
 }
 

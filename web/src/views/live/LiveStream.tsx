@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowDown,
+  Box,
   Check,
   ChevronDown,
   ChevronRight,
@@ -470,6 +471,7 @@ const ROLE_ICON: Record<RoleName, LucideIcon> = {
   lead: Compass,
   investigator: Search,
   adversary: Scale,
+  provisioner: Box,
   verifier: FlaskConical,
 };
 

@@ -11,6 +11,7 @@ import type {
   NoteRecord,
   RoleConfig,
   RoleName,
+  RolesConfigMap,
   SkillInfo,
   TelemetrySnapshot,
   ThinkingLevel,
@@ -314,7 +315,7 @@ export interface FlintSavedConfig {
   skillsDirs: string[];
   disabledSkills?: string[];
   providers?: ProviderProfile[];
-  roles: Record<RoleName, RoleConfig>;
+  roles: RolesConfigMap;
 }
 
 export interface ConfigResponse {

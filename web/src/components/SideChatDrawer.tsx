@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   ArrowUp,
   ArrowUpRight,
+  Box,
   Brain,
   ChevronDown,
   ChevronRight,
@@ -56,10 +57,11 @@ const AGENT_PROFILES: Record<RoleName, AgentProfile> = {
   investigator: { label: ROLE_LABELS.investigator, capability: "只读源码 · 深入追踪", icon: FileSearch },
   lead: { label: ROLE_LABELS.lead, capability: "全局视角 · 架构与覆盖", icon: Network },
   adversary: { label: ROLE_LABELS.adversary, capability: "反方证伪 · 独立审视", icon: Scale },
+  provisioner: { label: ROLE_LABELS.provisioner, capability: "镜像构建 · 离线冷启环境", icon: Box },
   verifier: { label: ROLE_LABELS.verifier, capability: "离线复现 · PoC 分析", icon: FlaskConical },
 };
 
-const AGENT_ORDER: RoleName[] = ["investigator", "lead", "adversary", "verifier"];
+const AGENT_ORDER: RoleName[] = ["investigator", "lead", "adversary", "provisioner", "verifier"];
 
 const COMPOSER_PILL_CLASS =
   "flint-focus inline-flex h-7 max-w-[168px] items-center gap-1.5 rounded-lg px-2 text-[12px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink";

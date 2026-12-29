@@ -3,26 +3,58 @@
 import type {
   AdversaryVerdict,
   AgentTaskRecord,
+  AttackerClass,
   ChildTaskStatus,
   ClaimRecord,
   ClaimStatus,
   DeliveryBehavior,
   LeadWorkState,
+  RoleConfig,
   RoleName,
+  RolesConfigMap,
   Severity,
   VerificationProofMode,
   VerificationVerdict,
 } from "../types/domain";
 import type { RunDetail, RunSummary } from "../types/contract";
 
-export const ROLE_ORDER: RoleName[] = ["lead", "investigator", "adversary", "verifier"];
+export const ROLE_ORDER: RoleName[] = ["lead", "investigator", "adversary", "provisioner", "verifier"];
 
 export const ROLE_LABELS: Record<RoleName, string> = {
   lead: "主控调度",
   investigator: "代码分析",
   adversary: "独立复核",
+  provisioner: "环境构建",
   verifier: "漏洞验证",
 };
+
+export const ATTACKER_CLASS_LABELS: Record<AttackerClass, string> = {
+  external_unauth: "外部未认证",
+  external_interaction: "外部需交互",
+  authenticated_low: "低权已认证",
+  privileged_or_local: "高权/内部",
+};
+
+/**
+ * Resolves a role config safely, defaulting `provisioner` from `verifier`
+ * when reading older 4-role saved configs.
+ */
+export function resolveWebRoleConfig(
+  roles: RolesConfigMap | undefined,
+  role: RoleName,
+): RoleConfig | undefined {
+  if (!roles) return undefined;
+  if (role === "provisioner") {
+    return (
+      roles.provisioner ?? {
+        role: "provisioner",
+        model: { ...roles.verifier.model },
+        skills: roles.verifier.skills ? [...roles.verifier.skills] : [],
+      }
+    );
+  }
+  return roles[role];
+}
 
 export const SEVERITY_ORDER: Severity[] = ["critical", "high", "medium", "low"];
 
@@ -150,8 +182,21 @@ export function evidenceTier(claim: ClaimRecord): EvidenceTier {
   }
 }
 
+export function isRealServiceConfirmed(claim: ClaimRecord): boolean {
+  return evidenceTier(claim) === "confirmed" && claim.verification?.proofMode === "real_service";
+}
+
+export function isLocalReproduced(claim: ClaimRecord): boolean {
+  return (
+    evidenceTier(claim) === "confirmed" &&
+    (claim.verification?.proofMode === "direct_import" ||
+      claim.verification?.proofMode === "extracted_harness")
+  );
+}
+
 /**
  * Honest human-readable badge for a claim, aware of whether the run is still live:
+ * - Distinguishes real-service E2E proofs (`真实实例实锤`) from local module reproductions (`局部复现`).
  * - Merged duplicates explicitly point to their canonical claim (`并入 C-001`).
  * - Unreviewed claims never claim to be "分析中" after the run has already ended.
  */
@@ -160,6 +205,16 @@ export function claimStatusLabel(claim: ClaimRecord, runLive: boolean): string {
     return claim.duplicateOf ? `并入 ${claim.duplicateOf}` : "已合并";
   }
   const tier = evidenceTier(claim);
+  if (tier === "confirmed") {
+    if (claim.verification?.proofMode === "real_service") return "真实实例实锤";
+    if (
+      claim.verification?.proofMode === "direct_import" ||
+      claim.verification?.proofMode === "extracted_harness"
+    ) {
+      return "局部复现";
+    }
+    return EVIDENCE_TIER_LABELS[tier];
+  }
   if (tier === "pending") {
     if (claim.status === "in_review" && runLive) return "复核中";
     return runLive ? "待复核" : "未复核";
@@ -215,10 +270,29 @@ const TIER_RANK: Record<EvidenceTier, number> = {
   excluded: 4,
 };
 
+const ATTACKER_RANK: Record<AttackerClass, number> = {
+  external_unauth: 0,
+  external_interaction: 1,
+  authenticated_low: 2,
+  privileged_or_local: 3,
+};
+
 export function sortClaims(claims: ClaimRecord[]): ClaimRecord[] {
   return [...claims].sort((a, b) => {
-    const tier = TIER_RANK[evidenceTier(a)] - TIER_RANK[evidenceTier(b)];
+    const tierA = evidenceTier(a);
+    const tierB = evidenceTier(b);
+    const tier = TIER_RANK[tierA] - TIER_RANK[tierB];
     if (tier !== 0) return tier;
+    if (tierA === "confirmed" && tierB === "confirmed") {
+      const proofDiff = (isRealServiceConfirmed(a) ? 0 : 1) - (isRealServiceConfirmed(b) ? 0 : 1);
+      if (proofDiff !== 0) return proofDiff;
+    }
+    const atkA = a.attackerClass ? ATTACKER_RANK[a.attackerClass] : 2;
+    const atkB = b.attackerClass ? ATTACKER_RANK[b.attackerClass] : 2;
+    if (atkA !== atkB) return atkA - atkB;
+    const defA = a.defaultConfig === false ? 1 : 0;
+    const defB = b.defaultConfig === false ? 1 : 0;
+    if (defA !== defB) return defA - defB;
     const severity = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
     if (severity !== 0) return severity;
     return b.updatedAt.localeCompare(a.updatedAt);
@@ -328,7 +402,13 @@ export function leadNode(detail: RunDetail): AgentTaskRecord {
 }
 
 export function sortAgents(agents: AgentTaskRecord[]): AgentTaskRecord[] {
-  const roleRank: Record<RoleName, number> = { lead: 0, investigator: 1, adversary: 2, verifier: 3 };
+  const roleRank: Record<RoleName, number> = {
+    lead: 0,
+    investigator: 1,
+    adversary: 2,
+    provisioner: 3,
+    verifier: 4,
+  };
   const statusRank: Record<ChildTaskStatus, number> = {
     running: 0,
     queued: 1,
@@ -365,7 +445,7 @@ export function isAdversary(agent: AgentTaskRecord | undefined): boolean {
 }
 
 /** Backend titles for review/verify nodes are bare `adversary C-001`; the UI always speaks ROLE_LABELS. */
-const BARE_ROLE_TITLE_RE = /^(?:lead|investigator|adversary|verifier)\s+(\S+)$/i;
+const BARE_ROLE_TITLE_RE = /^(?:lead|investigator|adversary|provisioner|verifier)\s+(\S+)$/i;
 
 export function agentDisplayTitle(agent: Pick<AgentTaskRecord, "role" | "title">): string {
   const title = (agent.title ?? "").trim();

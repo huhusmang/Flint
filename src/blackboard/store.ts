@@ -6,6 +6,7 @@ import type { IAuditEventBus, IBlackboardStore } from "../core-interfaces.js";
 import type {
   AdversaryResult,
   AskEntry,
+  AttackerClass,
   AuditConfig,
   ClaimRecord,
   FactRecord,
@@ -123,12 +124,47 @@ export function parseFactMarkdown(content: string, filename = "fact.md") {
   return { title, slug, content, anchors: extractAnchors(content) };
 }
 
+function parseAttackerClass(raw: string | undefined): AttackerClass | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase().trim().replace(/[\s-]+/g, "_");
+  if (norm === "external_unauth" || norm === "unauthenticated_external" || norm === "unauth_external") {
+    return "external_unauth";
+  }
+  if (norm === "external_interaction" || norm === "external_with_interaction") {
+    return "external_interaction";
+  }
+  if (norm === "authenticated_low" || norm === "low_priv_auth" || norm === "authenticated_user") {
+    return "authenticated_low";
+  }
+  if (norm === "privileged_or_local" || norm === "privileged" || norm === "admin_or_local" || norm === "local_or_privileged") {
+    return "privileged_or_local";
+  }
+  return undefined;
+}
+
+function parseOptionalBool(raw: string | undefined): boolean | undefined {
+  if (!raw) return undefined;
+  const norm = raw.toLowerCase().trim().split(/\s+/)[0];
+  if (norm === "true" || norm === "yes") return true;
+  if (norm === "false" || norm === "no") return false;
+  return undefined;
+}
+
+function parseOptionalSeverity(raw: string | undefined): Severity | undefined {
+  if (!raw) return undefined;
+  const m = raw.toLowerCase().trim().match(/^(critical|high|medium|low)\b/);
+  return m ? (m[1] as Severity) : undefined;
+}
+
 export function parseClaimMarkdown(content: string, filename = "claim.md") {
   const { title, anchors } = parseFactMarkdown(content, filename);
   const severity =
     field(content, "severity")?.toLowerCase() ??
     title.match(/\[(?:SEVERITY:\s*)?(critical|high|medium|low)\]/i)?.[1]?.toLowerCase() ??
     content.match(/\[(?:SEVERITY:\s*)?(critical|high|medium|low)\]/i)?.[1]?.toLowerCase();
+  const attackerClass = parseAttackerClass(field(content, "attacker[ _-]?class|attacker[ _-]?model"));
+  const defaultConfig = parseOptionalBool(field(content, "default[ _-]?config(?:uration)?"));
+  const configPrecondition = field(content, "config(?:uration)?[ _-]?precondition|requires[ _-]?config");
   const rawResubmit = field(content, "resubmit(?:[ _-]?of)?(?:[ _-]?claim[ _-]?id)?");
   const filenameVMatch = path.basename(filename).match(/^(.+)\.v(\d+)\.md$/i);
   const resubmitRef = rawResubmit ?? filenameVMatch?.[1];
@@ -145,6 +181,9 @@ export function parseClaimMarkdown(content: string, filename = "claim.md") {
     anchors,
     content,
     severity: (severity?.match(/^(critical|high|medium|low)\b/)?.[1] ?? "medium") as Severity,
+    attackerClass,
+    defaultConfig,
+    configPrecondition,
     resubmitOfClaimId: resubmitCanonical ?? resubmitRef,
     resubmitRef,
     isWithdrawn,
@@ -212,8 +251,16 @@ export function parseAdversaryReport(markdown: string) {
   const explicitAnchors = listField(markdown, "counter[ _-]?anchors|counter[ _-]?evidence(?:[ _-]?anchors)?");
   const counterEvidenceAnchors =
     explicitAnchors && explicitAnchors.length > 0 ? explicitAnchors : extractAnchors(markdown);
+  const calibratedSeverity = parseOptionalSeverity(field(markdown, "calibrated[ _-]?severity|severity"));
+  const attackerClass = parseAttackerClass(field(markdown, "attacker[ _-]?class|attacker[ _-]?model"));
+  const defaultConfig = parseOptionalBool(field(markdown, "default[ _-]?config(?:uration)?"));
+  const configPrecondition = field(markdown, "config(?:uration)?[ _-]?precondition|requires[ _-]?config");
   return {
     verdict,
+    calibratedSeverity,
+    attackerClass,
+    defaultConfig,
+    configPrecondition,
     summary: summaryOf(markdown),
     counterEvidenceAnchors,
   };
@@ -229,11 +276,21 @@ export function parseVerificationReport(markdown: string) {
     rawProofMode === "extracted_harness"
       ? rawProofMode
       : undefined;
+  const runtimeProfile = field(markdown, "runtime[ _-]?profile");
+  const defaultConfig = parseOptionalBool(field(markdown, "default[ _-]?config(?:uration)?"));
+  const configDiff = field(markdown, "config[ _-]?diff");
+  const observedImpact = field(markdown, "observed[ _-]?impact");
+  const negativeControl = field(markdown, "negative[ _-]?control");
   return {
     verdict,
     summary: summaryOf(markdown),
     tier: (tierVal === "L2" ? "L2" : "L1") as VerificationRecord["tier"],
     proofMode,
+    runtimeProfile,
+    defaultConfig,
+    configDiff,
+    observedImpact,
+    negativeControl,
     pocPath: field(markdown, "poc(?:[ _-]?(?:path|script))?"),
     pocCommand: field(markdown, "(?:(?:poc|replay)[ _-]?)?(?:command|cmd)"),
     missingDependencies: listField(markdown, "missing(?:[ _-]?(?:dependencies|deps))?"),
@@ -658,6 +715,15 @@ export class BlackboardStore implements IBlackboardStore {
         title: oneLine(meta?.title ?? parsed.title),
         anchors: meta?.anchors ?? parsed.anchors,
         severity: meta?.severity ?? parsed.severity,
+        ...(meta?.attackerClass ?? parsed.attackerClass
+          ? { attackerClass: meta?.attackerClass ?? parsed.attackerClass }
+          : {}),
+        ...(typeof (meta?.defaultConfig ?? parsed.defaultConfig) === "boolean"
+          ? { defaultConfig: meta?.defaultConfig ?? parsed.defaultConfig }
+          : {}),
+        ...(meta?.configPrecondition ?? parsed.configPrecondition
+          ? { configPrecondition: meta?.configPrecondition ?? parsed.configPrecondition }
+          : {}),
         status: "pending",
         askHistory: matchedPrevious.askHistory ?? [],
         createdAt,
@@ -712,6 +778,16 @@ export class BlackboardStore implements IBlackboardStore {
       title: oneLine(meta?.title ?? parsed.title),
       anchors: meta?.anchors ?? parsed.anchors,
       severity: meta?.severity ?? parsed.severity,
+      ...(meta?.originalSeverity ? { originalSeverity: meta.originalSeverity } : {}),
+      ...(meta?.attackerClass ?? parsed.attackerClass
+        ? { attackerClass: meta?.attackerClass ?? parsed.attackerClass }
+        : {}),
+      ...(typeof (meta?.defaultConfig ?? parsed.defaultConfig) === "boolean"
+        ? { defaultConfig: meta?.defaultConfig ?? parsed.defaultConfig }
+        : {}),
+      ...(meta?.configPrecondition ?? parsed.configPrecondition
+        ? { configPrecondition: meta?.configPrecondition ?? parsed.configPrecondition }
+        : {}),
       status: meta?.status ?? "pending",
       adversaryVerdict: meta?.adversaryVerdict,
       verification: meta?.verification,
@@ -775,6 +851,9 @@ export class BlackboardStore implements IBlackboardStore {
       authorModelFamily: input.authorModelFamily,
       title: oneLine(input.title),
       severity: input.severity,
+      ...(input.attackerClass ? { attackerClass: input.attackerClass } : {}),
+      ...(typeof input.defaultConfig === "boolean" ? { defaultConfig: input.defaultConfig } : {}),
+      ...(input.configPrecondition ? { configPrecondition: input.configPrecondition } : {}),
       anchors: input.anchors ?? extractAnchors(input.content),
       status: "pending",
       askHistory: previous?.askHistory ?? [],
@@ -845,7 +924,18 @@ export class BlackboardStore implements IBlackboardStore {
       .map((c) => {
         const statusLabel =
           c.status === "duplicate" && c.duplicateOf ? `duplicate->${c.duplicateOf}` : c.status;
-        return `${c.id} (v${c.version}) [${c.severity}|${statusLabel}] (${c.relPath}) ${oneLine(c.title)} — ${c.anchors.join(", ") || "no anchors"}`;
+        const sevLabel =
+          c.originalSeverity && c.originalSeverity !== c.severity
+            ? `${c.originalSeverity}->${c.severity}`
+            : c.severity;
+        const postureTags = [
+          c.attackerClass,
+          c.defaultConfig === false ? "non-default" : undefined,
+        ]
+          .filter(Boolean)
+          .join("|");
+        const meta = postureTags ? `${sevLabel}|${statusLabel}|${postureTags}` : `${sevLabel}|${statusLabel}`;
+        return `${c.id} (v${c.version}) [${meta}] (${c.relPath}) ${oneLine(c.title)} — ${c.anchors.join(", ") || "no anchors"}`;
       })
       .join("\n");
   }
@@ -917,6 +1007,10 @@ export class BlackboardStore implements IBlackboardStore {
       claimId: input.claimId,
       claimVersion: input.claimVersion,
       verdict: input.verdict,
+      ...(input.calibratedSeverity ? { calibratedSeverity: input.calibratedSeverity } : {}),
+      ...(input.attackerClass ? { attackerClass: input.attackerClass } : {}),
+      ...(typeof input.defaultConfig === "boolean" ? { defaultConfig: input.defaultConfig } : {}),
+      ...(input.configPrecondition ? { configPrecondition: input.configPrecondition } : {}),
       agentId: input.agentId,
       model: input.model,
       family: input.family,
@@ -929,6 +1023,23 @@ export class BlackboardStore implements IBlackboardStore {
     };
 
     claim.adversaryVerdict = result;
+    if (result.calibratedSeverity && result.calibratedSeverity !== claim.severity) {
+      if (!claim.originalSeverity) {
+        claim.originalSeverity = claim.severity;
+      }
+      claim.severity = result.calibratedSeverity;
+    }
+    if (result.attackerClass) {
+      claim.attackerClass = result.attackerClass;
+    }
+    if (typeof result.defaultConfig === "boolean") {
+      claim.defaultConfig = result.defaultConfig;
+    }
+    if (result.configPrecondition !== undefined) {
+      claim.configPrecondition = result.configPrecondition;
+    } else if (result.defaultConfig === true) {
+      claim.configPrecondition = undefined;
+    }
     claim.status =
       result.verdict === "PASS"
         ? "passed"
@@ -993,6 +1104,11 @@ export class BlackboardStore implements IBlackboardStore {
       verdict: input.verdict,
       ...(input.blockReason ? { blockReason: input.blockReason } : {}),
       ...(input.proofMode ? { proofMode: input.proofMode } : {}),
+      ...(input.runtimeProfile ? { runtimeProfile: input.runtimeProfile } : {}),
+      ...(typeof input.defaultConfig === "boolean" ? { defaultConfig: input.defaultConfig } : {}),
+      ...(input.configDiff ? { configDiff: input.configDiff } : {}),
+      ...(input.observedImpact ? { observedImpact: oneLine(input.observedImpact) } : {}),
+      ...(input.negativeControl ? { negativeControl: oneLine(input.negativeControl) } : {}),
       agentId: input.agentId,
       model: input.model,
       tier: input.tier,

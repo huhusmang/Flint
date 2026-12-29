@@ -7,11 +7,13 @@ import { promisify } from "node:util";
 import YAML from "yaml";
 import type {
   AuditConfig,
+  CoreRoleName,
   DoctorCheck,
   DoctorReport,
   ModelSpec,
   RoleConfig,
   RoleName,
+  RolesConfigMap,
 } from "./types.js";
 import type {
   FlintSavedConfig,
@@ -184,6 +186,25 @@ export function getProviderCatalog(): ProviderCatalogItem[] {
   });
 }
 
+export const CORE_ROLE_NAMES: CoreRoleName[] = ["lead", "investigator", "adversary", "verifier"];
+export const ALL_ROLE_NAMES: RoleName[] = ["lead", "investigator", "adversary", "provisioner", "verifier"];
+
+/**
+ * Resolves a role's config cleanly, falling back to `verifier` for `provisioner`
+ * when loading legacy 4-role `config.yaml` files or minimal test fixtures.
+ */
+export function resolveRoleConfig(roles: RolesConfigMap, role: RoleName): RoleConfig {
+  if (role === "provisioner") {
+    if (roles.provisioner) return roles.provisioner;
+    return {
+      role: "provisioner",
+      model: { ...roles.verifier.model },
+      skills: roles.verifier.skills ? [...roles.verifier.skills] : [],
+    };
+  }
+  return roles[role];
+}
+
 export function createDefaultSavedConfig(): FlintSavedConfig {
   // Auto-pick sensible defaults based on which API keys are present in env,
   // preferring heterogeneous families across investigator vs adversary when >=2 exist.
@@ -229,6 +250,11 @@ export function createDefaultSavedConfig(): FlintSavedConfig {
         model: makeSpec(advProvider, advModel, "high"),
         skills: [],
       },
+      provisioner: {
+        role: "provisioner",
+        model: makeSpec(primaryProvider, primaryModel, "medium"),
+        skills: [],
+      },
       verifier: {
         role: "verifier",
         model: makeSpec(primaryProvider, primaryModel, "medium"),
@@ -249,11 +275,20 @@ export async function loadSavedConfig(configPath = DEFAULT_CONFIG_PATH): Promise
     if (!parsed || typeof parsed !== "object") {
       return { configPath, config: defaults };
     }
-    const roles: Record<RoleName, RoleConfig> = {
+    const verifierRole = mergeRoleConfig(defaults.roles.verifier, parsed.roles?.verifier);
+    const provisionerBase: RoleConfig = {
+      ...verifierRole,
+      role: "provisioner",
+      model: { ...verifierRole.model },
+      skills: verifierRole.skills ? [...verifierRole.skills] : [],
+      customPrompt: undefined,
+    };
+    const roles: RolesConfigMap = {
       lead: mergeRoleConfig(defaults.roles.lead, parsed.roles?.lead),
       investigator: mergeRoleConfig(defaults.roles.investigator, parsed.roles?.investigator),
       adversary: mergeRoleConfig(defaults.roles.adversary, parsed.roles?.adversary),
-      verifier: mergeRoleConfig(defaults.roles.verifier, parsed.roles?.verifier),
+      provisioner: mergeRoleConfig(provisionerBase, parsed.roles?.provisioner),
+      verifier: verifierRole,
     };
     return {
       configPath,
@@ -314,6 +349,7 @@ export function resolveProviderProfiles(
   } else {
     // Seed from currently configured roles first, then core preset providers (Cherry Studio style)
     for (const roleCfg of Object.values(config.roles)) {
+      if (!roleCfg) continue;
       const spec = roleCfg.model;
       const provKey = spec.provider.toLowerCase();
       const existing = map.get(provKey);
@@ -366,6 +402,7 @@ export function resolveProviderProfiles(
     const keyInfo = resolveProviderKeyInfo(profile, configPath);
     const modelIds = new Set(profile.models);
     for (const roleCfg of Object.values(config.roles)) {
+      if (!roleCfg) continue;
       const rp = roleCfg.model.provider.toLowerCase();
       if (
         roleCfg.model.model &&
@@ -593,6 +630,7 @@ export async function saveConfigToDisk(
       lead: sanitizeRoleForDisk(config.roles.lead),
       investigator: sanitizeRoleForDisk(config.roles.investigator),
       adversary: sanitizeRoleForDisk(config.roles.adversary),
+      provisioner: sanitizeRoleForDisk(resolveRoleConfig(config.roles, "provisioner")),
       verifier: sanitizeRoleForDisk(config.roles.verifier),
     },
   };
@@ -612,13 +650,12 @@ export function stripSecretsFromRole(role: RoleConfig): RoleConfig {
   };
 }
 
-export function stripSecretsFromRoles(
-  roles: Record<RoleName, RoleConfig>,
-): Record<RoleName, RoleConfig> {
+export function stripSecretsFromRoles(roles: RolesConfigMap): RolesConfigMap {
   return {
     lead: stripSecretsFromRole(roles.lead),
     investigator: stripSecretsFromRole(roles.investigator),
     adversary: stripSecretsFromRole(roles.adversary),
+    provisioner: stripSecretsFromRole(resolveRoleConfig(roles, "provisioner")),
     verifier: stripSecretsFromRole(roles.verifier),
   };
 }
@@ -674,7 +711,7 @@ function mergeRoleConfig(base: RoleConfig, override?: Partial<RoleConfig>): Role
   };
 }
 
-export function isSameFamilyAdversary(roles: Record<RoleName, RoleConfig>): boolean {
+export function isSameFamilyAdversary(roles: RolesConfigMap): boolean {
   const invFam = inferModelFamily(roles.investigator.model);
   const advFam = inferModelFamily(roles.adversary.model);
   return invFam === advFam;
@@ -713,10 +750,12 @@ export function buildAuditConfig(
     ? path.resolve(req.auditDir)
     : path.join(DEFAULT_RUNS_DIR, runId);
 
-  const roles: Record<RoleName, RoleConfig> = {
+  const savedProvisioner = resolveRoleConfig(saved.roles, "provisioner");
+  const roles: RolesConfigMap = {
     lead: applyProviderProfileToRole(mergeRoleConfig(saved.roles.lead, req.roles?.lead), saved.providers),
     investigator: applyProviderProfileToRole(mergeRoleConfig(saved.roles.investigator, req.roles?.investigator), saved.providers),
     adversary: applyProviderProfileToRole(mergeRoleConfig(saved.roles.adversary, req.roles?.adversary), saved.providers),
+    provisioner: applyProviderProfileToRole(mergeRoleConfig(savedProvisioner, req.roles?.provisioner), saved.providers),
     verifier: applyProviderProfileToRole(mergeRoleConfig(saved.roles.verifier, req.roles?.verifier), saved.providers),
   };
 
@@ -773,13 +812,20 @@ export async function runDoctor(configPath = DEFAULT_CONFIG_PATH): Promise<Docto
   let dockerRootDir = "";
   let dockerOnRotationalDisk = false;
   if (dockerAvailable) {
-    const [snapCheck, containerCheck, rootCheck] = await Promise.all([
+    const [snapCheck, envImgCheck, containerCheck, rootCheck] = await Promise.all([
       checkBinary("docker", [
         "images",
         "--format",
         "{{.Repository}}:{{.Tag}}\t{{.Size}}",
         "--filter",
         "reference=flint-snap-*",
+      ]),
+      checkBinary("docker", [
+        "images",
+        "--format",
+        "{{.Repository}}:{{.Tag}}\t{{.Size}}",
+        "--filter",
+        "reference=flint-env-*",
       ]),
       checkBinary("docker", [
         "ps",
@@ -793,9 +839,12 @@ export async function runDoctor(configPath = DEFAULT_CONFIG_PATH): Promise<Docto
       ]),
       checkBinary("docker", ["info", "--format", "{{.DockerRootDir}}"]),
     ]);
-    if (snapCheck.ok && snapCheck.output) {
-      leftoverSnapshots = snapCheck.output
-        .split(/\r?\n/)
+    const rawImgLines = [
+      ...(snapCheck.ok && snapCheck.output ? snapCheck.output.split(/\r?\n/) : []),
+      ...(envImgCheck.ok && envImgCheck.output ? envImgCheck.output.split(/\r?\n/) : []),
+    ];
+    if (rawImgLines.length > 0) {
+      leftoverSnapshots = rawImgLines
         .map((line) => line.trim())
         .filter(Boolean)
         .map((line) => {
@@ -829,8 +878,8 @@ export async function runDoctor(configPath = DEFAULT_CONFIG_PATH): Promise<Docto
     process.env.GOPROXY?.trim() || process.env.PIP_INDEX_URL?.trim() || process.env.NPM_CONFIG_REGISTRY?.trim(),
   );
 
-  const configuredProviders = (["lead", "investigator", "adversary", "verifier"] as RoleName[]).map((role) => {
-    const spec = config.roles[role].model;
+  const configuredProviders = ALL_ROLE_NAMES.map((role) => {
+    const spec = resolveRoleConfig(config.roles, role).model;
     return {
       role,
       provider: spec.provider,

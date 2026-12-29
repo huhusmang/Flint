@@ -369,6 +369,28 @@ export function buildAgentTrace(events: Iterable<FlintEvent>, agentId: string): 
           });
         }
         break;
+      case "runtime_ready":
+        if (ev.runtime.agentId === agentId || agentId === "lead") {
+          const ok = ev.runtime.status === "ready" && ev.runtime.bootVerifiedOffline;
+          pushMilestone(
+            ev.ts,
+            ok
+              ? `运行时环境就绪 · ${ev.runtime.profile}`
+              : `运行时环境构建受阻 · ${ev.runtime.profile}`,
+            {
+              detail: [
+                ev.runtime.image || undefined,
+                ev.runtime.serviceUrl || undefined,
+                ev.runtime.summary || undefined,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+              relPath: ev.runtime.bootScriptRelPath ?? ev.runtime.bootLogPath ?? ev.runtime.buildLogPath,
+              isError: !ok,
+            },
+          );
+        }
+        break;
       case "prompt_delivered":
         if (ev.targetAgentId === agentId) {
           pushMilestone(ev.ts, `收到指令 (${ev.behavior})`, { detail: ev.message });

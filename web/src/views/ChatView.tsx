@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
+  Box,
   Brain,
   ChevronDown,
   ChevronRight,
@@ -63,10 +64,11 @@ const AGENT_PROFILES: Record<RoleName, AgentProfile> = {
   investigator: { label: ROLE_LABELS.investigator, capability: "只读源码沙箱 · 深度追踪", icon: FileSearch },
   lead: { label: ROLE_LABELS.lead, capability: "全局视角 · 架构与覆盖分析", icon: Network },
   adversary: { label: ROLE_LABELS.adversary, capability: "反方证伪 · 零偏见屏蔽笔记", icon: Scale },
+  provisioner: { label: ROLE_LABELS.provisioner, capability: "镜像构建 · 离线冷启环境", icon: Box },
   verifier: { label: ROLE_LABELS.verifier, capability: "离线 Docker · PoC 动态验证", icon: FlaskConical },
 };
 
-const AGENT_ORDER: RoleName[] = ["investigator", "lead", "adversary", "verifier"];
+const AGENT_ORDER: RoleName[] = ["investigator", "lead", "adversary", "provisioner", "verifier"];
 
 /** Survives remounts, so re-entering Chat never replays an intent that was already consumed. */
 let consumedIntentNonce = 0;
@@ -110,6 +112,13 @@ function starterPrompts(
             "给出反例证明这条路径不可利用",
             "哪些结论可能是误报",
           ];
+    case "provisioner":
+      return [
+        name ? `分析 ${name} 的 Dockerfile 与本地离线冷启方案` : "分析目标项目的 Dockerfile 与本地离线冷启方案",
+        "服务启动需要哪些外部依赖或环境变量",
+        "如何以非 root 方式把运行时数据定向到 /work",
+        "编写健康检查命令确认服务监听就绪",
+      ];
     case "verifier":
       return run
         ? [

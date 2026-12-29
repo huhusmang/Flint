@@ -257,6 +257,19 @@ export async function createFlintOperations(
           `Access denied: ${opts.agentId} may only read its own compaction archives under /audit/logs/compact/${safeSelfAgent}/.`,
         );
       }
+      if (opts.role === "provisioner") {
+        // Provisioner may read only its own env-build / env-boot logs inside /audit/logs/
+        const base = path.basename(real);
+        if (isSearchRoot && real === logsReal) {
+          throw new Error(
+            `Access denied: provisioner cannot search raw /audit/logs root; read specific env-build/env-boot logs or /audit/logs/compact/${safeSelfAgent}/.`,
+          );
+        }
+        if (path.dirname(real) === logsReal && (base.startsWith("env-build-") || base.startsWith("env-boot-"))) {
+          return;
+        }
+        throw new Error(`Access denied: /audit/logs/ is isolated from ${opts.role}.`);
+      }
       if (opts.role !== "lead" && opts.role !== "verifier") {
         throw new Error(`Access denied: /audit/logs/ is isolated from ${opts.role}.`);
       }
@@ -273,6 +286,11 @@ export async function createFlintOperations(
 
     // claims/
     if (isWithin(real, claimsReal)) {
+      if (opts.role === "provisioner") {
+        throw new Error(
+          `Access denied: /audit/claims/ is physically hidden from provisioner (vulnerability-blind runtime provisioning).`,
+        );
+      }
       if (opts.role === "adversary" || opts.role === "verifier") {
         if (targetClaimReal && real !== targetClaimReal) {
           throw new Error(
@@ -306,12 +324,17 @@ export async function createFlintOperations(
       return;
     }
 
-    // verified/ (including verified/_env/ shared Verifier runtime notes — physically hidden from Adversary!)
+    // verified/ (including verified/_env/ shared runtime artifacts & notes — physically hidden from Adversary!)
     if (isWithin(real, verifiedReal)) {
       if (isWithin(real, envNotesReal)) {
-        if (opts.role === "lead" || opts.role === "verifier") return;
+        if (opts.role === "lead" || opts.role === "provisioner" || opts.role === "verifier") return;
         throw new Error(
-          `Access denied: /audit/verified/_env/ is isolated from ${opts.role} (Verifier & Lead only).`,
+          `Access denied: /audit/verified/_env/ is isolated from ${opts.role} (Provisioner, Verifier & Lead only).`,
+        );
+      }
+      if (opts.role === "provisioner") {
+        throw new Error(
+          `Access denied: provisioner may only access /audit/verified/_env/ (claim verification directories are physically hidden).`,
         );
       }
       if (opts.role === "lead") return;
@@ -449,11 +472,23 @@ export async function createFlintOperations(
         throw new Error(`Access denied: role "${opts.role}" cannot write to /audit/verified/_env/.`);
       }
       const base = path.basename(canonical);
-      if (base === "_snapshots.md" || base.startsWith(".")) {
+      if (base === "_snapshots.md" || base === "_runtimes.json" || base === "_runtimes.md" || base.startsWith(".")) {
         throw new Error(`Blackboard invariant: "${base}" is engine-maintained and read-only.`);
       }
+      if (opts.role === "provisioner") {
+        // Provisioner owns profile subdirectories under /audit/verified/_env/<profile>/... (e.g. boot.sh, README.md, seed configs)
+        // and may edit/overwrite them while iterating until `env_verify_boot` passes.
+        const relFromEnv = path.relative(envNotesReal, canonical);
+        const firstSeg = relFromEnv.split(path.sep)[0] ?? "";
+        if (path.dirname(canonical) === envNotesReal || !firstSeg || firstSeg.startsWith(".") || firstSeg.startsWith("_")) {
+          throw new Error(
+            "Blackboard invariant: provisioner artifacts must live inside a profile directory `/audit/verified/_env/<profile>/` (e.g. `/audit/verified/_env/default/boot.sh`).",
+          );
+        }
+        return { real: canonical, zone: "env_note" };
+      }
       if (path.dirname(canonical) !== envNotesReal) {
-        throw new Error("Blackboard invariant: environment notes must be flat Markdown files directly under /audit/verified/_env/.");
+        throw new Error("Blackboard invariant: verifier environment notes must be flat Markdown files directly under /audit/verified/_env/ (cannot modify provisioner runtime profile files).");
       }
       const requiredPrefix = `${sanitizePathSegment(opts.agentId)}-`;
       if (!base.startsWith(requiredPrefix) || !base.endsWith(".md")) {

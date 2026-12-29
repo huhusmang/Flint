@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { ReplayCheckResult, SandboxPrepareResult } from "../types.js";
+import type { ReplayCheckResult, RuntimeProfileRecord, SandboxPrepareResult } from "../types.js";
 import type { VerifierSandboxRuntime } from "../core-interfaces.js";
 import { safeAtomicWriteAuditFile } from "../blackboard/events.js";
 import {
@@ -54,18 +54,20 @@ function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+function isWithinDir(childReal: string, parentReal: string): boolean {
+  return childReal === parentReal || childReal.startsWith(parentReal + path.sep);
+}
+
 /**
- * Extracts safe build-time proxy/mirror exports for `sandbox_prepare` subshells:
+ * Extracts safe build-time proxy/mirror key-value pairs shared by `sandbox_prepare` and `docker build`:
  * - Rejects embedded credentials (`user:pass@`) so secrets never enter build containers or logs.
  * - Rejects host loopback proxies (`127.0.0.1`/`localhost`) under non-host Docker networking.
- * - Exported ONLY inside the transient setup subshell (never Docker `-e`), so `docker commit`
- *   never bakes host proxy URLs into committed offline snapshot images.
  */
-export function buildSafePrepareProxyExports(
+export function extractSafeBuildProxyEntries(
   env: NodeJS.ProcessEnv = process.env,
   prepareNetwork = "bridge",
-): string[] {
-  const lines: string[] = [];
+): Array<[string, string]> {
+  const entries: Array<[string, string]> = [];
   for (const key of BUILD_PROXY_ENV_KEYS) {
     const raw = env[key];
     if (typeof raw !== "string") continue;
@@ -83,9 +85,23 @@ export function buildSafePrepareProxyExports(
         continue;
       }
     }
-    lines.push(`export ${key}=${shellSingleQuote(val)}`);
+    entries.push([key, val]);
   }
-  return lines;
+  return entries;
+}
+
+/**
+ * Extracts safe build-time proxy/mirror exports for `sandbox_prepare` subshells:
+ * - Exported ONLY inside the transient setup subshell (never Docker `-e`), so `docker commit`
+ *   never bakes host proxy URLs into committed offline snapshot images.
+ */
+export function buildSafePrepareProxyExports(
+  env: NodeJS.ProcessEnv = process.env,
+  prepareNetwork = "bridge",
+): string[] {
+  return extractSafeBuildProxyEntries(env, prepareNetwork).map(
+    ([key, val]) => `export ${key}=${shellSingleQuote(val)}`,
+  );
 }
 
 interface InFlightPreparation {
@@ -118,6 +134,7 @@ interface PersistentSandboxLease {
 }
 
 interface SelfCheckReplayConfig {
+  runtimeProfile?: string;
   useInternalNetwork?: boolean;
   timeoutSec?: number;
 }
@@ -263,6 +280,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
   private readonly scheduler: HostDockerScheduler;
   private readonly snapshotCache = new Map<string, SandboxPrepareResult>();
   private readonly runSnapshots = new Map<string, SandboxPrepareResult>();
+  private readonly runtimeProfiles = new Map<string, RuntimeProfileRecord>();
   private readonly preparedByClaim = new Map<string, SandboxPrepareResult>();
   private readonly inFlightPreparations = new Map<string, InFlightPreparation>();
   private readonly persistentLeases = new Map<string, PersistentSandboxLease>();
@@ -355,6 +373,655 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     return [...this.runSnapshots.values()];
   }
 
+  getRuntimeProfile(profile?: string): RuntimeProfileRecord | undefined {
+    if (profile && profile.trim()) {
+      const safe = sanitizePathSegment(profile.trim());
+      return this.runtimeProfiles.get(safe);
+    }
+    const def = this.runtimeProfiles.get("default");
+    if (def && def.status === "ready") return def;
+    const anyReady = [...this.runtimeProfiles.values()].find((r) => r.status === "ready");
+    return anyReady ?? def ?? [...this.runtimeProfiles.values()][0];
+  }
+
+  listRuntimeProfiles(): RuntimeProfileRecord[] {
+    return [...this.runtimeProfiles.values()];
+  }
+
+  private resolveReadyRuntime(profile?: string): RuntimeProfileRecord | undefined {
+    if (profile && profile.trim()) {
+      const rec = this.runtimeProfiles.get(sanitizePathSegment(profile.trim()));
+      return rec && rec.status === "ready" && rec.bootVerifiedOffline && rec.image ? rec : undefined;
+    }
+    const def = this.runtimeProfiles.get("default");
+    if (def && def.status === "ready" && def.bootVerifiedOffline && def.image) return def;
+    return [...this.runtimeProfiles.values()].find(
+      (r) => r.status === "ready" && r.bootVerifiedOffline && Boolean(r.image),
+    );
+  }
+
+  formatRuntimeProfilesIndex(): string {
+    const profiles = this.listRuntimeProfiles();
+    if (profiles.length === 0) return "";
+    const ready = profiles.filter((p) => p.status === "ready" && p.bootVerifiedOffline);
+    const others = profiles.filter((p) => !(p.status === "ready" && p.bootVerifiedOffline));
+    const lines: string[] = [];
+    if (ready.length > 0) {
+      lines.push(
+        "Ready Real-Service Runtime Profiles (Provisioner-built & offline cold-boot verified — DEFAULT image for Verifiers; invoke boot script inside your PoC for real-service E2E verification):",
+      );
+      for (const r of ready) {
+        const meta = [
+          `image=\`${r.image}\``,
+          r.bootScriptRelPath ? `boot=\`/audit/${r.bootScriptRelPath}\`` : null,
+          r.serviceUrl ? `url=\`${r.serviceUrl}\`` : null,
+          r.healthcheckCmd ? `health=\`${r.healthcheckCmd}\`` : null,
+          r.bootDurationMs !== undefined ? `boot=${Math.max(1, Math.round(r.bootDurationMs / 1000))}s` : null,
+          r.sizeLabel || null,
+          r.useInternalNetwork ? "net=--internal" : "net=none",
+        ]
+          .filter(Boolean)
+          .join(" | ");
+        lines.push(`- **${r.profile}** [READY]: ${meta}${r.summary ? ` — ${r.summary}` : ""}`);
+      }
+    }
+    if (others.length > 0) {
+      lines.push("Other Runtime Profiles (not yet ready):");
+      for (const r of others) {
+        lines.push(
+          `- **${r.profile}** [${r.status.toUpperCase()}]: ${r.image || "(no image)"}${r.summary ? ` — ${r.summary}` : ""}`,
+        );
+      }
+    }
+    return lines.join("\n");
+  }
+
+  private async writeRuntimesLedger(): Promise<void> {
+    const envDir = this.getEnvNotesDir();
+    await fs.mkdir(envDir, { recursive: true });
+    const profiles = this.listRuntimeProfiles();
+    await safeAtomicWriteAuditFile(
+      this.opts.auditDir,
+      "verified/_env/_runtimes.json",
+      JSON.stringify(profiles, null, 2) + "\n",
+    );
+    const mdLines = [
+      "# Real-Service Runtime Profiles (Engine-Maintained, Read-Only)",
+      "",
+      "Built by `Provisioner` and verified by Flint inside a brand-new offline non-root container (`--network none|--internal`, `--cap-drop=ALL`, `/repo:ro`, fresh `/work`).",
+      "Verifiers inherit the `default` READY runtime image automatically (or set `RUNTIME_PROFILE: <name>` in their verdict). Boot the target service inside your PoC via `/audit/verified/_env/<profile>/boot.sh`.",
+      "",
+      this.formatRuntimeProfilesIndex() || "(No runtime profiles built yet in this run.)",
+      "",
+    ];
+    await safeAtomicWriteAuditFile(
+      this.opts.auditDir,
+      "verified/_env/_runtimes.md",
+      mdLines.join("\n"),
+    );
+  }
+
+  async buildRuntimeImage(input: {
+    profile: string;
+    dockerfilePath?: string;
+    buildContextSubdir?: string;
+    buildTarget?: string;
+    buildArgs?: Record<string, string>;
+    baseImage?: string;
+    setupScript?: string;
+    useInternalNetwork?: boolean;
+    agentId?: string;
+    signal?: AbortSignal;
+    onOutput?: (chunk: string) => void;
+  }): Promise<RuntimeProfileRecord> {
+    const rawProfile = (input.profile || "default").trim();
+    const safeProfile = sanitizePathSegment(rawProfile);
+    if (!safeProfile || safeProfile.startsWith(".") || safeProfile.startsWith("_")) {
+      throw new Error(`Invalid runtime profile name "${input.profile}".`);
+    }
+
+    const nowIso = new Date().toISOString();
+    const existing = this.runtimeProfiles.get(safeProfile);
+
+    // Mode 1: Native `/repo` Dockerfile via `docker build`
+    if (input.dockerfilePath && input.dockerfilePath.trim()) {
+      const repoReal = await fs.realpath(this.opts.repoPath);
+      const rawDf = input.dockerfilePath.trim().replace(/^\/repo\/?/, "").replace(/^\/+/, "");
+      if (!rawDf) {
+        throw new Error("dockerfilePath must reference a Dockerfile inside /repo.");
+      }
+      const candidateDf = path.resolve(repoReal, rawDf);
+      let realDf: string;
+      try {
+        realDf = await fs.realpath(candidateDf);
+      } catch {
+        throw new Error(`Dockerfile not found inside /repo: "${input.dockerfilePath}"`);
+      }
+      if (!isWithinDir(realDf, repoReal)) {
+        throw new Error(
+          `Security boundary violation: dockerfilePath "${input.dockerfilePath}" resolves outside /repo.`,
+        );
+      }
+      const dfStat = await fs.stat(realDf);
+      if (!dfStat.isFile()) {
+        throw new Error(`dockerfilePath "${input.dockerfilePath}" is not a regular file.`);
+      }
+
+      const rawCtx = (input.buildContextSubdir ?? ".").trim().replace(/^\/repo\/?/, "").replace(/^\/+/, "") || ".";
+      const candidateCtx = path.resolve(repoReal, rawCtx);
+      let realCtx: string;
+      try {
+        realCtx = await fs.realpath(candidateCtx);
+      } catch {
+        throw new Error(`buildContextSubdir not found inside /repo: "${input.buildContextSubdir}"`);
+      }
+      if (!isWithinDir(realCtx, repoReal)) {
+        throw new Error(
+          `Security boundary violation: buildContextSubdir "${input.buildContextSubdir}" resolves outside /repo.`,
+        );
+      }
+      const ctxStat = await fs.stat(realCtx);
+      if (!ctxStat.isDirectory()) {
+        throw new Error(`buildContextSubdir "${input.buildContextSubdir}" is not a directory.`);
+      }
+
+      const safeBuildArgs: Array<[string, string]> = [];
+      const seenKeys = new Set<string>();
+      for (const [k, v] of extractSafeBuildProxyEntries(process.env, this.opts.prepareNetwork)) {
+        safeBuildArgs.push([k, v]);
+        seenKeys.add(k);
+      }
+      if (input.buildArgs) {
+        for (const [rawKey, rawVal] of Object.entries(input.buildArgs)) {
+          const key = rawKey.trim();
+          const val = String(rawVal ?? "").trim();
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || /[\r\n\0]/.test(val)) {
+            throw new Error(`Invalid Docker buildArg "${rawKey}".`);
+          }
+          if (seenKeys.has(key)) {
+            const idx = safeBuildArgs.findIndex(([ek]) => ek === key);
+            if (idx >= 0) safeBuildArgs[idx] = [key, val];
+          } else {
+            safeBuildArgs.push([key, val]);
+            seenKeys.add(key);
+          }
+        }
+      }
+
+      const relDf = path.relative(repoReal, realDf).replace(/\\/g, "/");
+      const relCtx = path.relative(repoReal, realCtx).replace(/\\/g, "/") || ".";
+      const dfBytes = await fs.readFile(realDf);
+      const buildHash = crypto
+        .createHash("sha256")
+        .update(
+          JSON.stringify({
+            profile: safeProfile,
+            relDf,
+            relCtx,
+            target: input.buildTarget ?? "",
+            args: safeBuildArgs,
+            dfSha: crypto.createHash("sha256").update(dfBytes).digest("hex"),
+          }),
+        )
+        .digest("hex")
+        .slice(0, 8);
+
+      const imageTag = `flint-env-${sanitizeDockerTag(this.opts.runId)}:${sanitizeDockerTag(safeProfile)}-${buildHash}`;
+      const logsDir = path.join(this.opts.auditDir, "logs");
+      const { fileName: logFileName } = await allocateNonOverwritingLogFile(
+        logsDir,
+        `env-build-${safeProfile}-${buildHash}`,
+        ".log",
+      );
+      const logRelPath = `logs/${logFileName}`;
+      const startMs = Date.now();
+      const chunks: Buffer[] = [];
+      let exitDesc = "unknown";
+      let errDetail = "";
+
+      // Docker BuildKit accepts ONLY `default`, `none`, or `host` for `--network` (`bridge` is rejected by BuildKit!).
+      const buildNetwork =
+        this.opts.prepareNetwork === "none" || this.opts.prepareNetwork === "host"
+          ? this.opts.prepareNetwork
+          : "default";
+
+      const buildArgs: string[] = [
+        "build",
+        "--progress=plain",
+        "--network",
+        buildNetwork,
+        "--label",
+        "flint.managed=true",
+        "--label",
+        `flint.run_id=${this.opts.runId}`,
+        "--label",
+        `flint.profile=${sanitizeDockerTag(safeProfile)}`,
+        "-f",
+        realDf,
+        "-t",
+        imageTag,
+      ];
+      if (input.buildTarget && input.buildTarget.trim()) {
+        buildArgs.push("--target", input.buildTarget.trim());
+      }
+      for (const [k, v] of safeBuildArgs) {
+        buildArgs.push("--build-arg", `${k}=${v}`);
+      }
+      buildArgs.push(realCtx);
+
+      // Register BEFORE spawning `docker build` so cleanup() reclaims it even on abort!
+      this.createdImages.add(imageTag);
+
+      try {
+        const res = await this.scheduler.prepareLane.run(
+          async () => {
+            input.onOutput?.(`[flint] phase=env_build building Dockerfile (${relDf}) -> ${imageTag}...\n`);
+            return this.spawnDocker(buildArgs, {
+              timeoutSec: 0,
+              signal: input.signal,
+              onData: (chunk) => {
+                chunks.push(chunk);
+                input.onOutput?.(chunk.toString("utf8"));
+              },
+            });
+          },
+          {
+            signal: input.signal,
+            onWaitStart: (pos) =>
+              input.onOutput?.(
+                `[flint] phase=wait_docker_queue queued (#${pos}) for host docker build admission...\n`,
+              ),
+          },
+        );
+        exitDesc = res.signal ? `signal ${res.signal}` : `code ${res.exitCode}`;
+        if (res.exitCode !== 0) {
+          const tail = Buffer.concat(chunks).toString("utf8").slice(-4000);
+          errDetail = `docker build (${relDf}) exited with ${exitDesc} (audit log: ${logRelPath}).\nTail:\n${tail}`;
+          throw new Error(errDetail);
+        }
+      } catch (err) {
+        if (!errDetail) errDetail = err instanceof Error ? err.message : String(err);
+        throw err;
+      } finally {
+        const header = [
+          `# Flint env_build log (Dockerfile)`,
+          `profile: ${safeProfile}`,
+          `dockerfile: ${relDf}`,
+          `context: ${relCtx}`,
+          `image: ${imageTag}`,
+          `duration_ms: ${Date.now() - startMs}`,
+          `exit: ${exitDesc}`,
+          ...(errDetail ? [`error: ${errDetail.replace(/\r?\n/g, " ").slice(0, 500)}`] : []),
+          "",
+        ].join("\n");
+        await safeAtomicWriteAuditFile(
+          this.opts.auditDir,
+          logRelPath,
+          `${header}${Buffer.concat(chunks).toString("utf8") || "(no docker build output)"}\n`,
+        ).catch(() => {});
+      }
+
+      let sizeLabel: string | undefined;
+      try {
+        const { stdout } = await execFileAsync(
+          "docker",
+          ["image", "inspect", "--format", "{{.Size}}", imageTag],
+          { timeout: 10_000 },
+        );
+        sizeLabel = formatImageSize(Number(stdout.trim())) || undefined;
+      } catch {
+        // best-effort
+      }
+
+      const snapEntry: SandboxPrepareResult = {
+        snapshotImage: imageTag,
+        baseImage: `dockerfile:${relDf}`,
+        useInternalNetwork: Boolean(input.useInternalNetwork),
+        logPath: logRelPath,
+        cached: false,
+        claimId: `_env:${safeProfile}`,
+        durationSec: Math.max(1, Math.round((Date.now() - startMs) / 1000)),
+        sizeLabel,
+        createdAt: nowIso,
+      };
+      this.runSnapshots.set(imageTag, snapEntry);
+      await this.writeSnapshotsLedger().catch(() => {});
+
+      const rec: RuntimeProfileRecord = {
+        profile: safeProfile,
+        status: "building",
+        image: imageTag,
+        buildKind: "dockerfile",
+        dockerfilePath: relDf,
+        useInternalNetwork: Boolean(input.useInternalNetwork),
+        bootVerifiedOffline: false,
+        sizeLabel,
+        buildLogPath: logRelPath,
+        agentId: input.agentId,
+        createdAt: existing?.createdAt ?? nowIso,
+        updatedAt: new Date().toISOString(),
+      };
+      this.runtimeProfiles.set(safeProfile, rec);
+      await this.writeRuntimesLedger().catch(() => {});
+      return rec;
+    }
+
+    // Mode 2 & 3: Fallback `baseImage` (+ optional `setupScript`) reusing single-flight + serialized commit!
+    const baseImage = input.baseImage?.trim();
+    if (!baseImage) {
+      throw new Error(
+        "env_build requires either `dockerfilePath` (native /repo Dockerfile) or `baseImage` (+ optional `setupScript`).",
+      );
+    }
+    const setupScript = input.setupScript?.trim();
+    const snap = await this.prepareSnapshot({
+      baseImage,
+      setupScript,
+      useInternalNetwork: input.useInternalNetwork,
+      claimId: `_env-${safeProfile}`,
+      signal: input.signal,
+      onOutput: input.onOutput,
+    });
+
+    const rec: RuntimeProfileRecord = {
+      profile: safeProfile,
+      status: "building",
+      image: snap.snapshotImage,
+      buildKind: setupScript ? "script" : "stock",
+      useInternalNetwork: Boolean(input.useInternalNetwork ?? snap.useInternalNetwork),
+      bootVerifiedOffline: false,
+      sizeLabel: snap.sizeLabel,
+      buildLogPath: snap.logPath || undefined,
+      agentId: input.agentId,
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: new Date().toISOString(),
+    };
+    this.runtimeProfiles.set(safeProfile, rec);
+    await this.writeRuntimesLedger().catch(() => {});
+    return rec;
+  }
+
+  async verifyRuntimeBoot(input: {
+    profile: string;
+    bootScriptRelPath: string;
+    healthcheckCmd: string;
+    serviceUrl?: string;
+    readinessTimeoutSec?: number;
+    useInternalNetwork?: boolean;
+    summary?: string;
+    agentId?: string;
+    signal?: AbortSignal;
+    onOutput?: (chunk: string) => void;
+  }): Promise<{
+    passed: boolean;
+    runtime: RuntimeProfileRecord;
+    stdout: string;
+    stderr: string;
+    bootLogPath: string;
+    durationMs: number;
+  }> {
+    const startMs = Date.now();
+    const safeProfile = sanitizePathSegment((input.profile || "default").trim());
+    const existing = this.runtimeProfiles.get(safeProfile);
+    if (!existing || !existing.image) {
+      throw new Error(
+        `Runtime profile "${safeProfile}" has no built image yet. Call \`env_build(profile="${safeProfile}", ...)\` first.`,
+      );
+    }
+
+    const healthCmd = input.healthcheckCmd.trim();
+    if (!healthCmd) {
+      throw new Error("env_verify_boot requires a non-empty `healthcheckCmd`.");
+    }
+
+    const auditReal = await fs.realpath(this.opts.auditDir);
+    const repoReal = await fs.realpath(this.opts.repoPath);
+    const envNotesReal = await fs.realpath(this.getEnvNotesDir()).catch(async () => {
+      await fs.mkdir(this.getEnvNotesDir(), { recursive: true });
+      return fs.realpath(this.getEnvNotesDir());
+    });
+
+    let normalizedRel = input.bootScriptRelPath.trim();
+    if (normalizedRel.startsWith("/audit/")) {
+      normalizedRel = normalizedRel.slice("/audit/".length);
+    } else if (normalizedRel.startsWith(`${auditReal}/`)) {
+      normalizedRel = normalizedRel.slice(auditReal.length + 1);
+    } else {
+      normalizedRel = normalizedRel.replace(/^\/+/, "");
+    }
+    const candidateBoot = path.resolve(auditReal, normalizedRel);
+    let realBoot: string;
+    try {
+      realBoot = await fs.realpath(candidateBoot);
+    } catch {
+      throw new Error(`Boot script not found: "${input.bootScriptRelPath}"`);
+    }
+    if (!isWithinDir(realBoot, envNotesReal)) {
+      throw new Error(
+        `Security violation: boot script "${input.bootScriptRelPath}" must reside inside /audit/verified/_env/.`,
+      );
+    }
+    const bootStat = await fs.stat(realBoot);
+    if (!bootStat.isFile() || bootStat.size === 0) {
+      throw new Error(`Boot script "${normalizedRel}" must be a non-empty regular file.`);
+    }
+
+    const canonicalRel = path.relative(auditReal, realBoot).replace(/\\/g, "/");
+    const containerBootPath = `/audit/verified/_env/${path.relative(envNotesReal, realBoot).replace(/\\/g, "/")}`;
+    const readinessTimeoutSec = Math.min(300, Math.max(5, Math.round(input.readinessTimeoutSec ?? 45)));
+    const useInternal = input.useInternalNetwork ?? existing.useInternalNetwork;
+    const network = useInternal ? await this.ensureInternalNetwork() : "none";
+
+    // Cold-boot supervisor supporting BOTH foreground (`exec server`) and background daemonized (`server &`) boot scripts.
+    // Fails fast if boot.sh exits non-zero before healthcheck succeeds.
+    const supervisorScript = [
+      'BOOT_SCRIPT="$1"',
+      'HEALTH_CMD="$2"',
+      'TIMEOUT_SEC="$3"',
+      'BOOT_LOG="/work/.flint-boot.log"',
+      'HEALTH_OUT="/work/.flint-health.out"',
+      'SH_BIN="/bin/sh"; [ -x /bin/bash ] && SH_BIN="/bin/bash"',
+      '"$SH_BIN" "$BOOT_SCRIPT" >"$BOOT_LOG" 2>&1 &',
+      'BOOT_PID=$!',
+      'BOOT_EXITED=0',
+      'ELAPSED=0',
+      'PASSED=0',
+      'while [ "$ELAPSED" -lt "$TIMEOUT_SEC" ]; do',
+      '  if "$SH_BIN" -c "$HEALTH_CMD" >"$HEALTH_OUT" 2>&1; then',
+      '    PASSED=1',
+      '    break',
+      '  fi',
+      '  if [ "$BOOT_EXITED" -eq 0 ] && ! kill -0 "$BOOT_PID" 2>/dev/null; then',
+      '    BOOT_EXITED=1',
+      '    wait "$BOOT_PID"',
+      '    BOOT_RC=$?',
+      '    if [ "$BOOT_RC" -ne 0 ]; then',
+      '      echo "[flint] boot.sh exited early with code $BOOT_RC" >&2',
+      '      echo "--- /work/.flint-boot.log ---" >&2',
+      '      cat "$BOOT_LOG" 2>/dev/null >&2 || true',
+      '      echo "--- last healthcheck output ---" >&2',
+      '      cat "$HEALTH_OUT" 2>/dev/null >&2 || true',
+      '      exit "$BOOT_RC"',
+      '    fi',
+      '  fi',
+      '  sleep 1',
+      '  ELAPSED=$((ELAPSED + 1))',
+      'done',
+      'kill "$BOOT_PID" 2>/dev/null || true',
+      'if [ "$PASSED" -eq 1 ]; then',
+      '  echo "[flint] READY after ${ELAPSED}s"',
+      '  echo "--- healthcheck output ---"',
+      '  cat "$HEALTH_OUT" 2>/dev/null || true',
+      '  echo "--- /work/.flint-boot.log ---"',
+      '  cat "$BOOT_LOG" 2>/dev/null || true',
+      '  exit 0',
+      'fi',
+      'echo "[flint] Healthcheck timed out after ${TIMEOUT_SEC}s" >&2',
+      'echo "--- last healthcheck output ---" >&2',
+      'cat "$HEALTH_OUT" 2>/dev/null >&2 || true',
+      'echo "--- /work/.flint-boot.log ---" >&2',
+      'cat "$BOOT_LOG" 2>/dev/null >&2 || true',
+      'exit 124',
+    ].join("\n");
+
+    const { uid, gid } = this.getHostUidGid();
+    const containerName = `flint-envboot-${sanitizeDockerTag(this.opts.runId)}-${sanitizeDockerTag(safeProfile)}-${crypto.randomBytes(2).toString("hex")}`;
+    const createArgs = this.buildOfflineContainerCreateArgs({
+      containerName,
+      network,
+      image: existing.image,
+      repoReal,
+      workMountArgs: ["--tmpfs", `/work:rw,exec,uid=${uid},gid=${gid},mode=1777,size=2g`],
+      envNotesDir: envNotesReal,
+      cmdArgs: [
+        "/bin/sh",
+        "-c",
+        supervisorScript,
+        "--",
+        containerBootPath,
+        healthCmd,
+        String(readinessTimeoutSec),
+      ],
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let containerId: string | null = null;
+    let passed = false;
+    let resolvedExit = -1;
+
+    const logsDir = path.join(this.opts.auditDir, "logs");
+    const { fileName: bootLogName } = await allocateNonOverwritingLogFile(
+      logsDir,
+      `env-boot-${safeProfile}`,
+      ".log",
+    );
+    const bootLogRelPath = `logs/${bootLogName}`;
+
+    try {
+      const createStartMs = Date.now();
+      containerId = await this.scheduler.startLane.run(
+        () =>
+          this.createContainer(createArgs, containerName, {
+            signal: input.signal,
+            timeoutSec: this.opts.startupTimeoutSec,
+          }),
+        { signal: input.signal },
+      );
+      this.scheduler.recordStartLatency(Date.now() - createStartMs);
+
+      const res = await this.spawnDockerSplit(["start", "-a", containerId], {
+        timeoutSec: readinessTimeoutSec + 25,
+        minTimeoutSec: 10,
+        signal: input.signal,
+        onStdout: (c) => {
+          stdoutChunks.push(c);
+          input.onOutput?.(c.toString("utf8"));
+        },
+        onStderr: (c) => {
+          stderrChunks.push(c);
+          input.onOutput?.(c.toString("utf8"));
+        },
+        onAbortContainer: containerId,
+      });
+      resolvedExit = res.exitCode ?? -1;
+      passed = resolvedExit === 0;
+    } catch (err) {
+      stderrChunks.push(
+        Buffer.from(`\n[Flint env_verify_boot Error]: ${err instanceof Error ? err.message : String(err)}\n`),
+      );
+      passed = false;
+    } finally {
+      if (containerId) {
+        this.activeContainers.delete(containerId);
+        await removeContainerConfirmed(containerId, { attempts: 3, timeoutMs: 20_000 });
+      } else {
+        await removeContainerConfirmed(containerName, { attempts: 2, timeoutMs: 15_000 });
+      }
+    }
+
+    const durationMs = Date.now() - startMs;
+    const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+    const stderr = Buffer.concat(stderrChunks).toString("utf8");
+
+    const fullBootLog = [
+      `# Flint Offline Cold-Boot Verification`,
+      `profile: ${safeProfile}`,
+      `image: ${existing.image}`,
+      `network: ${network}`,
+      `boot_script: ${containerBootPath}`,
+      `healthcheck: ${healthCmd}`,
+      `service_url: ${input.serviceUrl ?? ""}`,
+      `exit_code: ${resolvedExit}`,
+      `passed: ${passed}`,
+      `duration_ms: ${durationMs}`,
+      ``,
+      `## STDOUT`,
+      stdout || "(empty)",
+      ``,
+      `## STDERR`,
+      stderr || "(empty)",
+      ``,
+    ].join("\n");
+    await safeAtomicWriteAuditFile(this.opts.auditDir, bootLogRelPath, fullBootLog).catch(() => {});
+
+    const updated: RuntimeProfileRecord = {
+      ...existing,
+      status: passed ? "ready" : "building",
+      bootScriptRelPath: canonicalRel,
+      healthcheckCmd: healthCmd,
+      serviceUrl: input.serviceUrl?.trim() || existing.serviceUrl,
+      useInternalNetwork: useInternal,
+      bootVerifiedOffline: passed,
+      bootDurationMs: durationMs,
+      bootLogPath: bootLogRelPath,
+      summary: input.summary?.trim() || existing.summary,
+      agentId: input.agentId ?? existing.agentId,
+      updatedAt: new Date().toISOString(),
+    };
+    this.runtimeProfiles.set(safeProfile, updated);
+    await this.writeRuntimesLedger().catch(() => {});
+
+    return {
+      passed,
+      runtime: updated,
+      stdout,
+      stderr,
+      bootLogPath: bootLogRelPath,
+      durationMs,
+    };
+  }
+
+  async recordUnbuildableRuntime(input: {
+    profile: string;
+    summary: string;
+    missingDependencies?: string[];
+    agentId?: string;
+  }): Promise<RuntimeProfileRecord> {
+    const safeProfile = sanitizePathSegment((input.profile || "default").trim());
+    const nowIso = new Date().toISOString();
+    const existing = this.runtimeProfiles.get(safeProfile);
+    const rec: RuntimeProfileRecord = {
+      profile: safeProfile,
+      status: "unbuildable",
+      image: existing?.image ?? "",
+      buildKind: existing?.buildKind ?? "script",
+      dockerfilePath: existing?.dockerfilePath,
+      useInternalNetwork: existing?.useInternalNetwork ?? false,
+      bootVerifiedOffline: false,
+      buildLogPath: existing?.buildLogPath,
+      bootLogPath: existing?.bootLogPath,
+      summary: input.summary.trim() || "Target runtime cannot be booted offline.",
+      missingDependencies: input.missingDependencies?.filter(Boolean),
+      agentId: input.agentId ?? existing?.agentId,
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+    this.runtimeProfiles.set(safeProfile, rec);
+    await this.writeRuntimesLedger().catch(() => {});
+    return rec;
+  }
+
   private getEnvNotesDir(): string {
     return path.join(this.opts.auditDir, "verified", "_env");
   }
@@ -413,6 +1080,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
   }
 
   async formatPeerEnvIndex(): Promise<string> {
+    const runtimeIndex = this.formatRuntimeProfilesIndex().trim();
     const snapshots = this.listRunSnapshots();
     const inFlightLines = this.formatInFlightBuildLines();
     const envDir = this.getEnvNotesDir();
@@ -420,16 +1088,27 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     try {
       const entries = await fs.readdir(envDir);
       noteFiles = entries
-        .filter((f) => f.endsWith(".md") && !f.startsWith(".") && f !== "_snapshots.md")
+        .filter(
+          (f) =>
+            f.endsWith(".md") &&
+            !f.startsWith(".") &&
+            f !== "_snapshots.md" &&
+            f !== "_runtimes.md",
+        )
         .sort()
         .map((f) => `/audit/verified/_env/${f}`);
     } catch {
       // directory not created yet
     }
 
-    if (snapshots.length === 0 && inFlightLines.length === 0 && noteFiles.length === 0) return "";
+    if (!runtimeIndex && snapshots.length === 0 && inFlightLines.length === 0 && noteFiles.length === 0) {
+      return "";
+    }
 
     const parts: string[] = [];
+    if (runtimeIndex) {
+      parts.push(runtimeIndex);
+    }
     if (snapshots.length > 0) {
       parts.push(
         "Peer Snapshots Already Built in This Run (reuse directly via `sandbox_prepare(baseImage=\"<snapshot>\")` with omitted `setupScript`, or layer on top):",
@@ -1136,9 +1815,9 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     network: string;
     image: string;
     repoReal: string;
-    claimDir: string;
-    safeClaim: string;
-    claimMountMode: "rw" | "ro";
+    claimDir?: string;
+    safeClaim?: string;
+    claimMountMode?: "rw" | "ro";
     workMountArgs: string[];
     envNotesDir?: string;
     compactDir?: { hostPath: string; containerPath: string };
@@ -1168,9 +1847,13 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       "TMPDIR=/tmp",
       "-v",
       `${params.repoReal}:/repo:ro`,
-      "-v",
-      `${params.claimDir}:/audit/verified/${params.safeClaim}:${params.claimMountMode}`,
     ];
+    if (params.claimDir && params.safeClaim) {
+      args.push(
+        "-v",
+        `${params.claimDir}:/audit/verified/${params.safeClaim}:${params.claimMountMode ?? "ro"}`,
+      );
+    }
     if (params.envNotesDir) {
       args.push("-v", `${params.envNotesDir}:/audit/verified/_env:ro`);
     }
@@ -1358,8 +2041,10 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     ]);
 
     const snap = this.preparedByClaim.get(safeClaim);
-    const image = input.image ?? snap?.snapshotImage ?? this.opts.defaultImage;
-    const useInternal = input.useInternalNetwork ?? snap?.useInternalNetwork ?? false;
+    const defaultReadyRuntime = this.resolveReadyRuntime();
+    const image = input.image ?? snap?.snapshotImage ?? defaultReadyRuntime?.image ?? this.opts.defaultImage;
+    const useInternal =
+      input.useInternalNetwork ?? snap?.useInternalNetwork ?? defaultReadyRuntime?.useInternalNetwork ?? false;
     const network = useInternal ? await this.ensureInternalNetwork() : "none";
 
     let compactDir: { hostPath: string; containerPath: string } | undefined;
@@ -1472,6 +2157,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     pocRelPath: string;
     command: string;
     image?: string;
+    runtimeProfile?: string;
     useInternalNetwork?: boolean;
     timeoutSec?: number;
     mode?: "self_check" | "final_gate";
@@ -1535,14 +2221,29 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
 
       const snap = this.preparedByClaim.get(safeClaim);
       const inherited = !isSelfCheck ? this.lastSelfCheckConfigByClaim.get(safeClaim) : undefined;
-      const image = input.image ?? snap?.snapshotImage ?? this.opts.defaultImage;
+      const requestedProfile = input.runtimeProfile ?? inherited?.runtimeProfile;
+      const requestedRuntime = requestedProfile ? this.resolveReadyRuntime(requestedProfile) : undefined;
+      const fallbackReadyRuntime = this.resolveReadyRuntime();
+      const image =
+        input.image ??
+        requestedRuntime?.image ??
+        snap?.snapshotImage ??
+        fallbackReadyRuntime?.image ??
+        this.opts.defaultImage;
       const useInternal =
-        input.useInternalNetwork ?? inherited?.useInternalNetwork ?? snap?.useInternalNetwork ?? false;
+        input.useInternalNetwork ??
+        inherited?.useInternalNetwork ??
+        requestedRuntime?.useInternalNetwork ??
+        snap?.useInternalNetwork ??
+        fallbackReadyRuntime?.useInternalNetwork ??
+        false;
       const effectiveTimeoutSec = input.timeoutSec ?? inherited?.timeoutSec ?? 300;
       const network = useInternal ? await this.ensureInternalNetwork() : "none";
 
       containerName = `flint-replay-${sanitizeDockerTag(this.opts.runId)}-${crypto.randomBytes(3).toString("hex")}`;
 
+      const envNotesDir = this.getEnvNotesDir();
+      await fs.mkdir(envNotesDir, { recursive: true });
       const { uid, gid } = this.getHostUidGid();
       const createArgs = this.buildOfflineContainerCreateArgs({
         containerName,
@@ -1554,6 +2255,8 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         claimMountMode: "ro",
         // V1.9 FIX: Explicit `exec` so compiled binaries inside `/work` run identically in dev & replay!
         workMountArgs: ["--tmpfs", `/work:rw,exec,uid=${uid},gid=${gid},mode=1777,size=2g`],
+        // Mount `/audit/verified/_env:ro` so PoCs can invoke Provisioner's immutable `boot.sh` in clean-room replay!
+        envNotesDir,
         cmdArgs: preferBashShellArgs(cmd),
       });
 
@@ -1609,6 +2312,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       if (isSelfCheck) {
         if (resolvedExit === 0) {
           this.lastSelfCheckConfigByClaim.set(safeClaim, {
+            runtimeProfile: requestedProfile,
             useInternalNetwork: useInternal,
             timeoutSec: effectiveTimeoutSec,
           });
@@ -1834,8 +2538,10 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     const imagesToRemove = new Set<string>(this.createdImages);
     if (!this.opts.scopeToOwnResources) {
       const runSnapPattern = `flint-snap-${sanitizeDockerTag(this.opts.runId)}:*`;
+      const runEnvPattern = `flint-env-${sanitizeDockerTag(this.opts.runId)}:*`;
       for (const filterArgs of [
         ["images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", `reference=${runSnapPattern}`],
+        ["images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", `reference=${runEnvPattern}`],
         ["images", "-q", "--filter", `label=flint.run_id=${this.opts.runId}`],
       ]) {
         try {

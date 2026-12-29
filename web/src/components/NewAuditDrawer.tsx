@@ -13,7 +13,7 @@ import {
   cx,
 } from "./ui/primitives";
 import { api } from "../lib/api";
-import { ROLE_LABELS, ROLE_ORDER } from "../lib/derive";
+import { ROLE_LABELS, ROLE_ORDER, resolveWebRoleConfig } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { inferModelFamily } from "../lib/family";
 import { formatRelative, formatUsd, shortId } from "../lib/format";
@@ -344,7 +344,7 @@ export function NewAuditDrawer() {
       for (const role of ROLE_ORDER) {
         const override = roleOverrides[role];
         if (!override || (!override.provider && !override.model && !override.thinkingLevel)) continue;
-        const baseModel = config?.config.roles[role].model;
+        const baseModel = resolveWebRoleConfig(config?.config.roles, role)?.model;
         const profile = override.provider ? findProfile(override.provider) : null;
         const resolvedProvider = profile ? profile.id : (override.provider || (baseModel?.provider ?? ""));
         const resolvedModel = profile
@@ -671,7 +671,7 @@ export function NewAuditDrawer() {
               <div className="mt-3 space-y-3">
                 {ROLE_ORDER.map((role) => {
                   const override = roleOverrides[role] ?? { provider: "", model: "" };
-                  const baseModel = config?.config.roles[role].model;
+                  const baseModel = resolveWebRoleConfig(config?.config.roles, role)?.model;
                   const selectedProfile = override.provider ? findProfile(override.provider) : null;
                   const effectiveProfile = selectedProfile ?? findProfile(baseModel?.provider);
                   const effectiveProviderKey = override.provider || baseModel?.provider;

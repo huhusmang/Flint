@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  Box,
   Compass,
   FlaskConical,
   MessageSquare,
@@ -45,6 +46,7 @@ const ROLE_ICON: Record<RoleName, LucideIcon> = {
   lead: Compass,
   investigator: Search,
   adversary: Scale,
+  provisioner: Box,
   verifier: FlaskConical,
 };
 

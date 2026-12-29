@@ -2,6 +2,7 @@ import type {
   AdversaryResult,
   AgentTaskRecord,
   AskEntry,
+  AttackerClass,
   AuditConfig,
   ClaimRecord,
   DeliveryBehavior,
@@ -14,6 +15,7 @@ import type {
   ReplayCheckResult,
   ResumeScanResult,
   RoleName,
+  RuntimeProfileRecord,
   SandboxPrepareResult,
   Severity,
   TelemetrySnapshot,
@@ -59,6 +61,9 @@ export interface IBlackboardStore {
     authorModelFamily?: string;
     title: string;
     severity: Severity;
+    attackerClass?: AttackerClass;
+    defaultConfig?: boolean;
+    configPrecondition?: string;
     content: string;
     anchors?: string[];
     resubmitOfClaimId?: string;
@@ -108,6 +113,47 @@ export interface VerifierSandboxRuntime {
     signal?: AbortSignal;
     onOutput?: (chunk: string) => void;
   }): Promise<SandboxPrepareResult>;
+  buildRuntimeImage?(input: {
+    profile: string;
+    dockerfilePath?: string;
+    buildContextSubdir?: string;
+    buildTarget?: string;
+    buildArgs?: Record<string, string>;
+    baseImage?: string;
+    setupScript?: string;
+    useInternalNetwork?: boolean;
+    agentId?: string;
+    signal?: AbortSignal;
+    onOutput?: (chunk: string) => void;
+  }): Promise<RuntimeProfileRecord>;
+  verifyRuntimeBoot?(input: {
+    profile: string;
+    bootScriptRelPath: string;
+    healthcheckCmd: string;
+    serviceUrl?: string;
+    readinessTimeoutSec?: number;
+    useInternalNetwork?: boolean;
+    summary?: string;
+    agentId?: string;
+    signal?: AbortSignal;
+    onOutput?: (chunk: string) => void;
+  }): Promise<{
+    passed: boolean;
+    runtime: RuntimeProfileRecord;
+    stdout: string;
+    stderr: string;
+    bootLogPath: string;
+    durationMs: number;
+  }>;
+  recordUnbuildableRuntime?(input: {
+    profile: string;
+    summary: string;
+    missingDependencies?: string[];
+    agentId?: string;
+  }): Promise<RuntimeProfileRecord>;
+  getRuntimeProfile?(profile?: string): RuntimeProfileRecord | undefined;
+  listRuntimeProfiles?(): RuntimeProfileRecord[];
+  formatRuntimeProfilesIndex?(): string;
   getPreparedSnapshot(claimId?: string): SandboxPrepareResult | undefined;
   listRunSnapshots?(): SandboxPrepareResult[];
   formatPeerEnvIndex?(): Promise<string>;
@@ -116,6 +162,7 @@ export interface VerifierSandboxRuntime {
     pocRelPath: string;
     command: string;
     image?: string;
+    runtimeProfile?: string;
     useInternalNetwork?: boolean;
     timeoutSec?: number;
     mode?: "self_check" | "final_gate";

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { Compass, FlaskConical, Maximize2, Minus, Plus, Scale, Search, type LucideIcon } from "lucide-react";
+import { Box, Compass, FlaskConical, Maximize2, Minus, Plus, Scale, Search, type LucideIcon } from "lucide-react";
 import { LiveDot, Pill, SeverityDot, cx, type Tone } from "../../components/ui/primitives";
 import {
   ADVERSARY_VERDICT_LABELS,
@@ -35,13 +35,14 @@ const HEADER_H = 30;
 const MIN_ZOOM = 0.35;
 const MAX_ZOOM = 2;
 
-type ColumnId = "lead" | "investigator" | "claim" | "adversary" | "verifier";
+type ColumnId = "lead" | "investigator" | "claim" | "adversary" | "provisioner" | "verifier";
 
 const COLUMNS: Array<{ id: ColumnId; label: string }> = [
   { id: "lead", label: ROLE_LABELS.lead },
   { id: "investigator", label: ROLE_LABELS.investigator },
   { id: "claim", label: "候选漏洞" },
   { id: "adversary", label: ROLE_LABELS.adversary },
+  { id: "provisioner", label: ROLE_LABELS.provisioner },
   { id: "verifier", label: ROLE_LABELS.verifier },
 ];
 
@@ -49,6 +50,7 @@ const ROLE_ICON: Record<RoleName, LucideIcon> = {
   lead: Compass,
   investigator: Search,
   adversary: Scale,
+  provisioner: Box,
   verifier: FlaskConical,
 };
 
@@ -136,6 +138,7 @@ function buildGraph(detail: RunDetail, hideCancelled: boolean): MapGraph {
   };
 
   const adversaries = children.filter((agent) => agent.role === "adversary").sort(byClaim);
+  const provisioners = children.filter((agent) => agent.role === "provisioner").sort(byCreated);
   const verifiers = children.filter((agent) => agent.role === "verifier").sort(byClaim);
 
   const grouped: Record<ColumnId, Array<{ agent?: AgentTaskRecord; claim?: ClaimRecord }>> = {
@@ -143,6 +146,7 @@ function buildGraph(detail: RunDetail, hideCancelled: boolean): MapGraph {
     investigator: investigators.map((agent) => ({ agent })),
     claim: claims.map((claim) => ({ claim })),
     adversary: adversaries.map((agent) => ({ agent })),
+    provisioner: provisioners.map((agent) => ({ agent })),
     verifier: verifiers.map((agent) => ({ agent })),
   };
 
@@ -181,6 +185,7 @@ function buildGraph(detail: RunDetail, hideCancelled: boolean): MapGraph {
 
   const leadId = agentNodeId(lead);
   for (const agent of investigators) link(leadId, agentNodeId(agent));
+  for (const agent of provisioners) link(leadId, agentNodeId(agent));
   for (const claim of claims) {
     link(
       investigatorRank.has(claim.authorId) ? `agent:${claim.authorId}` : leadId,
