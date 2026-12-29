@@ -431,6 +431,7 @@ export class BlackboardStore implements IBlackboardStore {
       if (byRelPath.has(relPath)) continue;
 
       const filePath = this.file(relPath);
+      if (!fs.statSync(filePath).isFile()) continue;
       const { meta, content } = parseStored<FactRecord>(this.read(relPath));
       const match = FACT_NAME_RE.exec(name);
       const parsed = parseFactMarkdown(content, name);
@@ -547,6 +548,10 @@ export class BlackboardStore implements IBlackboardStore {
    */
   async indexExternalFactWrite(relPath: string, authorId: string): Promise<FactRecord> {
     const normalizedRel = relPath.replace(/\\/g, "/");
+    const base = path.basename(normalizedRel);
+    if (!/^facts\/[^/]+\.md$/i.test(normalizedRel) || base.startsWith(".")) {
+      throw new Error(`Blackboard invariant: fact path must be a top-level Markdown file under facts/ (${relPath}).`);
+    }
     const existing = this.loadFactsIndex();
     const already = existing.find((f) => f.relPath === normalizedRel);
     if (already) {
@@ -565,7 +570,6 @@ export class BlackboardStore implements IBlackboardStore {
     const filePath = this.file(normalizedRel);
     const raw = fs.readFileSync(filePath, "utf8");
     const { meta, content } = parseStored<FactRecord>(raw);
-    const base = path.basename(normalizedRel);
     const match = FACT_NAME_RE.exec(base);
     const usedIds = new Set(existing.map((f) => f.id));
     const candidateId = meta?.id ?? match?.[1];
@@ -807,7 +811,9 @@ export class BlackboardStore implements IBlackboardStore {
     let changed = false;
     for (const name of fs.readdirSync(dir).sort()) {
       if (!name.endsWith(".md") || name.startsWith(".")) continue;
-      const result = this.applyExternalClaimFile(claims, `claims/${name}`, {
+      const relPath = `claims/${name}`;
+      if (!fs.statSync(this.file(relPath)).isFile()) continue;
+      const result = this.applyExternalClaimFile(claims, relPath, {
         authorId: "unknown",
         strict: false,
       });
@@ -881,6 +887,11 @@ export class BlackboardStore implements IBlackboardStore {
     authorId: string,
     authorModelFamily?: string,
   ): Promise<ClaimRecord> {
+    const normalizedRel = relPath.replace(/\\/g, "/");
+    const base = path.basename(normalizedRel);
+    if (!/^claims\/[^/]+\.md$/i.test(normalizedRel) || base.startsWith(".")) {
+      throw new Error(`Blackboard invariant: claim path must be a top-level Markdown file under claims/ (${relPath}).`);
+    }
     const claims = this.loadIndex();
     const { claim, changed, emitSubmitted } = this.applyExternalClaimFile(claims, relPath, {
       authorId,

@@ -297,6 +297,7 @@ export class FlintRunner implements IFlintRunner {
           skills: isProbe ? [] : roleSkills[role],
           enableDynamicVerification: config.enableDynamicVerification,
           freshRound: config.freshRound,
+          extraRoMountPaths: config.extraRoMounts?.map((m) => m.containerPath),
         });
       },
       getSkillsForRole: (role) => roleSkills[role],

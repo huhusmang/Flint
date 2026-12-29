@@ -2860,40 +2860,37 @@ export class AuditOrchestrator implements IAuditOrchestrator {
     const advModel = this.deps.config.roles.adversary.model;
     const advFamily = inferModelFamily(advModel);
 
-    // Load any attack surface map fact body on demand (full content, no arbitrary truncation)
-    const mapFacts = input.activeFacts.filter((f) =>
-      /attack.?surface|surface.?map|architecture.?map/i.test(`${f.slug} ${f.title}`),
-    );
-    const mapBodies: string[] = [];
-    for (const mf of mapFacts) {
+    // Load ALL active facts in full (lossless observation — no title-only blindness or arbitrary truncation)
+    const factBodies: string[] = [];
+    for (const f of input.activeFacts) {
       try {
-        const read = await this.deps.blackboard.readSafeFile(mf.relPath);
+        const read = await this.deps.blackboard.readSafeFile(f.relPath);
         if (read.content.trim()) {
-          mapBodies.push(`#### ${mf.id} (${mf.relPath})\n${read.content.trim()}`);
+          factBodies.push(`#### ${f.id} (${f.relPath}) — ${f.title}\n${read.content.trim()}`);
+        } else {
+          factBodies.push(`#### ${f.id} (${f.relPath}) — ${f.title}\n(empty)`);
         }
       } catch {
-        // fallback to title-only index
+        factBodies.push(`#### ${f.id} (${f.relPath}) — ${f.title}`);
       }
     }
 
     const systemPrompt = [
       "You are a **Flint Fresh-Eyes Coverage Reviewer** performing a single, zero-tool, advisory blindspot check before an audit concludes.",
       "You have ZERO shared history with the Lead and NO access to investigator notes.",
-      "Review ONLY the objective snapshot below (attack surface map, active facts, completed investigators, claims, and honest directory coverage) and identify material security gaps if any exist:",
-      "1. High-value attack surfaces from the Attack Surface Map or unread directories that have not been meaningfully audited (ignore pure docs/tests/assets noise).",
-      "2. Sibling modules sharing the same pattern as an already-discovered vulnerability (e.g. other adapters, routes, or handlers).",
-      "3. Already-discovered low/medium primitives or facts that could be chained across modules into higher-impact vulnerabilities.",
-      "4. High-risk surfaces that yielded 0 claims and merit 1 `challengeMode: true` blindspot challenger.",
-      "Be concise, concrete, and honest. If coverage is already thorough and remaining unread directories are non-security noise, reply starting with `NO_MATERIAL_GAPS` and a 1-sentence reason.",
+      "Review ONLY the objective snapshot below (full active facts including the attack surface map, completed investigators, claims, and honest directory coverage) and identify material security gaps if any exist:",
+      "1. High-value attack surfaces, **project-level security invariants**, or **sensitive sink families** from the Attack Surface Map / unread directories that were not meaningfully checked (including core persistence/storage/business-logic sinks that fell between generic bug-class silos; ignore pure docs/tests/assets noise).",
+      "2. **Dismissed, glossed-over, or single-aspect-checked sinks inside `facts/`**: inspect the actual fact bodies for independent write/mutation/auth/path call sites that were documented and then statically dismissed (e.g. guessing a race window is too narrow without dynamic testing, collapsing distinct unpatched call sites behind one 'representative' claim, or assuming a helper/repository is safe from its name/prose without verifying its concrete scope binding or active deployment config).",
+      "3. Sibling modules or alternate call sites (including middleware and background loops) sharing the same pattern or mutating the same security-sensitive table/resource as an already-discovered vulnerability.",
+      "4. Already-discovered low/medium primitives or facts that could be chained across modules into higher-impact vulnerabilities.",
+      "5. High-risk surfaces or invariants that yielded 0 claims and merit 1 `challengeMode: true` blindspot challenger.",
+      "Be concise, concrete, and honest. If coverage and invariant checks are already thorough and remaining unread directories are non-security noise, reply starting with `NO_MATERIAL_GAPS` and a 1-sentence reason.",
     ].join("\n");
 
     const promptLines = [
       "## Objective Audit Snapshot (Zero-History Review)",
-      ...(mapBodies.length > 0 ? ["### Attack Surface Map", ...mapBodies, ""] : []),
-      `### Active Facts (${input.activeFacts.length})`,
-      ...(input.activeFacts.length > 0
-        ? input.activeFacts.map((f) => `- ${f.id} (${f.relPath}): ${f.title}`)
-        : ["- (none)"]),
+      `### Active Facts — Full Content (${input.activeFacts.length})`,
+      ...(factBodies.length > 0 ? factBodies : ["- (none)"]),
       "",
       `### Completed Investigators (${input.investigators.length})`,
       ...(input.investigators.length > 0

@@ -445,8 +445,14 @@ export async function createFlintOperations(
       if (!opts.allowFactWrite) {
         throw new Error(`Access denied: role "${opts.role}" cannot write to /audit/facts/.`);
       }
-      if (path.basename(canonical) === ".index.json") {
-        throw new Error("Blackboard invariant: cannot write directly to facts/.index.json.");
+      const base = path.basename(canonical);
+      if (base === ".index.json" || base.startsWith(".")) {
+        throw new Error("Blackboard invariant: cannot write directly to hidden or engine index files under /audit/facts/.");
+      }
+      if (path.dirname(canonical) !== factsReal || !base.endsWith(".md")) {
+        throw new Error(
+          `Blackboard invariant: /audit/facts/ accepts only top-level Markdown files (*.md), rejected "${path.relative(factsReal, canonical)}".`,
+        );
       }
       if (isEdit) {
         throw new Error("Blackboard invariant: /audit/facts/ is append-only; write a new fact file instead of editing.");
@@ -454,7 +460,7 @@ export async function createFlintOperations(
       try {
         await fs.access(canonical);
         throw new Error(
-          `Blackboard invariant: /audit/facts/ is append-only and "${path.basename(canonical)}" already exists.`,
+          `Blackboard invariant: /audit/facts/ is append-only and "${base}" already exists.`,
         );
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Blackboard invariant:")) throw err;
@@ -466,8 +472,14 @@ export async function createFlintOperations(
       if (!opts.allowClaimWrite) {
         throw new Error(`Access denied: role "${opts.role}" cannot write to /audit/claims/.`);
       }
-      if (path.basename(canonical) === ".index.json") {
-        throw new Error("Blackboard invariant: cannot write directly to claims/.index.json.");
+      const base = path.basename(canonical);
+      if (base === ".index.json" || base.startsWith(".")) {
+        throw new Error("Blackboard invariant: cannot write directly to hidden or engine index files under /audit/claims/.");
+      }
+      if (path.dirname(canonical) !== claimsReal || !base.endsWith(".md")) {
+        throw new Error(
+          `Blackboard invariant: /audit/claims/ accepts only top-level Markdown claim files (*.md), rejected "${path.relative(claimsReal, canonical)}". Investigators submit Markdown claims only and must not write PoC/repro scripts into /audit/claims/ (Verifier writes PoC scripts under /audit/verified/<CLAIM_ID>/).`,
+        );
       }
       if (isEdit) {
         throw new Error("Blackboard invariant: /audit/claims/ is immutable once written.");
@@ -475,12 +487,11 @@ export async function createFlintOperations(
       try {
         await fs.access(canonical);
         throw new Error(
-          `Blackboard invariant: /audit/claims/ is immutable and "${path.basename(canonical)}" already exists.`,
+          `Blackboard invariant: /audit/claims/ is immutable and "${base}" already exists.`,
         );
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Blackboard invariant:")) throw err;
       }
-      const base = path.basename(canonical);
       const verMatch = base.match(/\.v(\d+)\.md$/i);
       if (verMatch && Number(verMatch[1]) > 2) {
         throw new Error(`Blackboard invariant: claim resubmission capped at v2 (${base}).`);
