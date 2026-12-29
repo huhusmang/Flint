@@ -868,4 +868,101 @@ describe("Flint V1.11 Threat Calibration, Honest Proof Tiering & Provisioner Imm
     },
     90_000,
   );
+
+  it.skipIf(!HAS_DOCKER)(
+    "6. Resume runtime hydration: reloads ready runtimes when image & boot.sh exist, skips deleted images, downgrades missing boot.sh, and preserves unbuildable records",
+    async () => {
+      const localImage = pickLocalBaseImageSync();
+      const envDir = path.join(auditDir, "verified", "_env");
+      await fs.mkdir(path.join(envDir, "default"), { recursive: true });
+      await fs.writeFile(path.join(envDir, "default", "boot.sh"), "#!/bin/sh\nexit 0\n", "utf8");
+
+      const now = new Date().toISOString();
+      await fs.writeFile(
+        path.join(envDir, "_runtimes.json"),
+        JSON.stringify(
+          [
+            {
+              profile: "default",
+              status: "ready",
+              image: localImage,
+              buildKind: "stock",
+              bootScriptRelPath: "verified/_env/default/boot.sh",
+              healthcheckCmd: "true",
+              serviceUrl: "http://127.0.0.1:9876",
+              useInternalNetwork: false,
+              bootVerifiedOffline: true,
+              createdAt: now,
+              updatedAt: now,
+            },
+            {
+              profile: "stale",
+              status: "ready",
+              image: "flint-env-nonexistent:deadbeef",
+              buildKind: "dockerfile",
+              bootScriptRelPath: "verified/_env/default/boot.sh",
+              useInternalNetwork: false,
+              bootVerifiedOffline: true,
+              createdAt: now,
+              updatedAt: now,
+            },
+            {
+              profile: "missing-boot",
+              status: "ready",
+              image: localImage,
+              buildKind: "stock",
+              bootScriptRelPath: "verified/_env/missing-boot/boot.sh",
+              useInternalNetwork: false,
+              bootVerifiedOffline: true,
+              createdAt: now,
+              updatedAt: now,
+            },
+            {
+              profile: "blocked",
+              status: "unbuildable",
+              image: "",
+              buildKind: "script",
+              useInternalNetwork: false,
+              bootVerifiedOffline: false,
+              summary: "Requires proprietary external cloud service",
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      const runtime = new DockerVerifierRuntime({
+        runId: `v111-hydrate-${Date.now()}`,
+        repoPath: repoDir,
+        auditDir,
+        defaultImage: localImage,
+        scopeToOwnResources: true,
+      });
+
+      const hydrated = await runtime.hydrateRuntimesFromDisk();
+      expect(hydrated.map((r) => r.profile).sort()).toEqual(["blocked", "default", "missing-boot"]);
+
+      const def = runtime.getRuntimeProfile("default");
+      expect(def?.status).toBe("ready");
+      expect(def?.bootVerifiedOffline).toBe(true);
+      expect(def?.image).toBe(localImage);
+
+      expect(runtime.getRuntimeProfile("stale")).toBeUndefined();
+
+      const missingBoot = runtime.getRuntimeProfile("missing-boot");
+      expect(missingBoot?.status).toBe("building");
+      expect(missingBoot?.bootVerifiedOffline).toBe(false);
+
+      const blocked = runtime.getRuntimeProfile("blocked");
+      expect(blocked?.status).toBe("unbuildable");
+
+      const index = runtime.formatRuntimeProfilesIndex();
+      expect(index).toContain("**default** [READY]");
+      expect(index).not.toContain("flint-env-nonexistent");
+    },
+  );
 });

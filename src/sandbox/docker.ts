@@ -388,6 +388,109 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     return [...this.runtimeProfiles.values()];
   }
 
+  /**
+   * Rehydrates previously built & verified runtime profiles from `verified/_env/_runtimes.json`
+   * on `flint resume` (only keeping profiles whose Docker image still exists on host).
+   */
+  async hydrateRuntimesFromDisk(): Promise<RuntimeProfileRecord[]> {
+    const ledgerPath = path.join(this.getEnvNotesDir(), "_runtimes.json");
+    let raw: string;
+    try {
+      raw = await fs.readFile(ledgerPath, "utf8");
+    } catch {
+      return [];
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(parsed)) return [];
+
+    const hydrated: RuntimeProfileRecord[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Partial<RuntimeProfileRecord>;
+      if (typeof rec.profile !== "string" || !rec.profile.trim()) continue;
+      const safeProfile = sanitizePathSegment(rec.profile);
+
+      if (rec.status === "unbuildable") {
+        const clean: RuntimeProfileRecord = {
+          profile: safeProfile,
+          status: "unbuildable",
+          image: typeof rec.image === "string" ? rec.image : "",
+          buildKind: rec.buildKind === "dockerfile" || rec.buildKind === "stock" ? rec.buildKind : "script",
+          useInternalNetwork: Boolean(rec.useInternalNetwork),
+          bootVerifiedOffline: false,
+          summary: typeof rec.summary === "string" ? rec.summary : undefined,
+          missingDependencies: Array.isArray(rec.missingDependencies) ? rec.missingDependencies : undefined,
+          agentId: typeof rec.agentId === "string" ? rec.agentId : undefined,
+          createdAt: typeof rec.createdAt === "string" ? rec.createdAt : new Date().toISOString(),
+          updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : new Date().toISOString(),
+        };
+        this.runtimeProfiles.set(safeProfile, clean);
+        hydrated.push(clean);
+        continue;
+      }
+
+      if (typeof rec.image !== "string" || !rec.image.trim()) continue;
+      const imageExists = await execFileAsync("docker", ["image", "inspect", "--format", "{{.Id}}", rec.image], {
+        timeout: 10_000,
+      })
+        .then(() => true)
+        .catch(() => false);
+      if (!imageExists) continue;
+
+      let bootExists = false;
+      if (typeof rec.bootScriptRelPath === "string" && rec.bootScriptRelPath.trim()) {
+        bootExists = await fs
+          .access(path.resolve(this.opts.auditDir, rec.bootScriptRelPath))
+          .then(() => true)
+          .catch(() => false);
+      }
+
+      const isReady = rec.status === "ready" && Boolean(rec.bootVerifiedOffline) && bootExists;
+      const clean: RuntimeProfileRecord = {
+        profile: safeProfile,
+        status: isReady ? "ready" : "building",
+        image: rec.image,
+        buildKind: rec.buildKind === "dockerfile" || rec.buildKind === "stock" ? rec.buildKind : "script",
+        dockerfilePath: typeof rec.dockerfilePath === "string" ? rec.dockerfilePath : undefined,
+        bootScriptRelPath: bootExists ? rec.bootScriptRelPath : undefined,
+        healthcheckCmd: typeof rec.healthcheckCmd === "string" ? rec.healthcheckCmd : undefined,
+        serviceUrl: typeof rec.serviceUrl === "string" ? rec.serviceUrl : undefined,
+        useInternalNetwork: Boolean(rec.useInternalNetwork),
+        bootVerifiedOffline: isReady,
+        bootDurationMs: typeof rec.bootDurationMs === "number" ? rec.bootDurationMs : undefined,
+        sizeLabel: typeof rec.sizeLabel === "string" ? rec.sizeLabel : undefined,
+        buildLogPath: typeof rec.buildLogPath === "string" ? rec.buildLogPath : undefined,
+        bootLogPath: typeof rec.bootLogPath === "string" ? rec.bootLogPath : undefined,
+        summary: typeof rec.summary === "string" ? rec.summary : undefined,
+        agentId: typeof rec.agentId === "string" ? rec.agentId : undefined,
+        createdAt: typeof rec.createdAt === "string" ? rec.createdAt : new Date().toISOString(),
+        updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : new Date().toISOString(),
+      };
+      this.runtimeProfiles.set(safeProfile, clean);
+      if (rec.image.startsWith("flint-snap-") || rec.image.startsWith("flint-env-")) {
+        this.createdImages.add(rec.image);
+        this.runSnapshots.set(rec.image, {
+          snapshotImage: rec.image,
+          baseImage: rec.dockerfilePath ? `dockerfile:${rec.dockerfilePath}` : rec.image,
+          useInternalNetwork: clean.useInternalNetwork,
+          logPath: clean.buildLogPath ?? "",
+          cached: true,
+          claimId: `_env:${safeProfile}`,
+          sizeLabel: clean.sizeLabel,
+          createdAt: clean.createdAt,
+        });
+      }
+      hydrated.push(clean);
+    }
+
+    return hydrated;
+  }
+
   private resolveReadyRuntime(profile?: string): RuntimeProfileRecord | undefined {
     if (profile && profile.trim()) {
       const rec = this.runtimeProfiles.get(sanitizePathSegment(profile.trim()));

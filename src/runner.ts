@@ -204,6 +204,21 @@ export class FlintRunner implements IFlintRunner {
         })
       : undefined;
 
+    if (dockerRuntime && opts.isResume) {
+      await dockerRuntime.hydrateRuntimesFromDisk().catch(() => {});
+    }
+
+    let effectiveResumeBrief = opts.resumeBrief;
+    const hydratedRuntimes = dockerRuntime?.formatRuntimeProfilesIndex().trim();
+    if (opts.isResume && hydratedRuntimes) {
+      effectiveResumeBrief = [
+        effectiveResumeBrief?.trim(),
+        `## Provisioned Real-Service Runtimes Already Verified On Disk (Do NOT Rebuild)\n${hydratedRuntimes}`,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+    }
+
     const sessionFactory =
       this.customSessionFactory ??
       createPiAgentSessionFactory({
@@ -227,7 +242,7 @@ export class FlintRunner implements IFlintRunner {
       sessionFactory,
       sandboxRuntime: dockerRuntime,
       isResume: opts.isResume,
-      resumeBrief: opts.resumeBrief,
+      resumeBrief: effectiveResumeBrief,
       cumulativeTelemetry: opts.cumulativeTelemetry,
       promptRepoPath,
       buildSystemPrompt: ({ role, agentId, claimId, isProbe, isChallenger }) => {
