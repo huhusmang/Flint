@@ -480,7 +480,7 @@ export function ImportProjectDrawer({
                   <p className="truncate font-mono text-[12.5px] text-ink">{folderSelection.rootName}</p>
                   <p className="mt-0.5 font-mono text-[11.5px] tabular-nums text-faint">
                     {folderSelection.entries.length} 个源码文件 · {formatBytes(folderSelection.totalBytes)}
-                    {folderSelection.skippedCount > 0 ? ` · 已跳过 ${folderSelection.skippedCount} 项依赖/构建文件` : ""}
+                    {folderSelection.skippedCount > 0 ? ` · 已跳过 ${folderSelection.skippedCount} 项系统/版本控制元数据` : ""}
                   </p>
                 </div>
                 <Button
@@ -520,7 +520,7 @@ export function ImportProjectDrawer({
                 <FolderUp className="size-5 text-faint" />
                 <p className="mt-2.5 text-[13px] font-medium text-ink">拖入或点击选择本地源码文件夹</p>
                 <p className="mt-1 text-[11.5px] text-faint">
-                  自动忽略 node_modules、.git、dist、.venv 等构建与依赖目录
+                  仅自动忽略 .git 与系统隐藏元数据文件（.DS_Store / Thumbs.db），完整保留目录内容
                 </p>
               </div>
             )}

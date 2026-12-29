@@ -81,6 +81,11 @@ export interface SkillInfo {
   entryFile: string;
 }
 
+export interface ExternalReadOnlyMount {
+  hostPath: string;
+  containerPath: string;
+}
+
 export interface AuditConfig {
   runId: string;
   repoPath: string;
@@ -98,6 +103,13 @@ export interface AuditConfig {
   unsafeHostBash: boolean;
   staticSandboxMode: "auto" | "bwrap" | "docker";
   dockerPrepareNetwork: string;
+  verifyImage?: string;
+  verifyNetwork?: string;
+  verifyEnv?: Record<string, string>;
+  verifyEnvFile?: string;
+  extraRoMounts?: ExternalReadOnlyMount[];
+  verifySeccompUnconfined?: boolean;
+  verifyMemory?: string;
 }
 
 export interface FactRecord {
@@ -142,7 +154,7 @@ export interface RuntimeProfileRecord {
   profile: string;
   status: "building" | "ready" | "unbuildable";
   image: string;
-  buildKind: "dockerfile" | "script" | "stock";
+  buildKind: "dockerfile" | "script" | "stock" | "external";
   dockerfilePath?: string;
   bootScriptRelPath?: string;
   healthcheckCmd?: string;

@@ -23,6 +23,7 @@ export interface FlintOperationsOptions {
   auditDir: string;
   skillDirs: string[];
   skillMounts?: Array<{ slug: string; hostDir: string }>;
+  extraRoMounts?: Array<{ hostReal: string; containerPath: string }>;
   hideNotesDir: boolean;
   allowedNoteAgentId?: string;
   targetClaimId?: string;
@@ -168,6 +169,20 @@ export async function createFlintOperations(
     }
   }
 
+  const extraRoEntries: Array<{ realPath: string; containerPath: string }> = [];
+  for (const em of opts.extraRoMounts ?? []) {
+    try {
+      const real = await fs.realpath(em.hostReal);
+      const normContainer = path.posix.normalize(em.containerPath);
+      if (normContainer.startsWith("/env/")) {
+        extraRoEntries.push({ realPath: real, containerPath: normContainer });
+      }
+    } catch {
+      // ignore missing optional mount
+    }
+  }
+  extraRoEntries.sort((a, b) => b.containerPath.length - a.containerPath.length);
+
   // Longest-prefix-first reverse mapping so host absolute paths NEVER leak into tool outputs or errors.
   const displayReplacements: Array<[string, string]> = [];
   const addDisplayMap = (hostPrefix: string | undefined, virtualPrefix: string) => {
@@ -184,6 +199,9 @@ export async function createFlintOperations(
   addDisplayMap(path.resolve(opts.repoPath), "/repo");
   for (const entry of skillDisplayEntries) {
     addDisplayMap(entry.realDir, entry.virtualDir);
+  }
+  for (const entry of extraRoEntries) {
+    addDisplayMap(entry.realPath, entry.containerPath);
   }
   if (!isWithin(hostCwdReal, repoReal) && !isWithin(hostCwdReal, auditReal)) {
     addDisplayMap(hostCwdReal, "<host-cwd>");
@@ -221,6 +239,17 @@ export async function createFlintOperations(
       const targetDir = skillMountMap.get(slug);
       if (targetDir) {
         return sub ? path.join(targetDir, sub) : targetDir;
+      }
+    }
+    if (p.startsWith("/env/")) {
+      const norm = path.posix.normalize(p);
+      for (const entry of extraRoEntries) {
+        if (norm === entry.containerPath) {
+          return entry.realPath;
+        }
+        if (norm.startsWith(`${entry.containerPath}/`)) {
+          return path.join(entry.realPath, norm.slice(entry.containerPath.length + 1));
+        }
       }
     }
     // Relative paths MUST resolve inside the agent's virtual workspace root (repoReal for static
@@ -364,6 +393,7 @@ export async function createFlintOperations(
     const allowed =
       isWithin(real, repoReal) ||
       skillReals.some((sr) => isWithin(real, sr)) ||
+      extraRoEntries.some((er) => isWithin(real, er.realPath)) ||
       (verifierWorkReal ? isWithin(real, verifierWorkReal) : false);
 
     if (!allowed) {
@@ -392,6 +422,12 @@ export async function createFlintOperations(
     if (isWithin(canonical, repoReal)) {
       throw new Error(
         `Security boundary violation: target repository /repo is strictly read-only (${toVirtualDisplay(rawPath)}).`,
+      );
+    }
+
+    if (extraRoEntries.some((er) => isWithin(canonical, er.realPath))) {
+      throw new Error(
+        `Security boundary violation: external auxiliary mount is strictly read-only (${toVirtualDisplay(rawPath)}).`,
       );
     }
 

@@ -127,6 +127,11 @@ async function writeSecretsVault(vault: Record<string, string>, configPath?: str
   await fs.chmod(filePath, 0o600).catch(() => {});
 }
 
+export function listStoredSecretValues(configPath?: string): string[] {
+  const vault = readSecretsVaultSync(configPath);
+  return Object.values(vault).filter((v) => v.length >= 8);
+}
+
 export function maskApiKey(secret: string): string {
   const trimmed = secret.trim();
   if (trimmed.length <= 8) return "••••••••";
@@ -776,6 +781,16 @@ export function buildAuditConfig(
     unsafeHostBash: Boolean(req.unsafeHostBash),
     staticSandboxMode: saved.staticSandboxMode,
     dockerPrepareNetwork: "bridge",
+    verifyImage: req.verifyImage?.trim() || undefined,
+    verifyNetwork: req.verifyNetwork?.trim() || undefined,
+    verifyEnv: req.verifyEnv ? { ...req.verifyEnv } : undefined,
+    verifyEnvFile: req.verifyEnvFile ? path.resolve(req.verifyEnvFile) : undefined,
+    extraRoMounts: req.extraRoMounts?.map((m) => ({
+      hostPath: path.resolve(m.hostPath),
+      containerPath: m.containerPath,
+    })),
+    verifySeccompUnconfined: Boolean(req.verifySeccompUnconfined) || undefined,
+    verifyMemory: req.verifyMemory?.trim() || undefined,
   };
 }
 

@@ -24,6 +24,7 @@ export interface StaticSandboxPolicy {
   allowClaimWrite: boolean;
   allowVerifiedWrite: boolean;
   extraReadOnlyPaths?: string[];
+  extraRoMounts?: Array<{ hostReal: string; containerPath: string }>;
   skillMounts?: Array<{ slug: string; hostDir: string }>;
   preferredMode?: "auto" | "bwrap" | "docker";
   unsafeHostBash?: boolean;
@@ -215,6 +216,20 @@ export class StaticSandboxRunner {
         args.push("--ro-bind", realExtra, realExtra);
       } catch {
         // Ignore missing optional path
+      }
+    }
+
+    if (this.policy.extraRoMounts && this.policy.extraRoMounts.length > 0) {
+      args.push("--tmpfs", "/env");
+      for (const em of this.policy.extraRoMounts) {
+        const normTarget = path.posix.normalize(em.containerPath);
+        if (!normTarget.startsWith("/env/")) continue;
+        try {
+          const realMount = await fs.realpath(em.hostReal);
+          args.push("--ro-bind", realMount, normTarget);
+        } catch {
+          // Ignore missing optional mount
+        }
       }
     }
 
@@ -427,6 +442,19 @@ export class StaticSandboxRunner {
       "-v",
       `${path.join(auditReal, "facts")}:/audit/facts:ro`,
     ];
+
+    if (this.policy.extraRoMounts && this.policy.extraRoMounts.length > 0) {
+      for (const em of this.policy.extraRoMounts) {
+        const normTarget = path.posix.normalize(em.containerPath);
+        if (!normTarget.startsWith("/env/")) continue;
+        try {
+          const realMount = await fs.realpath(em.hostReal);
+          args.push("-v", `${realMount}:${normTarget}:ro`);
+        } catch {
+          // Ignore missing optional mount
+        }
+      }
+    }
 
     if (this.policy.skillMounts && this.policy.skillMounts.length > 0) {
       for (const sm of this.policy.skillMounts) {

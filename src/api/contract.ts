@@ -5,6 +5,7 @@ import type {
   ClaimRecord,
   DeliveryBehavior,
   DoctorReport,
+  ExternalReadOnlyMount,
   FactRecord,
   FlintEvent,
   LeadWorkState,
@@ -340,6 +341,13 @@ export interface StartRunRequest {
   roles?: Partial<Record<RoleName, Partial<RoleConfig>>>;
   freshRound?: boolean;
   unsafeHostBash?: boolean;
+  verifyImage?: string;
+  verifyNetwork?: string;
+  verifyEnv?: Record<string, string>;
+  verifyEnvFile?: string;
+  extraRoMounts?: ExternalReadOnlyMount[];
+  verifySeccompUnconfined?: boolean;
+  verifyMemory?: string;
 }
 
 export interface StartRunResponse {

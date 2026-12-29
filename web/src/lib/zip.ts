@@ -16,28 +16,8 @@ export interface FolderSelection {
   skippedCount: number;
 }
 
-const IGNORED_DIRS = new Set([
-  "node_modules",
-  ".git",
-  "dist",
-  "build",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  "target",
-  "vendor",
-  ".venv",
-  "venv",
-  "__pycache__",
-  ".pytest_cache",
-  ".mypy_cache",
-  ".cache",
-  ".idea",
-  ".vscode",
-  "coverage",
-  ".turbo",
-  ".parcel-cache",
-]);
+// Only skip VCS metadata and OS Finder/Explorer junk; never drop project source/dependency directories by name.
+const IGNORED_DIRS = new Set([".git"]);
 
 const IGNORED_FILES = new Set([".DS_Store", "Thumbs.db"]);
 

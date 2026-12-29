@@ -4,7 +4,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { ReplayCheckResult, RuntimeProfileRecord, SandboxPrepareResult } from "../types.js";
+import type {
+  ExternalReadOnlyMount,
+  ReplayCheckResult,
+  RuntimeProfileRecord,
+  SandboxPrepareResult,
+} from "../types.js";
 import type { VerifierSandboxRuntime } from "../core-interfaces.js";
 import { safeAtomicWriteAuditFile } from "../blackboard/events.js";
 import {
@@ -17,6 +22,11 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+export interface ResolvedExtraRoMount {
+  hostReal: string;
+  containerPath: string;
+}
+
 export interface DockerVerifierRuntimeOptions {
   runId: string;
   repoPath: string;
@@ -25,6 +35,16 @@ export interface DockerVerifierRuntimeOptions {
   prepareNetwork?: string;
   prepareMemory?: string;
   verifyMemory?: string;
+  /** Operator-provided prebuilt offline verification image (never removed by `cleanup()`). */
+  externalVerifyImage?: string;
+  /** Operator-provided isolated target network (`--internal` network name, `container:<id>`, or `"none"`). Never removed by `cleanup()`. */
+  externalVerifyNetwork?: string;
+  /** Validated operator-provided environment variables injected into Verifier & Replay containers via transient 0600 `--env-file`. */
+  externalVerifyEnv?: Record<string, string>;
+  /** Validated read-only auxiliary host mounts placed strictly under `/env/...`. */
+  extraRoMounts?: ResolvedExtraRoMount[];
+  /** Explicit opt-in for `--security-opt=seccomp=unconfined` (e.g. C/C++ ASan/MSan/TSan & `setarch -R`), still keeping `--cap-drop=ALL`, `no-new-privileges`, non-root, and offline network. */
+  verifySeccompUnconfined?: boolean;
   /** Heartbeat interval (ms) during `docker commit` so Watchdog sees live progress. Default: 30000ms. */
   commitHeartbeatMs?: number;
   /** Separate startup timeout (seconds) for container create+start (never billed to command timeout). Default: 120s. */
@@ -33,6 +53,260 @@ export interface DockerVerifierRuntimeOptions {
   scheduler?: HostDockerScheduler;
   /** When true (e.g. on-demand `verifyClaim`), `cleanup()` only tears down containers/images created by this instance. */
   scopeToOwnResources?: boolean;
+}
+
+const FORBIDDEN_VERIFY_ENV_NAMES = new Set([
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "OPENAI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "OPENROUTER_API_KEY",
+  "GROQ_API_KEY",
+  "XAI_API_KEY",
+  "MISTRAL_API_KEY",
+  "MOONSHOT_API_KEY",
+  "ZHIPU_API_KEY",
+  "DASHSCOPE_API_KEY",
+  "MINIMAX_API_KEY",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITLAB_TOKEN",
+  "NPM_TOKEN",
+  "DOCKER_AUTH_CONFIG",
+]);
+
+const FORBIDDEN_VERIFY_ENV_SUFFIX_RE = /(?:^|_)(?:API_KEY|SECRET_KEY|ACCESS_KEY|PRIVATE_KEY|AUTH_TOKEN)$/i;
+const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const VALID_EXTRA_RO_CONTAINER_PATH_RE = /^\/env(?:\/[A-Za-z0-9._-]+)+$/;
+
+/**
+ * Parses a `--verify-env-file` (`KEY=VALUE` or JSON/single-quoted dotenv lines).
+ */
+export async function parseVerifyEnvFile(filePath: string): Promise<Record<string, string>> {
+  const raw = await fs.readFile(path.resolve(filePath), "utf8");
+  const out: Record<string, string> = {};
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const withoutExport = trimmed.startsWith("export ") ? trimmed.slice("export ".length).trim() : trimmed;
+    const eqIdx = withoutExport.indexOf("=");
+    if (eqIdx <= 0) {
+      throw new Error(`Invalid line in --verify-env-file (${filePath}): expected KEY=VALUE`);
+    }
+    const key = withoutExport.slice(0, eqIdx).trim();
+    let val = withoutExport.slice(eqIdx + 1);
+    if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+      try {
+        const parsed = JSON.parse(val);
+        if (typeof parsed === "string") val = parsed;
+      } catch {
+        // Keep raw value if not valid JSON string literal
+      }
+    } else if (val.length >= 2 && val.startsWith("'") && val.endsWith("'")) {
+      val = val.slice(1, -1);
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+/**
+ * Validates operator-provided `--verify-env` / `--verify-env-file` entries against credential leakage
+ * and control-character injection.
+ */
+export function validateVerifyEnvEntries(
+  entries: Record<string, string>,
+  forbiddenSecretValues?: Iterable<string>,
+): Record<string, string> {
+  const secretSet = new Set<string>();
+  if (forbiddenSecretValues) {
+    for (const s of forbiddenSecretValues) {
+      if (typeof s === "string" && s.trim().length >= 8) {
+        secretSet.add(s.trim());
+      }
+    }
+  }
+
+  const out: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(entries)) {
+    const key = rawKey.trim();
+    if (!VALID_ENV_KEY_RE.test(key)) {
+      throw new Error(`Invalid --verify-env key "${rawKey}": must match /^[A-Za-z_][A-Za-z0-9_]*$/.`);
+    }
+    const upper = key.toUpperCase();
+    if (FORBIDDEN_VERIFY_ENV_NAMES.has(upper) || FORBIDDEN_VERIFY_ENV_SUFFIX_RE.test(upper)) {
+      throw new Error(
+        `Security boundary violation: refusing to inject credential variable "${key}" into offline verification container.`,
+      );
+    }
+    if (typeof rawVal !== "string" || /[\r\n\0]/.test(rawVal)) {
+      throw new Error(`Invalid --verify-env value for "${key}": control characters (CR/LF/NUL) are forbidden.`);
+    }
+    if (secretSet.size > 0) {
+      const trimmedVal = rawVal.trim();
+      for (const secret of secretSet) {
+        if (trimmedVal === secret || trimmedVal.includes(secret)) {
+          throw new Error(
+            `Security boundary violation: --verify-env "${key}" matches a stored Flint provider secret and cannot enter the sandbox.`,
+          );
+        }
+      }
+    }
+    out[key] = rawVal;
+  }
+  return out;
+}
+
+/**
+ * Parses a CLI `--extra-ro-mount <hostPath>:<containerPath>` specification.
+ * Requires `containerPath` strictly under `/env/...` so auxiliary mounts can never shadow core workspace or OS directories.
+ */
+export function parseExtraRoMountSpec(spec: string): ExternalReadOnlyMount {
+  const idx = spec.lastIndexOf(":");
+  if (idx <= 0 || idx === spec.length - 1) {
+    throw new Error(
+      `Invalid --extra-ro-mount "${spec}": expected <hostPath>:/env/<name>.`,
+    );
+  }
+  const hostPath = spec.slice(0, idx).trim();
+  const containerPath = path.posix.normalize(spec.slice(idx + 1).trim());
+  if (!hostPath || !VALID_EXTRA_RO_CONTAINER_PATH_RE.test(containerPath) || containerPath.includes("..")) {
+    throw new Error(
+      `Invalid --extra-ro-mount "${spec}": containerPath must be a clean path under /env/... (e.g. /env/tools).`,
+    );
+  }
+  return { hostPath: path.resolve(hostPath), containerPath };
+}
+
+/**
+ * Resolves `fs.realpath()` and validates all operator-provided read-only auxiliary mounts.
+ */
+export async function validateExtraRoMounts(
+  mounts: ExternalReadOnlyMount[] | undefined,
+): Promise<ResolvedExtraRoMount[]> {
+  if (!mounts || mounts.length === 0) return [];
+  const seenTargets = new Set<string>();
+  const resolved: ResolvedExtraRoMount[] = [];
+  for (const m of mounts) {
+    const containerPath = path.posix.normalize((m.containerPath || "").trim());
+    if (!VALID_EXTRA_RO_CONTAINER_PATH_RE.test(containerPath) || containerPath.includes("..")) {
+      throw new Error(
+        `Security boundary violation: --extra-ro-mount target "${m.containerPath}" must reside strictly under /env/...`,
+      );
+    }
+    if (seenTargets.has(containerPath)) {
+      throw new Error(`Duplicate --extra-ro-mount container target: "${containerPath}".`);
+    }
+    seenTargets.add(containerPath);
+    let hostReal: string;
+    try {
+      hostReal = await fs.realpath(path.resolve(m.hostPath));
+    } catch {
+      throw new Error(`--extra-ro-mount host path does not exist: "${m.hostPath}".`);
+    }
+    const stat = await fs.stat(hostReal);
+    if (!stat.isDirectory() && !stat.isFile()) {
+      throw new Error(`--extra-ro-mount host path must be a regular file or directory: "${m.hostPath}".`);
+    }
+    resolved.push({ hostReal, containerPath });
+  }
+  return resolved;
+}
+
+/**
+ * Validates an operator-provided `--verify-network` specification.
+ * Permits ONLY:
+ * - `"none"`
+ * - an existing Docker network whose `Internal` flag is strictly `true`
+ * - `"container:<name-or-id>"` whose target container is running and attached ONLY to `Internal: true` networks
+ */
+export async function validateExternalVerifyNetwork(
+  networkSpec: string,
+  inspectFn: (args: string[]) => Promise<string> = async (args) => {
+    const { stdout } = await execFileAsync("docker", args, { timeout: 15_000 });
+    return stdout.trim();
+  },
+): Promise<string> {
+  const trimmed = networkSpec.trim();
+  if (!trimmed || /[\s\r\n\0]/.test(trimmed)) {
+    throw new Error(`Invalid --verify-network "${networkSpec}".`);
+  }
+  if (trimmed === "none") return "none";
+
+  const lower = trimmed.toLowerCase();
+  if (lower === "host" || lower === "bridge" || lower === "default" || lower === "slirp4netns") {
+    throw new Error(
+      `Security boundary violation: --verify-network "${trimmed}" is forbidden (offline Verifier requires "none" or an --internal Docker network).`,
+    );
+  }
+
+  if (trimmed.startsWith("container:")) {
+    const target = trimmed.slice("container:".length).trim();
+    if (!target || /[\s\r\n\0:]/.test(target)) {
+      throw new Error(`Invalid --verify-network container reference: "${trimmed}".`);
+    }
+    let raw: string;
+    try {
+      raw = await inspectFn([
+        "inspect",
+        "--format",
+        "{{.State.Running}}\t{{.HostConfig.NetworkMode}}\t{{json .NetworkSettings.Networks}}",
+        target,
+      ]);
+    } catch (err) {
+      throw new Error(
+        `--verify-network "${trimmed}" failed to inspect target container: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const [running = "", netMode = "", netsJson = "{}"] = raw.split("\t");
+    if (running !== "true") {
+      throw new Error(`--verify-network "${trimmed}": target container is not running.`);
+    }
+    const modeLower = netMode.toLowerCase();
+    if (modeLower === "host" || modeLower === "bridge" || modeLower === "default" || modeLower.startsWith("container:")) {
+      throw new Error(
+        `Security boundary violation: --verify-network "${trimmed}" target container uses forbidden NetworkMode "${netMode}".`,
+      );
+    }
+    let parsedNets: Record<string, unknown>;
+    try {
+      parsedNets = JSON.parse(netsJson) as Record<string, unknown>;
+    } catch {
+      throw new Error(`--verify-network "${trimmed}": unable to parse container networks.`);
+    }
+    const netNames = Object.keys(parsedNets || {});
+    if (netNames.length === 0) {
+      throw new Error(`--verify-network "${trimmed}": target container has no attached networks.`);
+    }
+    for (const netName of netNames) {
+      const isInternal = await inspectFn(["network", "inspect", "--format", "{{.Internal}}", netName]);
+      if (isInternal !== "true") {
+        throw new Error(
+          `Security boundary violation: --verify-network "${trimmed}" target container is attached to non-internal network "${netName}" (Internal=${isInternal}).`,
+        );
+      }
+    }
+    return `container:${target}`;
+  }
+
+  let isInternal: string;
+  try {
+    isInternal = await inspectFn(["network", "inspect", "--format", "{{.Internal}}", trimmed]);
+  } catch (err) {
+    throw new Error(
+      `--verify-network "${trimmed}" failed to inspect Docker network: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (isInternal !== "true") {
+    throw new Error(
+      `Security boundary violation: --verify-network "${trimmed}" is not an internal (--internal) Docker network (Internal=${isInternal}).`,
+    );
+  }
+  return trimmed;
 }
 
 const BUILD_PROXY_ENV_KEYS = [
@@ -276,7 +550,23 @@ function isContainerDeadExecError(stderrText: string): boolean {
  *   passing self-check options (`useInternalNetwork`, `timeoutSec`).
  */
 export class DockerVerifierRuntime implements VerifierSandboxRuntime {
-  private readonly opts: Required<Omit<DockerVerifierRuntimeOptions, "scheduler">>;
+  private readonly opts: Required<
+    Omit<
+      DockerVerifierRuntimeOptions,
+      | "scheduler"
+      | "externalVerifyImage"
+      | "externalVerifyNetwork"
+      | "externalVerifyEnv"
+      | "extraRoMounts"
+      | "verifySeccompUnconfined"
+    >
+  > & {
+    externalVerifyImage?: string;
+    externalVerifyNetwork?: string;
+    externalVerifyEnv?: Record<string, string>;
+    extraRoMounts: ResolvedExtraRoMount[];
+    verifySeccompUnconfined: boolean;
+  };
   private readonly scheduler: HostDockerScheduler;
   private readonly snapshotCache = new Map<string, SandboxPrepareResult>();
   private readonly runSnapshots = new Map<string, SandboxPrepareResult>();
@@ -291,6 +581,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
   private readonly pendingCleanups = new Set<Promise<void>>();
   private internalNetworkName: string | null = null;
   private internalNetworkPromise: Promise<string> | null = null;
+  private validatedExternalNetwork: string | null = null;
   private workRoot: string | null = null;
 
   constructor(opts: DockerVerifierRuntimeOptions) {
@@ -302,11 +593,78 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       prepareNetwork: opts.prepareNetwork ?? "bridge",
       prepareMemory: opts.prepareMemory ?? "6g",
       verifyMemory: opts.verifyMemory ?? "4g",
+      externalVerifyImage: opts.externalVerifyImage?.trim() || undefined,
+      externalVerifyNetwork: opts.externalVerifyNetwork?.trim() || undefined,
+      externalVerifyEnv: opts.externalVerifyEnv ? { ...opts.externalVerifyEnv } : undefined,
+      extraRoMounts: opts.extraRoMounts ? [...opts.extraRoMounts] : [],
+      verifySeccompUnconfined: Boolean(opts.verifySeccompUnconfined),
       commitHeartbeatMs: Math.max(250, opts.commitHeartbeatMs ?? 30_000),
       startupTimeoutSec: Math.max(15, opts.startupTimeoutSec ?? 120),
       scopeToOwnResources: opts.scopeToOwnResources ?? false,
     };
     this.scheduler = opts.scheduler ?? hostDockerScheduler;
+  }
+
+  /**
+   * Validates any operator-supplied external verification image/network/mounts and registers
+   * a ready `external` runtime profile so Lead skips redundant Provisioner builds and Verifiers
+   * + Deterministic Replay inherit the exact prebuilt environment automatically.
+   */
+  async initializeExternalRuntime(): Promise<RuntimeProfileRecord | undefined> {
+    if (this.opts.externalVerifyNetwork) {
+      this.validatedExternalNetwork = await validateExternalVerifyNetwork(this.opts.externalVerifyNetwork);
+    }
+
+    if (!this.opts.externalVerifyImage) {
+      return undefined;
+    }
+
+    let sizeLabel: string | undefined;
+    try {
+      const { stdout } = await execFileAsync(
+        "docker",
+        ["image", "inspect", "--format", "{{.Size}}", this.opts.externalVerifyImage],
+        { timeout: 15_000 },
+      );
+      const sizeBytes = Number(stdout.trim());
+      if (Number.isFinite(sizeBytes) && sizeBytes > 0) {
+        sizeLabel = formatImageSize(sizeBytes);
+      }
+    } catch (err) {
+      throw new Error(
+        `--verify-image "${this.opts.externalVerifyImage}" is not available locally in Docker: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const envKeys = Object.keys(this.opts.externalVerifyEnv ?? {});
+    const mountSummary =
+      this.opts.extraRoMounts.length > 0
+        ? `ro_mounts=[${this.opts.extraRoMounts.map((m) => m.containerPath).join(", ")}]`
+        : "";
+    const envSummary = envKeys.length > 0 ? `env_keys=[${envKeys.join(", ")}]` : "";
+    const detailParts = [
+      "Operator-provided prebuilt offline verification runtime (READY — do NOT spawn Provisioner unless a different runtime is needed)",
+      envSummary,
+      mountSummary,
+      this.opts.verifySeccompUnconfined ? "seccomp=unconfined" : "",
+    ].filter(Boolean);
+
+    const rec: RuntimeProfileRecord = {
+      profile: "external",
+      status: "ready",
+      image: this.opts.externalVerifyImage,
+      buildKind: "external",
+      useInternalNetwork: Boolean(this.validatedExternalNetwork && this.validatedExternalNetwork !== "none"),
+      bootVerifiedOffline: true,
+      sizeLabel,
+      summary: detailParts.join("; "),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.runtimeProfiles.set("external", rec);
+    await this.writeRuntimesLedger().catch(() => {});
+    return rec;
   }
 
   private getHostUidGid(): { uid: number; gid: number } {
@@ -450,12 +808,18 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
           .catch(() => false);
       }
 
-      const isReady = rec.status === "ready" && Boolean(rec.bootVerifiedOffline) && bootExists;
+      const isReady =
+        rec.status === "ready" &&
+        Boolean(rec.bootVerifiedOffline) &&
+        (rec.buildKind === "external" || bootExists);
       const clean: RuntimeProfileRecord = {
         profile: safeProfile,
         status: isReady ? "ready" : "building",
         image: rec.image,
-        buildKind: rec.buildKind === "dockerfile" || rec.buildKind === "stock" ? rec.buildKind : "script",
+        buildKind:
+          rec.buildKind === "dockerfile" || rec.buildKind === "stock" || rec.buildKind === "external"
+            ? rec.buildKind
+            : "script",
         dockerfilePath: typeof rec.dockerfilePath === "string" ? rec.dockerfilePath : undefined,
         bootScriptRelPath: bootExists ? rec.bootScriptRelPath : undefined,
         healthcheckCmd: typeof rec.healthcheckCmd === "string" ? rec.healthcheckCmd : undefined,
@@ -521,7 +885,11 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
           r.healthcheckCmd ? `health=\`${r.healthcheckCmd}\`` : null,
           r.bootDurationMs !== undefined ? `boot=${Math.max(1, Math.round(r.bootDurationMs / 1000))}s` : null,
           r.sizeLabel || null,
-          r.useInternalNetwork ? "net=--internal" : "net=none",
+          r.buildKind === "external"
+            ? `net=${this.validatedExternalNetwork ?? "none"}`
+            : r.useInternalNetwork
+              ? "net=--internal"
+              : "net=none",
         ]
           .filter(Boolean)
           .join(" | ");
@@ -1909,6 +2277,22 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
   }
 
   /**
+   * Writes a transient `0600` Docker `--env-file` so operator-provided `--verify-env` values
+   * never appear in host process arguments (`ps`), and returns its cleanup path.
+   */
+  private async writeTransientVerifyEnvFile(): Promise<string | undefined> {
+    const env = this.opts.externalVerifyEnv;
+    if (!env || Object.keys(env).length === 0) return undefined;
+    const filePath = path.join(
+      os.tmpdir(),
+      `flint-env-${sanitizeDockerTag(this.opts.runId)}-${crypto.randomBytes(6).toString("hex")}.env`,
+    );
+    const lines = Object.entries(env).map(([k, v]) => `${k}=${v}`);
+    await fs.writeFile(filePath, lines.join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
+    return filePath;
+  }
+
+  /**
    * Single unified offline Docker container argument builder shared by both persistent Verifier
    * containers and ephemeral clean-room Deterministic Replay containers so security boundaries,
    * user mapping, and env vars never drift.
@@ -1924,6 +2308,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     workMountArgs: string[];
     envNotesDir?: string;
     compactDir?: { hostPath: string; containerPath: string };
+    verifyEnvFilePath?: string;
     cmdArgs: string[];
   }): string[] {
     const args = [
@@ -1936,9 +2321,11 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       params.network,
       "--cap-drop=ALL",
       "--security-opt=no-new-privileges",
+      ...(this.opts.verifySeccompUnconfined ? ["--security-opt=seccomp=unconfined"] : []),
       "--memory",
       this.opts.verifyMemory,
-      "--pids-limit=512",
+      "--shm-size=1g",
+      "--pids-limit=2048",
       ...params.workMountArgs,
       "-e",
       "HOME=/work",
@@ -1948,9 +2335,13 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       "GOCACHE=/work/.cache/go-build",
       "-e",
       "TMPDIR=/tmp",
+      ...(params.verifyEnvFilePath ? ["--env-file", params.verifyEnvFilePath] : []),
       "-v",
       `${params.repoReal}:/repo:ro`,
     ];
+    for (const mount of this.opts.extraRoMounts) {
+      args.push("-v", `${mount.hostReal}:${mount.containerPath}:ro`);
+    }
     if (params.claimDir && params.safeClaim) {
       args.push(
         "-v",
@@ -2017,24 +2408,33 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
       return this.scheduler.startLane.run(
         async () => {
           const containerName = `flint-ver-${sanitizeDockerTag(this.opts.runId)}-${sanitizeDockerTag(params.leaseKey)}-${crypto.randomBytes(2).toString("hex")}`;
-          const createArgs = this.buildOfflineContainerCreateArgs({
-            containerName,
-            network: params.network,
-            image: params.image,
-            repoReal: params.repoReal,
-            claimDir: params.verifiedClaimDir,
-            safeClaim: params.claimKey,
-            claimMountMode: "rw",
-            workMountArgs: ["-v", `${params.workDir}:/work:rw`],
-            envNotesDir: params.envNotesDir,
-            compactDir: params.compactDir,
-            cmdArgs: PERSISTENT_KEEPALIVE_CMD,
-          });
+          const verifyEnvFilePath = await this.writeTransientVerifyEnvFile();
+          let containerId: string;
+          try {
+            const createArgs = this.buildOfflineContainerCreateArgs({
+              containerName,
+              network: params.network,
+              image: params.image,
+              repoReal: params.repoReal,
+              claimDir: params.verifiedClaimDir,
+              safeClaim: params.claimKey,
+              claimMountMode: "rw",
+              workMountArgs: ["-v", `${params.workDir}:/work:rw`],
+              envNotesDir: params.envNotesDir,
+              compactDir: params.compactDir,
+              verifyEnvFilePath,
+              cmdArgs: PERSISTENT_KEEPALIVE_CMD,
+            });
 
-          const containerId = await this.createContainer(createArgs, containerName, {
-            signal: params.signal,
-            timeoutSec: this.opts.startupTimeoutSec,
-          });
+            containerId = await this.createContainer(createArgs, containerName, {
+              signal: params.signal,
+              timeoutSec: this.opts.startupTimeoutSec,
+            });
+          } finally {
+            if (verifyEnvFilePath) {
+              await fs.unlink(verifyEnvFilePath).catch(() => {});
+            }
+          }
 
           try {
             const startStderr: Buffer[] = [];
@@ -2148,7 +2548,7 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
     const image = input.image ?? snap?.snapshotImage ?? defaultReadyRuntime?.image ?? this.opts.defaultImage;
     const useInternal =
       input.useInternalNetwork ?? snap?.useInternalNetwork ?? defaultReadyRuntime?.useInternalNetwork ?? false;
-    const network = useInternal ? await this.ensureInternalNetwork() : "none";
+    const network = this.validatedExternalNetwork ?? (useInternal ? await this.ensureInternalNetwork() : "none");
 
     let compactDir: { hostPath: string; containerPath: string } | undefined;
     if (input.agentId) {
@@ -2341,39 +2741,47 @@ export class DockerVerifierRuntime implements VerifierSandboxRuntime {
         fallbackReadyRuntime?.useInternalNetwork ??
         false;
       const effectiveTimeoutSec = input.timeoutSec ?? inherited?.timeoutSec ?? 300;
-      const network = useInternal ? await this.ensureInternalNetwork() : "none";
+      const network = this.validatedExternalNetwork ?? (useInternal ? await this.ensureInternalNetwork() : "none");
 
       containerName = `flint-replay-${sanitizeDockerTag(this.opts.runId)}-${crypto.randomBytes(3).toString("hex")}`;
 
       const envNotesDir = this.getEnvNotesDir();
       await fs.mkdir(envNotesDir, { recursive: true });
       const { uid, gid } = this.getHostUidGid();
-      const createArgs = this.buildOfflineContainerCreateArgs({
-        containerName,
-        network,
-        image,
-        repoReal,
-        claimDir,
-        safeClaim,
-        claimMountMode: "ro",
-        // V1.9 FIX: Explicit `exec` so compiled binaries inside `/work` run identically in dev & replay!
-        workMountArgs: ["--tmpfs", `/work:rw,exec,uid=${uid},gid=${gid},mode=1777,size=2g`],
-        // Mount `/audit/verified/_env:ro` so PoCs can invoke Provisioner's immutable `boot.sh` in clean-room replay!
-        envNotesDir,
-        cmdArgs: preferBashShellArgs(cmd),
-      });
+      const verifyEnvFilePath = await this.writeTransientVerifyEnvFile();
+      try {
+        const createArgs = this.buildOfflineContainerCreateArgs({
+          containerName,
+          network,
+          image,
+          repoReal,
+          claimDir,
+          safeClaim,
+          claimMountMode: "ro",
+          // V1.9 FIX: Explicit `exec` so compiled binaries inside `/work` run identically in dev & replay!
+          workMountArgs: ["--tmpfs", `/work:rw,exec,uid=${uid},gid=${gid},mode=1777,size=2g`],
+          // Mount `/audit/verified/_env:ro` so PoCs can invoke Provisioner's immutable `boot.sh` in clean-room replay!
+          envNotesDir,
+          verifyEnvFilePath,
+          cmdArgs: preferBashShellArgs(cmd),
+        });
 
-      // Phase 1: Create container under host `startLane` (separate startup timeout; never billed to replay timeout)
-      const createStartMs = Date.now();
-      containerId = await this.scheduler.startLane.run(
-        () =>
-          this.createContainer(createArgs, containerName!, {
-            signal: input.signal,
-            timeoutSec: this.opts.startupTimeoutSec,
-          }),
-        { signal: input.signal },
-      );
-      this.scheduler.recordStartLatency(Date.now() - createStartMs);
+        // Phase 1: Create container under host `startLane` (separate startup timeout; never billed to replay timeout)
+        const createStartMs = Date.now();
+        containerId = await this.scheduler.startLane.run(
+          () =>
+            this.createContainer(createArgs, containerName!, {
+              signal: input.signal,
+              timeoutSec: this.opts.startupTimeoutSec,
+            }),
+          { signal: input.signal },
+        );
+        this.scheduler.recordStartLatency(Date.now() - createStartMs);
+      } finally {
+        if (verifyEnvFilePath) {
+          await fs.unlink(verifyEnvFilePath).catch(() => {});
+        }
+      }
 
       // Phase 2: Start attached and wait for PoC execution (replay timeout starts ONLY now)
       const { exitCode } = await this.spawnDockerSplit(["start", "-a", containerId], {

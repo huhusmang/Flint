@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { FlintRunner } from "../runner.js";
 import { FlintTerminalUI } from "./tui.js";
 import { discoverSkillsFromDirs } from "../roles/skills.js";
+import { parseExtraRoMountSpec } from "../sandbox/docker.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,12 +32,13 @@ function parseCliArgs(argv: string[]): ParsedArgs {
   const positional: string[] = [];
   const flags: Record<string, string | boolean | string[]> = {};
 
-  const multiFlags = new Set(["skills", "skill"]);
+  const multiFlags = new Set(["skills", "skill", "verify-env", "extra-ro-mount"]);
   const booleanFlags = new Set([
     "json",
     "fresh-round",
     "no-dynamic",
     "unsafe-host-bash",
+    "verify-seccomp-unconfined",
     "non-interactive",
     "help",
     "version",
@@ -111,6 +113,13 @@ ${ANSI.bold}AUDIT OPTIONS${ANSI.reset}
   --skills <dir>             External read-only skills directory (repeatable)
   --fresh-round              De-anchored fresh round (physically hides prior notes/)
   --no-dynamic               Disable Docker Verifier dynamic PoC execution
+  --verify-image <image>     Prebuilt offline Docker verification image (skips Provisioner)
+  --verify-network <net>     Pre-isolated target network (--internal net or container:<id>)
+  --verify-env <K=V>         Inject non-secret env var into Verifier & Replay (repeatable)
+  --verify-env-file <file>   Load non-secret KEY=VALUE env vars for Verifier & Replay
+  --extra-ro-mount <h:/env/c> Mount read-only host path under /env/<name> (repeatable)
+  --verify-memory <size>     Memory limit for Verifier & Replay containers (default: 4g)
+  --verify-seccomp-unconfined Opt-in seccomp=unconfined for offline sanitizer/ASLR verification
   --unsafe-host-bash         Explicit opt-in if neither bwrap nor Docker is available
   --json                     Emit raw FlintEvent NDJSON stream (ideal for CI)
   --non-interactive          Disable interactive Steer prompt
@@ -194,6 +203,27 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
       ...((parsed.flags.skills as string[] | undefined) ?? []),
       ...((parsed.flags.skill as string[] | undefined) ?? []),
     ];
+    const verifyEnvList = (parsed.flags["verify-env"] as string[] | undefined) ?? [];
+    let verifyEnv: Record<string, string> | undefined;
+    if (verifyEnvList.length > 0) {
+      verifyEnv = {};
+      for (const item of verifyEnvList) {
+        const eq = item.indexOf("=");
+        if (eq <= 0) {
+          console.error(`${ANSI.red}Error:${ANSI.reset} invalid --verify-env "${item}": expected KEY=VALUE.`);
+          return 1;
+        }
+        verifyEnv[item.slice(0, eq)] = item.slice(eq + 1);
+      }
+    }
+    const extraMountList = (parsed.flags["extra-ro-mount"] as string[] | undefined) ?? [];
+    let extraRoMounts;
+    try {
+      extraRoMounts = extraMountList.length > 0 ? extraMountList.map(parseExtraRoMountSpec) : undefined;
+    } catch (err) {
+      console.error(`${ANSI.red}Error:${ANSI.reset} ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
 
     const session =
       freshRound && auditDir
@@ -204,6 +234,13 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
             maxConcurrentAgents: numFlag(parsed.flags, "concurrency"),
             businessContextPath: strFlag(parsed.flags, "context"),
             enableDynamicVerification: parsed.flags["no-dynamic"] ? false : undefined,
+            verifyImage: strFlag(parsed.flags, "verify-image"),
+            verifyNetwork: strFlag(parsed.flags, "verify-network"),
+            verifyEnv,
+            verifyEnvFile: strFlag(parsed.flags, "verify-env-file"),
+            extraRoMounts,
+            verifySeccompUnconfined: Boolean(parsed.flags["verify-seccomp-unconfined"]),
+            verifyMemory: strFlag(parsed.flags, "verify-memory"),
           })
         : await runner.startAudit({
             repoPath,
@@ -216,6 +253,13 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
             freshRound,
             enableDynamicVerification: parsed.flags["no-dynamic"] ? false : undefined,
             unsafeHostBash: Boolean(parsed.flags["unsafe-host-bash"]),
+            verifyImage: strFlag(parsed.flags, "verify-image"),
+            verifyNetwork: strFlag(parsed.flags, "verify-network"),
+            verifyEnv,
+            verifyEnvFile: strFlag(parsed.flags, "verify-env-file"),
+            extraRoMounts,
+            verifySeccompUnconfined: Boolean(parsed.flags["verify-seccomp-unconfined"]),
+            verifyMemory: strFlag(parsed.flags, "verify-memory"),
           });
 
     const ui = new FlintTerminalUI({

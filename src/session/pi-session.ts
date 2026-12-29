@@ -1,3 +1,4 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -21,12 +22,13 @@ import {
   type ToolDefinition,
 } from "@mariozechner/pi-coding-agent";
 import type { DeliveryBehavior, ModelSpec } from "../types.js";
+import { auditPath } from "../blackboard/events.js";
 import { resolveApiKeyForModel } from "../config.js";
 import { piClampThinkingLevel, resolveModelCapabilities } from "../model-capabilities.js";
 import { calculateUsageCostUsd, resolveModelPricing } from "../pricing.js";
 import { buildVirtualSkillMounts } from "../roles/skills.js";
 import { StaticSandboxRunner } from "../sandbox/static.js";
-import { DockerVerifierRuntime } from "../sandbox/docker.js";
+import { DockerVerifierRuntime, type ResolvedExtraRoMount, sanitizePathSegment } from "../sandbox/docker.js";
 import { createFlintOperations } from "../sandbox/operations.js";
 import {
   buildContextLimitKey,
@@ -72,12 +74,40 @@ function formatToolArgsEvent(value: unknown): string {
 
 /**
  * Formats tool output for UI / events.jsonl stream (LLM always receives Pi's full native tool output;
- * full bash outputs are also persisted losslessly to `/audit/logs/`).
+ * full unclipped tool args, results, and turns are persisted losslessly to `/audit/logs/trace/<agentId>.jsonl`).
  */
 function formatToolResultEvent(value: unknown, maxLen = 8192): string {
   const str = typeof value === "string" ? value : JSON.stringify(value ?? "");
   if (str.length <= maxLen) return str;
   return `${str.slice(0, maxLen)}\n… (${str.length} chars total)`;
+}
+
+/**
+ * Resolves the symlink-proof path for an agent's lossless JSONL trace under `<auditDir>/logs/trace/<agentId>.jsonl`.
+ */
+export function resolveAgentTracePath(auditDir: string, agentId: string): string {
+  const realAuditDir = fsSync.realpathSync(auditDir);
+  const safeAgent = sanitizePathSegment(agentId || "agent");
+  const traceDir = auditPath(realAuditDir, "logs/trace");
+  fsSync.mkdirSync(traceDir, { recursive: true, mode: 0o700 });
+  return auditPath(realAuditDir, `logs/trace/${safeAgent}.jsonl`);
+}
+
+/**
+ * Appends a single lossless raw trace record to `<auditDir>/logs/trace/<agentId>.jsonl`.
+ * Never truncates tool arguments, tool results, or assistant messages.
+ */
+export function appendLosslessTraceEntry(
+  traceFilePath: string | undefined,
+  entry: Record<string, unknown>,
+): void {
+  if (!traceFilePath) return;
+  try {
+    const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\n";
+    fsSync.appendFileSync(traceFilePath, line, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // Best-effort lossless audit log; never crash a live agent turn on disk errors.
+  }
 }
 
 function extractMessageText(message: any): string {
@@ -274,6 +304,7 @@ export function resolvePiModel(
  */
 export function createPiAgentSessionFactory(deps: {
   dockerRuntime?: DockerVerifierRuntime;
+  extraRoMounts?: ResolvedExtraRoMount[];
   staticSandboxMode?: "auto" | "bwrap" | "docker";
   unsafeHostBash?: boolean;
   /** Optional override directory for persisted `context-limits.json` (used for isolated tests). */
@@ -328,6 +359,7 @@ export function createPiAgentSessionFactory(deps: {
         allowFactWrite: opts.allowFactWrite,
         allowClaimWrite: opts.allowClaimWrite,
         allowVerifiedWrite: opts.allowVerifiedWrite,
+        extraRoMounts: deps.extraRoMounts,
         skillMounts,
         preferredMode: deps.staticSandboxMode ?? "auto",
         unsafeHostBash: deps.unsafeHostBash ?? false,
@@ -341,6 +373,7 @@ export function createPiAgentSessionFactory(deps: {
       auditDir: opts.auditDir,
       skillDirs: opts.skills.map((s) => s.dirPath),
       skillMounts,
+      extraRoMounts: deps.extraRoMounts,
       hideNotesDir: opts.hideNotesDir,
       allowedNoteAgentId: opts.allowedNoteAgentId,
       targetClaimId: effectiveClaimId,
@@ -647,6 +680,7 @@ export function createPiAgentSessionFactory(deps: {
       builtinCost,
       staticSandbox,
       isolatedAgentDir,
+      opts.auditDir,
       {
         contextLimitKey,
         userExplicitContextWindow,
@@ -725,6 +759,7 @@ class PiSessionAdapter implements AgentSession {
   private readonly settingsManager: SettingsManager;
   private readonly staticSandbox?: StaticSandboxRunner;
   private readonly tempAgentDir: string;
+  private readonly traceFilePath?: string;
   private readonly calibration: PiSessionCalibrationOptions;
   private readonly listeners = new Set<(event: SessionStreamEvent) => void>();
   private readonly unsubPi: () => void;
@@ -759,6 +794,7 @@ class PiSessionAdapter implements AgentSession {
     builtinCost: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined,
     staticSandbox: StaticSandboxRunner | undefined,
     tempAgentDir: string,
+    auditDir: string | undefined,
     calibration: PiSessionCalibrationOptions,
   ) {
     this.session = session;
@@ -771,6 +807,21 @@ class PiSessionAdapter implements AgentSession {
     this.staticSandbox = staticSandbox;
     this.tempAgentDir = tempAgentDir;
     this.calibration = calibration;
+    if (auditDir) {
+      try {
+        this.traceFilePath = resolveAgentTracePath(auditDir, agentId);
+        appendLosslessTraceEntry(this.traceFilePath, {
+          type: "session_init",
+          agentId,
+          role,
+          provider: modelSpec.provider,
+          model: modelSpec.model,
+          family: modelSpec.family,
+        });
+      } catch {
+        this.traceFilePath = undefined;
+      }
+    }
 
     // Mid-loop safe compaction gate (inspired by oh-my-pi & pi-loop-compact):
     // Pi SDK's native `_checkCompaction` runs ONLY on `agent_end`. Wrapping `agent.afterToolCall`
@@ -880,7 +931,13 @@ class PiSessionAdapter implements AgentSession {
           this.activeRetryPromise = null;
         }
       } else if (ev.type === "message_start" && ev.message?.role === "user") {
-        this.emit({ type: "user_message_started", text: extractMessageText(ev.message) });
+        const userText = extractMessageText(ev.message);
+        appendLosslessTraceEntry(this.traceFilePath, {
+          type: "user_message",
+          agentId: this.agentId,
+          text: userText,
+        });
+        this.emit({ type: "user_message_started", text: userText });
       } else if (ev.type === "message_start" && ev.message?.role === "assistant") {
         this.currentAssistantStreamText = "";
         this.currentAssistantHadToolCall = false;
@@ -908,6 +965,14 @@ class PiSessionAdapter implements AgentSession {
         // V1.2 Delivery Invariant: freeze terminal (non-toolCall) assistant text right at `message_end`,
         // BEFORE `agent_end` auto-compaction or overflow recovery can mutate `session.messages`!
         const msg = ev.message;
+        appendLosslessTraceEntry(this.traceFilePath, {
+          type: "assistant_message",
+          agentId: this.agentId,
+          stopReason: typeof msg.stopReason === "string" ? msg.stopReason : undefined,
+          errorMessage: typeof msg.errorMessage === "string" ? msg.errorMessage : undefined,
+          content: msg.content,
+          usage: msg.usage,
+        });
         const hadTools = this.currentAssistantHadToolCall || hasAssistantToolCalls(msg);
         this.lastAssistantStopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
         this.lastAssistantErrorMessage = typeof msg.errorMessage === "string" ? msg.errorMessage : undefined;
@@ -951,6 +1016,13 @@ class PiSessionAdapter implements AgentSession {
           }
         }
       } else if (ev.type === "tool_execution_start") {
+        appendLosslessTraceEntry(this.traceFilePath, {
+          type: "tool_start",
+          agentId: this.agentId,
+          toolCallId: typeof ev.toolCallId === "string" ? ev.toolCallId : undefined,
+          toolName: String(ev.toolName ?? "tool"),
+          args: ev.args,
+        });
         this.emit({
           type: "tool_start",
           toolCallId: typeof ev.toolCallId === "string" ? ev.toolCallId : undefined,
@@ -974,6 +1046,14 @@ class PiSessionAdapter implements AgentSession {
           });
         }
       } else if (ev.type === "tool_execution_end") {
+        appendLosslessTraceEntry(this.traceFilePath, {
+          type: "tool_end",
+          agentId: this.agentId,
+          toolCallId: typeof ev.toolCallId === "string" ? ev.toolCallId : undefined,
+          toolName: String(ev.toolName ?? "tool"),
+          isError: Boolean(ev.isError),
+          result: ev.result,
+        });
         this.emit({
           type: "tool_end",
           toolCallId: typeof ev.toolCallId === "string" ? ev.toolCallId : undefined,

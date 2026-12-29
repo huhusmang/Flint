@@ -46,6 +46,7 @@ import {
   DEFAULT_RUNS_DIR,
   inferModelFamily,
   isSameFamilyAdversary,
+  listStoredSecretValues,
   loadSavedConfig,
   resolveRoleConfig,
   runDoctor,
@@ -57,7 +58,12 @@ import { BlackboardStore } from "./blackboard/store.js";
 import { finalizeClaimVerification } from "./blackboard/verification-finalize.js";
 import { TelemetryTracker } from "./telemetry.js";
 import { AuditOrchestrator } from "./scheduler/orchestrator.js";
-import { DockerVerifierRuntime } from "./sandbox/docker.js";
+import {
+  DockerVerifierRuntime,
+  parseVerifyEnvFile,
+  validateExtraRoMounts,
+  validateVerifyEnvEntries,
+} from "./sandbox/docker.js";
 import { detectStaticSandboxBackend } from "./sandbox/static.js";
 import { createPiAgentSessionFactory } from "./session/pi-session.js";
 import { buildRoleSystemPrompt, loadTrustedBusinessContext } from "./roles/contracts.js";
@@ -195,25 +201,54 @@ export class FlintRunner implements IFlintRunner {
     );
     const roleSkills = await this.resolveRoleSkills(config);
 
+    const resolvedExtraRoMounts = await validateExtraRoMounts(config.extraRoMounts);
+
+    let validatedVerifyEnv: Record<string, string> | undefined;
+    if (config.verifyEnvFile || (config.verifyEnv && Object.keys(config.verifyEnv).length > 0)) {
+      const mergedEnv: Record<string, string> = {};
+      if (config.verifyEnvFile) {
+        Object.assign(mergedEnv, await parseVerifyEnvFile(config.verifyEnvFile));
+      }
+      if (config.verifyEnv) {
+        Object.assign(mergedEnv, config.verifyEnv);
+      }
+      validatedVerifyEnv = validateVerifyEnvEntries(
+        mergedEnv,
+        listStoredSecretValues(this.configPath),
+      );
+    }
+
     const dockerRuntime = config.enableDynamicVerification
       ? new DockerVerifierRuntime({
           runId: config.runId,
           repoPath: config.repoPath,
           auditDir: config.auditDir,
           prepareNetwork: config.dockerPrepareNetwork,
+          verifyMemory: config.verifyMemory,
+          externalVerifyImage: config.verifyImage,
+          externalVerifyNetwork: config.verifyNetwork,
+          externalVerifyEnv: validatedVerifyEnv,
+          extraRoMounts: resolvedExtraRoMounts,
+          verifySeccompUnconfined: config.verifySeccompUnconfined,
         })
       : undefined;
 
-    if (dockerRuntime && opts.isResume) {
-      await dockerRuntime.hydrateRuntimesFromDisk().catch(() => {});
+    if (dockerRuntime) {
+      if (opts.isResume) {
+        await dockerRuntime.hydrateRuntimesFromDisk().catch(() => {});
+      }
+      await dockerRuntime.initializeExternalRuntime();
     }
 
     let effectiveResumeBrief = opts.resumeBrief;
-    const hydratedRuntimes = dockerRuntime?.formatRuntimeProfilesIndex().trim();
-    if (opts.isResume && hydratedRuntimes) {
+    const readyRuntimesSummary = dockerRuntime?.formatRuntimeProfilesIndex().trim();
+    if (readyRuntimesSummary) {
+      const heading = opts.isResume
+        ? "## Provisioned Real-Service Runtimes Already Verified On Disk (Do NOT Rebuild)"
+        : "## Prebuilt Verification Runtime Already Ready (Do NOT Spawn Provisioner)";
       effectiveResumeBrief = [
         effectiveResumeBrief?.trim(),
-        `## Provisioned Real-Service Runtimes Already Verified On Disk (Do NOT Rebuild)\n${hydratedRuntimes}`,
+        `${heading}\n${readyRuntimesSummary}`,
       ]
         .filter(Boolean)
         .join("\n\n");
@@ -223,6 +258,7 @@ export class FlintRunner implements IFlintRunner {
       this.customSessionFactory ??
       createPiAgentSessionFactory({
         dockerRuntime,
+        extraRoMounts: resolvedExtraRoMounts,
         staticSandboxMode: config.staticSandboxMode,
         unsafeHostBash: config.unsafeHostBash,
       });
@@ -318,6 +354,11 @@ export class FlintRunner implements IFlintRunner {
         businessContextText: meta?.config?.businessContextText,
         skillsDirs: meta?.config?.skillsDirs,
         unsafeHostBash: meta?.config?.unsafeHostBash,
+        verifyImage: meta?.config?.verifyImage,
+        verifyNetwork: meta?.config?.verifyNetwork,
+        extraRoMounts: meta?.config?.extraRoMounts,
+        verifySeccompUnconfined: meta?.config?.verifySeccompUnconfined,
+        verifyMemory: meta?.config?.verifyMemory,
         roles: meta?.config?.roles,
         freshRound: meta?.freshRound,
       },
@@ -397,6 +438,14 @@ export class FlintRunner implements IFlintRunner {
         businessContextText: overrides.businessContextText ?? meta?.config?.businessContextText,
         skillsDirs: overrides.skillsDirs ?? meta?.config?.skillsDirs,
         unsafeHostBash: overrides.unsafeHostBash ?? meta?.config?.unsafeHostBash,
+        verifyImage: overrides.verifyImage ?? meta?.config?.verifyImage,
+        verifyNetwork: overrides.verifyNetwork ?? meta?.config?.verifyNetwork,
+        verifyEnv: overrides.verifyEnv,
+        verifyEnvFile: overrides.verifyEnvFile,
+        extraRoMounts: overrides.extraRoMounts ?? meta?.config?.extraRoMounts,
+        verifySeccompUnconfined:
+          overrides.verifySeccompUnconfined ?? meta?.config?.verifySeccompUnconfined,
+        verifyMemory: overrides.verifyMemory ?? meta?.config?.verifyMemory,
         freshRound: true,
       },
       saved,

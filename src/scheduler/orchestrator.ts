@@ -2324,6 +2324,12 @@ export class AuditOrchestrator implements IAuditOrchestrator {
         skillsDirs: this.deps.config.skillsDirs,
         unsafeHostBash: this.deps.config.unsafeHostBash,
         staticSandboxMode: this.deps.config.staticSandboxMode,
+        // Persist only non-secret external runtime metadata (NEVER plaintext verifyEnv values!)
+        ...(this.deps.config.verifyImage ? { verifyImage: this.deps.config.verifyImage } : {}),
+        ...(this.deps.config.verifyNetwork ? { verifyNetwork: this.deps.config.verifyNetwork } : {}),
+        ...(this.deps.config.verifyMemory ? { verifyMemory: this.deps.config.verifyMemory } : {}),
+        ...(this.deps.config.verifySeccompUnconfined ? { verifySeccompUnconfined: true } : {}),
+        ...(this.deps.config.extraRoMounts?.length ? { extraRoMounts: this.deps.config.extraRoMounts } : {}),
         roles: stripSecretsFromRoles(this.deps.config.roles),
       },
     });
