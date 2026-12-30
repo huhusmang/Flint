@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies (backend & web)
+        run: |
+          npm ci
+          npm --prefix web ci
+
+      - name: Typecheck & build
+        run: |
+          npm run typecheck
+          npm --prefix web run typecheck
+          npm run build
+
+      - name: Pre-pull lightweight Docker base image for sandbox tests
+        run: |
+          if docker info >/dev/null 2>&1; then
+            docker pull alpine:3.20
+          fi
+
+      - name: Run test suite
+        run: npx vitest run --maxWorkers=4

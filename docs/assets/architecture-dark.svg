@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 490" width="1120" height="490" role="img" aria-label="Flint Physical Isolation &amp; Multi-Agent Architecture">
+  <defs>
+    <marker id="arrD" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1a1aa"/>
+    </marker>
+    <marker id="arrOkD" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrAmberD" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="490" rx="16" fill="#0a0a0a" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#ededef">FLINT ARCHITECTURE — REACTIVE ORCHESTRATION, PHYSICAL BLACKBOARD &amp; CLEAN-ROOM REPLAY</text>
+  <line x1="28" y1="48" x2="1092" y2="48" stroke="#ffffff" stroke-opacity="0.08"/>
+
+  <!-- Zone A: Human Control & Lead Orchestrator -->
+  <g transform="translate(28, 66)">
+    <rect width="320" height="176" rx="12" fill="#111113" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1.3"/>
+    <text x="16" y="25" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#fbbf24">CONTROL PLANE (HOST · API KEYS STAY HERE)</text>
+    <rect x="16" y="38" width="288" height="44" rx="8" fill="#18181b" stroke="#ffffff" stroke-opacity="0.12"/>
+    <text x="28" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#fafafa">Operator (Web UI / CLI)</text>
+    <text x="28" y="73" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#a1a1aa">live steer · queue · interrupt · ask · resume</text>
+
+    <rect x="16" y="96" width="288" height="66" rx="8" fill="#f59e0b" fill-opacity="0.10" stroke="#f59e0b" stroke-opacity="0.42"/>
+    <text x="28" y="116" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#fafafa">Lead Orchestrator</text>
+    <text x="28" y="133" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#d4d4d8">waiting_for_children (0-poll) · TaskQueue</text>
+    <text x="28" y="149" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#fbbf24">Watchdog · Coverage Review · Dedup</text>
+  </g>
+
+  <!-- Zone B: Three-Zone Physical Blackboard -->
+  <g transform="translate(384, 66)">
+    <rect width="348" height="176" rx="12" fill="#111113" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.3"/>
+    <text x="16" y="25" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#e4e4e7">VIRTUAL BLACKBOARD (/audit · ZERO FREE A2A)</text>
+
+    <rect x="16" y="38" width="150" height="56" rx="8" fill="#18181b" stroke="#ffffff" stroke-opacity="0.12"/>
+    <text x="26" y="57" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#fafafa">facts/</text>
+    <text x="26" y="73" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#a1a1aa">Append-only invariants</text>
+    <text x="26" y="86" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10" fill="#8b8b94">&amp; attack surface maps</text>
+
+    <rect x="182" y="38" width="150" height="56" rx="8" fill="#18181b" stroke="#ffffff" stroke-opacity="0.12"/>
+    <text x="192" y="57" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#fafafa">claims/</text>
+    <text x="192" y="73" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#a1a1aa">Immutable flat *.md</text>
+    <text x="192" y="86" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10" fill="#8b8b94">max 1 resubmit (.v2)</text>
+
+    <rect x="16" y="106" width="150" height="56" rx="8" fill="#ef4444" fill-opacity="0.11" stroke="#f87171" stroke-opacity="0.34"/>
+    <text x="26" y="125" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#fca5a5">notes/&lt;id&gt;.md</text>
+    <text x="26" y="141" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#fecaca">Per-agent private</text>
+    <text x="26" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10" fill="#f87171">Hidden from Adversary</text>
+
+    <rect x="182" y="106" width="150" height="56" rx="8" fill="#10b981" fill-opacity="0.11" stroke="#34d399" stroke-opacity="0.36"/>
+    <text x="192" y="125" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#6ee7b7">verified/&lt;C&gt;/</text>
+    <text x="192" y="141" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#a7f3d0">PoCs, patches, logs</text>
+    <text x="192" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10" fill="#34d399">SHA-256 + _env/</text>
+  </g>
+
+  <!-- Zone C: Untrusted Target Repo -->
+  <g transform="translate(768, 66)">
+    <rect width="324" height="176" rx="12" fill="#ef4444" fill-opacity="0.07" stroke="#f87171" stroke-opacity="0.38" stroke-width="1.3" stroke-dasharray="5 3"/>
+    <text x="16" y="25" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#fca5a5">UNTRUSTED DATA BOUNDARY (/repo · RO)</text>
+    <rect x="16" y="38" width="292" height="124" rx="8" fill="#141416" stroke="#f87171" stroke-opacity="0.25"/>
+    <text x="28" y="60" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#fafafa">Target Repository Snapshot</text>
+    <text x="28" y="81" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#a1a1aa">• Mounted strictly read-only everywhere</text>
+    <text x="28" y="100" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#a1a1aa">• Never loads repo AGENTS/CLAUDE/hooks</text>
+    <text x="28" y="119" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#a1a1aa">• realpath() symlink escape guard</text>
+    <text x="28" y="138" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#a1a1aa">• --clearenv + --unshare-net (bwrap)</text>
+  </g>
+
+  <!-- Zone D: Specialist Agent Sandboxes -->
+  <g transform="translate(28, 276)">
+    <rect width="1064" height="186" rx="12" fill="#111113" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1.3"/>
+    <text x="16" y="25" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#e4e4e7">ISOLATED SPECIALIST AGENTS &amp; DETERMINISTIC VERIFICATION GATES</text>
+
+    <!-- Specialist 1: Investigator -->
+    <g transform="translate(16, 40)">
+      <rect width="232" height="130" rx="10" fill="#18181b" stroke="#ffffff" stroke-opacity="0.14"/>
+      <text x="14" y="24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#fafafa">1. Investigators</text>
+      <text x="14" y="42" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#8b8b94">bwrap offline sandbox</text>
+      <text x="14" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#a1a1aa">• Invariant &amp; sink-family waves</text>
+      <text x="14" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#a1a1aa">• 1-level read-only probe()</text>
+      <text x="14" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#a1a1aa">• Blindspot challenger mode</text>
+      <text x="14" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#a1a1aa">• Writes facts/ &amp; claims/</text>
+    </g>
+
+    <!-- Specialist 2: Adversary -->
+    <g transform="translate(264, 40)">
+      <rect width="240" height="130" rx="10" fill="#1e3a8a" fill-opacity="0.22" stroke="#60a5fa" stroke-opacity="0.4"/>
+      <text x="14" y="24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#dbeafe">2. Independent Adversary</text>
+      <text x="14" y="42" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#93c5fd">0-history · hetero family · no steer</text>
+      <text x="14" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#bfdbfe">• Physically blind to notes/</text>
+      <text x="14" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#bfdbfe">• Authoritative severity calibration</text>
+      <text x="14" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#bfdbfe">• PASS / REJECT / NEED_EVIDENCE</text>
+      <text x="14" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#bfdbfe">• Zero-tool patch diff integrity gate</text>
+    </g>
+
+    <!-- Specialist 3: Provisioner + Verifier -->
+    <g transform="translate(520, 40)">
+      <rect width="256" height="130" rx="10" fill="#f59e0b" fill-opacity="0.10" stroke="#fbbf24" stroke-opacity="0.42"/>
+      <text x="14" y="24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#fde68a">3. Provisioner &amp; Verifier</text>
+      <text x="14" y="42" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#fbbf24">Docker --network none · fresh /work</text>
+      <text x="14" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#fef3c7">• Cold-boots real services (boot.sh)</text>
+      <text x="14" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#fef3c7">• Exploit + mandatory negative control</text>
+      <text x="14" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#fef3c7">• Honest 3-state (incl. masked)</text>
+      <text x="14" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#fef3c7">• Controlled after_local_fixes diff</text>
+    </g>
+
+    <!-- Specialist 4: Deterministic Replay Engine -->
+    <g transform="translate(792, 40)">
+      <rect width="256" height="130" rx="10" fill="#10b981" fill-opacity="0.13" stroke="#34d399" stroke-opacity="0.48" stroke-width="1.4"/>
+      <text x="14" y="24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#6ee7b7">4. Clean-Room Replay Gate</text>
+      <text x="14" y="42" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#34d399">Engine-owned · brand-new container</text>
+      <text x="14" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#a7f3d0">• Tears down dev container first</text>
+      <text x="14" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#a7f3d0">• Mounts verified/&lt;C&gt;/ read-only</text>
+      <text x="14" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#a7f3d0">• Re-runs exact PoC + SHA-256 log</text>
+      <text x="14" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#6ee7b7">• Only exit=0 earns CONFIRMED</text>
+    </g>
+  </g>
+
+  <!-- Arrows -->
+  <line x1="348" y1="154" x2="380" y2="154" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#arrAmberD)"/>
+  <line x1="768" y1="154" x2="736" y2="154" stroke="#a1a1aa" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrD)"/>
+  <line x1="188" y1="242" x2="188" y2="272" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#arrAmberD)"/>
+  <line x1="558" y1="276" x2="558" y2="246" stroke="#a1a1aa" stroke-width="1.6" marker-end="url(#arrD)"/>
+  <line x1="276" y1="381" x2="288" y2="381" stroke="#a1a1aa" stroke-width="1.6" marker-end="url(#arrD)"/>
+  <line x1="532" y1="381" x2="544" y2="381" stroke="#a1a1aa" stroke-width="1.6" marker-end="url(#arrD)"/>
+  <line x1="804" y1="381" x2="816" y2="381" stroke="#34d399" stroke-width="1.8" marker-end="url(#arrOkD)"/>
+</svg>

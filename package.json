@@ -1,8 +1,29 @@
 {
   "name": "flint-audit",
   "version": "0.1.0",
-  "description": "Flint — AI-Native white-box source code security audit & verification workbench",
+  "description": "Flint — AI-Native white-box source code security audit & deterministic verification workbench",
+  "license": "Apache-2.0",
   "type": "module",
+  "keywords": [
+    "security",
+    "vulnerability-scanner",
+    "white-box-audit",
+    "ai-agent",
+    "multi-agent",
+    "poc-verification",
+    "sandbox",
+    "appsec",
+    "code-audit"
+  ],
+  "files": [
+    "dist",
+    "web/dist",
+    "docs",
+    "LICENSE",
+    "SECURITY.md",
+    "README.md",
+    "README_ZH.md"
+  ],
   "bin": {
     "flint": "./dist/cli/index.js"
   },

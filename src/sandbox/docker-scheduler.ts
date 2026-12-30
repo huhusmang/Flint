@@ -173,7 +173,7 @@ function parsePositiveIntEnv(name: string, fallback: number): number {
  * Process-global (cross-run) Docker host admission controller.
  * Separates heavy build installs (`prepareLane`), disk-intensive `docker commit` (`commitLane`, default 1),
  * and cold container startups (`startLane`) so concurrent multi-project runs on a shared Docker daemon
- * (including SATA HDD `/mnt/sata/docker`) never enter N-way overlay2/images.Store lock thrashing.
+ * (including rotational HDD Docker data-roots) never enter N-way overlay2/images.Store lock thrashing.
  */
 export class HostDockerScheduler {
   readonly prepareLane: AsyncSemaphore;

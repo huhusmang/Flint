@@ -1413,11 +1413,11 @@ with zipfile.ZipFile(sym_path, "w") as zf:
   });
 
   it("preserves network proxy & CA env in buildSafeGitExec while stripping host secrets and formats sanitized git errors", async () => {
-    const parsed = new URL("https://github.com/SillyTavern/SillyTavern");
+    const parsed = new URL("https://github.com/example-org/sample-repo");
     const { args, env } = await buildSafeGitExec(parsed, "ghp_super_secret_token", {
       PATH: "/usr/bin:/bin",
-      HTTPS_PROXY: "http://127.0.0.1:17890",
-      HTTP_PROXY: "http://127.0.0.1:17890",
+      HTTPS_PROXY: "http://127.0.0.1:8080",
+      HTTP_PROXY: "http://127.0.0.1:8080",
       NO_PROXY: "localhost,127.0.0.1",
       SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
       OPENAI_API_KEY: "sk-must-not-leak",
@@ -1425,8 +1425,8 @@ with zipfile.ZipFile(sym_path, "w") as zf:
       AWS_SECRET_ACCESS_KEY: "aws-must-not-leak",
     });
 
-    expect(env.HTTPS_PROXY).toBe("http://127.0.0.1:17890");
-    expect(env.HTTP_PROXY).toBe("http://127.0.0.1:17890");
+    expect(env.HTTPS_PROXY).toBe("http://127.0.0.1:8080");
+    expect(env.HTTP_PROXY).toBe("http://127.0.0.1:8080");
     expect(env.NO_PROXY).toBe("localhost,127.0.0.1");
     expect(env.SSL_CERT_FILE).toBe("/etc/ssl/certs/ca-certificates.crt");
     expect(env.GIT_CONFIG_GLOBAL).toBe("/dev/null");
@@ -1440,14 +1440,14 @@ with zipfile.ZipFile(sym_path, "w") as zf:
     const errMsg = formatSafeGitError(
       {
         stderr:
-          "Cloning into '/home/huhu/.flint/workspaces/proj-abc'...\n" +
-          "error: RPC failed; curl 56 Recv failure: Connection reset by peer via http://user:pass@127.0.0.1:17890\n" +
+          "Cloning into '/home/alice/.flint/workspaces/proj-abc'...\n" +
+          "error: RPC failed; curl 56 Recv failure: Connection reset by peer via http://user:pass@127.0.0.1:8080\n" +
           "fatal: unable to access 'https://x-access-token:ghp_super_secret_token@github.com/org/repo': failed",
       },
       {
         prefix: "克隆 Git 仓库失败",
         fallback: "fallback",
-        destDir: "/home/huhu/.flint/workspaces/proj-abc",
+        destDir: "/home/alice/.flint/workspaces/proj-abc",
         token: "ghp_super_secret_token",
       },
     );
@@ -1455,6 +1455,6 @@ with zipfile.ZipFile(sym_path, "w") as zf:
     expect(errMsg).toContain("Connection reset by peer");
     expect(errMsg).not.toContain("ghp_super_secret_token");
     expect(errMsg).not.toContain("user:pass");
-    expect(errMsg).not.toContain("/home/huhu");
+    expect(errMsg).not.toContain("/home/alice");
   });
 });
