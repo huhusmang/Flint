@@ -153,7 +153,7 @@ Flint's multi-agent architecture addresses each of these directly at the runtime
 | **Lead** | Host control plane (API keys stay here) | Reads all zones; writes own notes | Wave planning, root-cause deduplication, reactive supervision, coverage checks |
 | **Investigator** | `bwrap` (`--unshare-net --clearenv`) | Reads `facts/`; writes `facts/`, `claims/`, own notes | Deep code auditing, lightweight read-only sub-probes, blindspot challenging |
 | **Adversary** | `bwrap` (`--unshare-net --clearenv`) | Reads `facts/` & target claim; **`notes/` hidden** | Zero-history heterogeneous falsification, threat calibration, patch diff review |
-| **Provisioner** | Docker build → offline cold-boot check | Reads `facts/`; **`claims/` & `notes/` hidden** | Builds reusable immutable real-service images and offline startup recipes |
+| **Provisioner** | Docker build → offline cold-boot check | Reads `facts/`; **`claims/` & `notes/` hidden** | Builds reusable immutable real-service images and offline startup scripts |
 | **Verifier** | Offline Docker (`--network none`, RO `/repo`) | Reads `facts/` & target claim; writes `verified/` | Reproducible PoC + negative control, gated by engine clean-room replay |
 
 Deep-dive design docs: [Architecture V1 (Implemented)](docs/architecture-v1.md) · [Architecture V2 (Blueprint)](docs/architecture-v2.md) · [Engineering Invariants](AGENTS.md)
@@ -233,7 +233,7 @@ npm run flint -- audit /path/to/target-repo \
 # Resume an interrupted audit from the disk blackboard without redoing completed work
 npm run flint -- resume ~/.flint/runs/<run-id>
 
-# Run a de-anchored second round (hides prior notes/ while keeping confirmed facts & findings)
+# Run a fresh-perspective second round (hides prior notes/ while keeping confirmed facts & findings)
 npm run flint -- audit /path/to/target-repo --audit-dir ~/.flint/runs/<run-id> --fresh-round
 
 # Ask Adversary or Verifier a contextual follow-up on any finding
@@ -284,7 +284,7 @@ See [SECURITY.md](SECURITY.md) for full details and private vulnerability report
   - 9-page React Web Workbench (`Overview`, `Projects`, `Chat`, `Live`, `Findings`, `Providers`, `Roles`, `Skills`, `Doctor`)
 - **V2 (Planned Evolution — see [docs/architecture-v2.md](docs/architecture-v2.md))**
   - **MCP Server & Multi-Harness Federation**: Mix Pi, Claude Code, Codex, and ACP agents behind a unified session interface and shared blackboard invariants
-  - **Automated Multi-Round Coverage & Patcher**: Automated `--fresh-round` large-file de-anchoring, isolated Git-worktree minimal `Patcher` with regression checks, and SARIF 2.1.0 / PR-diff CI gates
+  - **Automated Multi-Round Coverage & Patcher**: Automated `--fresh-round` multi-pass auditing for large files, isolated Git-worktree minimal `Patcher` with regression checks, and SARIF 2.1.0 / PR-diff CI gates
   - **Hardened Production Isolation**: Optional `gVisor` / `Firecracker` microVM backends and multi-node daemon scheduling
 
 ---

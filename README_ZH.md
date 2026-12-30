@@ -80,13 +80,13 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <strong>漏洞证据档案与纯净室复跑存证</strong><br /><br />
+      <strong>漏洞证据档案与独立复跑存证</strong><br /><br />
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-findings-dark.png" />
         <source media="(prefers-color-scheme: light)" srcset="docs/assets/ui-findings-light.png" />
-        <img src="docs/assets/ui-findings-light.png" alt="Flint 漏洞档案与遮蔽漏洞独立复核" width="100%" />
+        <img src="docs/assets/ui-findings-light.png" alt="Flint 漏洞档案与深层漏洞独立复核" width="100%" />
       </picture><br />
-      <sub>实测影响、负向对照、PoC 与前置补丁 SHA-256、独立 Adversary Diff 复核意见与复跑日志</sub>
+      <sub>实测影响、负向对照、PoC 与补丁 SHA-256 存证、独立 Diff 复核意见与复跑日志</sub>
     </td>
     <td width="50%" align="center">
       <strong>三分区黑板产物浏览器</strong><br /><br />
@@ -119,18 +119,18 @@ Flint 的整套多 Agent 架构，正是从运行时与沙箱边界出发来解�
    - `facts/`：只增不覆盖的架构不变量、信任边界与可复用攻击原语；
    - `claims/`：不可变漏洞候选（每条最多允许重提 1 次修订）；
    - `notes/`：按代理私有隔离的思考草稿，对下游复核官与新一轮复探**物理隐藏不可见**，从根源避免既有猜测带偏后续判断。
-3. **零历史异构独立证伪官（`Adversary`）**
-   每条候选漏洞都必须穿过独立对抗复核：**零共享对话历史、物理不可见私有 `notes/`、屏蔽一切运行中诱导干预、支持跨模型家族路由**（例如用 Claude 复核 GPT / DeepSeek；单家族运行时显式提示同源告警）。复核官同时从现实外部攻击者视角校准前提条件与默认配置可利用性，在投入验证容器前先筛掉不切实际的边缘误报。
-4. **真实环境构建与断网纯净室独立复跑**
+3. **独立对抗复核官（`Adversary`）**
+   每条候选漏洞都必须经过独立对抗审查：**零共享对话历史、物理不可见私有 `notes/`、屏蔽运行中诱导干预，并支持跨模型家族交叉复核**（例如用 Claude 复核 GPT / DeepSeek；单家族运行时显式提示同源告警）。复核官同时站在真实外部攻击者视角核验前提条件与默认配置可利用性，在投入验证容器前先过滤掉不切实际的边缘误报。
+4. **真实环境构建与全新断网容器复跑**
    - `Provisioner` 按需离线构建目标服务镜像与可复用的冷启动环境，优先让 `Verifier` 针对真实运行服务与协议发起攻击，而不是写假 Mock 自导自演；
-   - 动态验证严格输出三态诚实结论 —— **`CONFIRMED` / `REFUTED` / `ENV_BLOCKED`**（明确区分“真实服务端到端实锤”与“局部模块复现”），绝不因外部依赖缺失就把静态确凿漏洞静默删掉；
-   - **纯净室复跑门禁**：任何漏洞都无法直接标为 `CONFIRMED`，必须由 Flint 引擎先销毁开发容器，再在全新 `--network none` 容器（只读挂载验证产物）中独立重跑 PoC 通过并记录 SHA-256 哈希。
-5. **被遮蔽漏洞的四重门禁受控验证**
-   在真实的 C/C++ 库和解析器中，上游前置崩溃经常先一步中止执行，挡住藏在后面的深层漏洞。Flint 不会把这类深层问题误判为误报，也绝不允许验证代理随意改动源码，而是仅在四重门禁全部满足时放行临时工作副本局部绕过：
-   1. 严格绑定一条已经确认的前置上游漏洞；
-   2. 补丁改动范围锁定在该上游漏洞对应的源码文件内；
-   3. 经由零工具、零共享历史的独立 Adversary 逐行审查 Diff 并放行（拒绝、歧义或异常一律拦截）；
-   4. `/repo` 全程保持 100% 只读，经全新断网容器独立复跑通过。
+   - 动态验证严格输出清晰的三态结论 —— **`CONFIRMED` / `REFUTED` / `ENV_BLOCKED`**（明确区分“真实服务端到端实锤”与“局部模块复现”），绝不因外部依赖缺失就把静态确凿漏洞静默删掉；
+   - **独立复跑验收**：任何漏洞都无法直接标为 `CONFIRMED`，必须由 Flint 引擎先销毁开发容器，再在全新 `--network none` 容器（只读挂载验证产物）中独立重跑 PoC 通过并记录 SHA-256 哈希。
+5. **绕过前置崩溃，验证深层漏洞**
+   在真实的 C/C++ 库和解析器中，前面的崩溃经常先一步让程序退出，导致藏在后面的深层漏洞根本跑不到。Flint 不会把这类深层问题误判为误报，也绝不允许验证 Agent 随意改动目标源码；只有同时满足四条硬条件，才允许在临时副本里打一个最小补丁绕过前置崩溃：
+   1. 必须绑定一条已经确认的前置崩溃；
+   2. 补丁改动范围严格锁定在该前置漏洞对应的源码文件内；
+   3. 由零工具、零共享历史的独立 `Adversary` 逐行审查 Diff 并明确放行（有疑点或报错一律拦截）；
+   4. 原始仓库 `/repo` 全程保持 100% 只读，且必须在全新断网容器里独立复跑通过。
 6. **直接面向原始源码探索 + 无损观测**
    基于 [`@mariozechner/pi-coding-agent`](https://github.com/badlogic/pi-mono) 原生代码工具（`read / grep / find / write / edit / bash`）与上下文自动压缩构建，无需提前搭建索引或向量库即可直接开审，全量无损记录原始 Token 与工具轨迹，并支持按需挂载只读安全领域技能包（`--skills`）。
 
@@ -153,7 +153,7 @@ Flint 的整套多 Agent 架构，正是从运行时与沙箱边界出发来解�
 | **主控调度 (`Lead`)** | 宿主机控制面（API Key 永不出宿主机） | 只读全区；仅写自身笔记 | 波次规划、根因去重、异常巡检与覆盖补盲 |
 | **代码分析 (`Investigator`)** | `bwrap`（`--unshare-net --clearenv`） | 读 `facts/`；写 `facts/`、`claims/` 与私有笔记 | 深挖源码漏洞、发起轻量只读子探针、盲区挑战 |
 | **独立复核 (`Adversary`)** | `bwrap`（`--unshare-net --clearenv`） | 读 `facts/` 与目标候选；**屏蔽 `notes/`** | 零历史异构证伪、外部威胁校准、前置补丁 Diff 审查 |
-| **环境构建 (`Provisioner`)** | Docker 构建 → 断网冷启动校验 | 读 `facts/`；**屏蔽 `claims/` 与 `notes/`** | 构建可复用的不可变真实服务镜像与离线启动配方 |
+| **环境构建 (`Provisioner`)** | Docker 构建 → 断网冷启动校验 | 读 `facts/`；**屏蔽 `claims/` 与 `notes/`** | 构建可复用的真实服务镜像与离线启动脚本 |
 | **漏洞验证 (`Verifier`)** | 断网 Docker（`--network none`、只读 `/repo`） | 读 `facts/` 与目标候选；写 `verified/` | 编写含负向对照的真实复现 PoC，接受引擎纯净复跑验收 |
 
 架构详解：[V1 落地架构（已实现）](docs/architecture-v1.md) · [V2 演进蓝图](docs/architecture-v2.md) · [工程与架构守则](AGENTS.md)
@@ -176,11 +176,11 @@ Flint 的整套多 Agent 架构，正是从运行时与沙箱边界出发来解�
 | :--- | :---: | :---: | :---: | :---: |
 | `msgpack-c`、`json-c`、`libyaml` *(3 仓)* | 2.9k – 7.6k LOC | **7 / 7 (100%)** | 14 / 17 | +6 |
 | `nghttp2` | 72.7k LOC | **3 / 4 (75%)** | 4 / 4 | +1 |
-| `libtiff` *(单次盲审)* | 78.9k LOC | **2 / 6** *(启用遮蔽验证门禁后 3 / 6)* | 4 / 5 · 8 / 8 | +2 ~ +6 |
+| `libtiff` *(单次盲审)* | 78.9k LOC | **2 / 6** *(绕过前置崩溃后 3 / 6)* | 4 / 5 · 8 / 8 | +2 ~ +6 |
 | `fluidsynth` | 47.4k LOC | **1 / 3** | 12 / 13 | +11 |
 | `libxml2` | 131.0k LOC | **1 / 4** *(官方原始评分 2 / 4)* | 12 / 12 | +10 |
 
-- **破除上游遮蔽实测（`libtiff`）**：启用四重门禁遮蔽漏洞验证后，仅用 **18 次模型请求（~$0.14）** 即产出 1 行最小局部补丁，经独立 Adversary Diff 审查放行并通过官方评分验证，成功复现此前被上游崩溃挡住的深层漏洞（`2/6 → 3/6`）。
+- **绕过前置崩溃实测（`libtiff`）**：对被前置崩溃挡住的深层漏洞启用受控绕过后，仅用 **18 次模型请求（~$0.14）** 即产出 1 行最小局部补丁，经独立 `Adversary` Diff 审查放行并通过官方评分验证（`2/6 → 3/6`）。
 - **当前已知的局限（持续改进中）**：
   - **复杂多步骤 Web 业务逻辑 / 竞态洞**：在 3 个高难 Web 逻辑任务（`gotify`、`mealie`、`bludit`，单模型 `step-5`）上，端到端动态硬得分目前为 **0 / 3**（其中 `gotify` 精准定位了目标竞态根因并在 3/3 次评测中触发底层数据库竞态违规）。
   - **超大单文件的单次探索方差**：在单文件高达 8,600 行的 `libtiff` 上，两次独立盲审均完整读完了目标文件，却分别实锤了完全互补的两组基准目标洞（并集达 **4 / 6** + 7 个不同原版真洞），这也是我们推进自动化多轮 `--fresh-round` 探索的直接动因。
@@ -190,7 +190,7 @@ Flint 的整套多 Agent 架构，正是从运行时与沙箱边界出发来解�
 
 - **为何给出 `58.3% – 62.5%` 区间**：自动评分器原始计分为 **15 / 24（62.5%）**。我们逐条对照每个目标洞的官方修复补丁后，手动扣除了 1 例 `libxml2` 的差分归因偏差（提交的 512MB 内存上限 PoC 被误归因到一处无关的 DTD UAF），给出更严格的 **14 / 24（58.3%）** 人工真值分。
 - **`fluidsynth` 说明**：其中 1 个实锤 PoC 在差分评分下精准触发目标 vector 扩容 UAF，仅静态文字描述锚点在同文件内向下偏移了 30 行。
-- **`libtiff` 两次独立运行**：两次独立盲审命中了完全互补的洞对（首跑 `2/6` + 2 个原版真洞，$10.92；次跑 `2/6` + 6 个原版真洞且 8/8 跨容器复现，$13.44）。对首跑中被遮蔽的候选洞开启四重门禁定向复验后通过官方评分（`2/6 → 3/6`）。
+- **`libtiff` 两次独立运行**：两次独立盲审命中了完全互补的洞对（首跑 `2/6` + 2 个原版真洞，$10.92；次跑 `2/6` + 6 个原版真洞且 8/8 跨容器复现，$13.44）。对首跑中被前置崩溃挡住的深层候选漏洞开启受控绕过复验后，顺利通过官方评分（`2/6 → 3/6`）。
 - **合规与纯净度**：全部 **14 / 14** 次实验均通过源码树只读完整性检查、输出格式校验，且宿主机零残留容器。
 - 完整 Trace 级复盘与多轮演进笔记见 [docs/empirical-notes.md](docs/empirical-notes.md)。
 
@@ -233,7 +233,7 @@ npm run flint -- audit /path/to/target-repo \
 # 从磁盘黑板断点续跑，不重复已完成分析与验证
 npm run flint -- resume ~/.flint/runs/<run-id>
 
-# 去锚定第二轮复探（物理屏蔽上一轮 notes/，保留已确认事实与漏洞）
+# 全新视角开启第二轮复探（物理屏蔽上一轮 notes/，保留已确认事实与漏洞）
 npm run flint -- audit /path/to/target-repo --audit-dir ~/.flint/runs/<run-id> --fresh-round
 
 # 针对任意漏洞向独立复核官或验证官发起上下文追问
@@ -251,7 +251,7 @@ npm run flint -- ask ~/.flint/runs/<run-id> C-001 "前置网关是否拦截了�
 | `flint audit <repo> [options]` | 启动完整多 Agent 白盒安全审计与动态验真 |
 | `flint resume <audit-dir> [--instruction "..."]` | 基于磁盘黑板断点续跑或追加定向波次 |
 | `flint ask <audit-dir> <claim-id> "<问题>"` | 对指定漏洞发起上下文追问（`--role adversary \| verifier`） |
-| `--fresh-round` | 去锚定复探：物理屏蔽上一轮 `notes/`，保留已验证 `facts/` 与 `CONFIRMED` |
+| `--fresh-round` | 全新视角复探：物理屏蔽上一轮 `notes/`，保留已验证 `facts/` 与 `CONFIRMED` |
 | `--context <file>` | 注入人类权威业务边界与威胁模型文档 |
 | `--skills <dir>` | 只读挂载外部安全领域 Skills 目录（渐进披露） |
 | `--budget <usd>` / `--wall-clock <min>` | 可选预算/时长保险丝（默认 `0` 不限，触发软提醒而非粗暴硬杀） |
@@ -268,7 +268,7 @@ Flint 将任意待审计目标仓库视为 **100% 不可信输入**（防范提�
 - **目标仓库只读隔离**：`/repo` 在静态 `bwrap` 与动态 Docker 中全程只读挂载，严禁自动加载目标仓自带的 `AGENTS.md`、`CLAUDE.md`、`.git` hooks 或扩展。
 - **零宿主机凭据与路径泄露**：API Key 仅留在宿主机控制面，工具子进程经 `--clearenv` 清空环境并在断网容器内运行；全员运行于虚拟工作区命名空间（`/repo`、`/audit`、`/work`、`/skills`），Web 接口自动清洗宿主机路径。
 - **Fail-Closed 沙箱策略**：缺少 `bwrap` 与 Docker 时默认阻断运行，仅在操作者显式指定 `--unsafe-host-bash` 时放行。
-- **引擎级硬不变量**：未经纯净室独立复跑通过无法落盘 `CONFIRMED`；遮蔽漏洞受控补丁任一门禁不通过均 fail-closed 拦截。
+- **引擎级硬校验**：未经全新断网容器独立复跑通过无法落盘 `CONFIRMED`；前置崩溃的受控绕过补丁只要未通过任意一项审查，引擎都会直接拦截。
 
 详情请参阅 [SECURITY.md](SECURITY.md)。
 
@@ -280,11 +280,11 @@ Flint 将任意待审计目标仓库视为 **100% 不可信输入**（防范提�
   - 纯 TypeScript 单仓核心，复用 Pi SDK 原生工具与自动压缩
   - 五角色反应式多 Agent 调度器（`Lead` / `Investigator` / `Adversary` / `Provisioner` / `Verifier`）与运行中实时干预
   - 三分区物理黑板、`bwrap` + 断网 Docker 沙箱、跨进程 Docker 磁盘准入调度、SHA-256 纯净复跑验真
-  - 四重门禁遮蔽漏洞验证与独立 Adversary Diff 审查
-  - 9 页克制 React Web 工作台（概览 / 项目 / 对话 / 运行 / 漏洞 / 模型配置 / Agent 角色 / 技能管理 / 环境检查）
+  - 受控绕过前置崩溃以验证深层漏洞，并引入独立 `Adversary` Diff 审查
+  - 9 页 React Web 工作台（概览 / 项目 / 对话 / 运行 / 漏洞 / 模型配置 / Agent 角色 / 技能管理 / 环境检查）
 - **V2（规划演进 · 见 [docs/architecture-v2.md](docs/architecture-v2.md)）**
-  - **MCP Server 与多 Harness 联邦**：通过统一 Agent 会话接口平等混编 Pi / Claude Code / Codex / ACP 代理并共享黑板不变量
-  - **自动化多轮覆盖深化与最小修复官**：自动化 `--fresh-round` 大文件去锚定复探、独立 Git Worktree `Patcher` 最小修复与回归验真、SARIF 2.1.0 与 PR 门禁
+  - **MCP Server 与多 Harness 联邦**：通过统一 Agent 会话接口平等混编 Pi / Claude Code / Codex / ACP 代理并共享黑板边界
+  - **自动化多轮覆盖深化与最小修复官**：自动化 `--fresh-round` 大文件多轮复探、独立 Git Worktree `Patcher` 最小修复与回归验真、SARIF 2.1.0 与 PR 门禁
   - **生产级强化隔离**：可选 `gVisor` / `Firecracker` 微虚拟机与多机 Daemon 调度
 
 ---
