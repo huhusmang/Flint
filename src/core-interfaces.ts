@@ -215,7 +215,11 @@ export interface IFlintRunner {
     done: Promise<{ summary: string; reportPath: string }>;
   }>;
   askClaim(auditDir: string, claimId: string, question: string, role?: "adversary" | "verifier"): Promise<AskEntry>;
-  verifyClaim(auditDir: string, claimId: string): Promise<VerificationRecord>;
+  verifyClaim(
+    auditDir: string,
+    claimId: string,
+    opts?: { verifyEnv?: Record<string, string> },
+  ): Promise<VerificationRecord>;
   inspectRunDir(auditDir: string): Promise<RunDetail | null>;
   listPersistedRuns(): Promise<RunSummary[]>;
   getDoctor(): Promise<DoctorReport>;

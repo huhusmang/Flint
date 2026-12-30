@@ -614,7 +614,11 @@ export class FlintRunner implements IFlintRunner {
     }
   }
 
-  async verifyClaim(auditDirInput: string, claimId: string): Promise<VerificationRecord> {
+  async verifyClaim(
+    auditDirInput: string,
+    claimId: string,
+    opts?: { verifyEnv?: Record<string, string> },
+  ): Promise<VerificationRecord> {
     const auditDir = path.resolve(auditDirInput);
     const meta = await new BlackboardStore(auditDir).loadRunMeta();
     const runId = meta?.runId ?? path.basename(auditDir);
@@ -630,10 +634,35 @@ export class FlintRunner implements IFlintRunner {
 
     const { config: saved } = await this.getSavedConfig();
     const config = buildAuditConfig(
-      { repoPath, auditDir, roles: meta?.config?.roles, enableDynamicVerification: true },
+      {
+        repoPath,
+        auditDir,
+        roles: meta?.config?.roles,
+        enableDynamicVerification: true,
+        businessContextPath: meta?.config?.businessContextPath,
+        businessContextText: meta?.config?.businessContextText,
+        skillsDirs: meta?.config?.skillsDirs,
+        unsafeHostBash: meta?.config?.unsafeHostBash,
+        verifyImage: meta?.config?.verifyImage,
+        verifyNetwork: meta?.config?.verifyNetwork,
+        extraRoMounts: meta?.config?.extraRoMounts,
+        verifySeccompUnconfined: meta?.config?.verifySeccompUnconfined,
+        verifyMemory: meta?.config?.verifyMemory,
+        verifyEnv: opts?.verifyEnv,
+      },
       saved,
       runId,
     );
+
+    const businessContext = await loadTrustedBusinessContext(
+      config.businessContextPath,
+      config.businessContextText,
+    );
+    const resolvedExtraRoMounts = await validateExtraRoMounts(config.extraRoMounts);
+    const validatedVerifyEnv =
+      config.verifyEnv && Object.keys(config.verifyEnv).length > 0
+        ? validateVerifyEnvEntries(config.verifyEnv, listStoredSecretValues(this.configPath))
+        : undefined;
 
     const roleCfg = config.roles.verifier;
     const agentId = `ver-ondemand-${crypto.randomBytes(2).toString("hex")}`;
@@ -642,13 +671,22 @@ export class FlintRunner implements IFlintRunner {
       repoPath,
       auditDir,
       prepareNetwork: config.dockerPrepareNetwork,
+      verifyMemory: config.verifyMemory,
+      externalVerifyImage: config.verifyImage,
+      externalVerifyNetwork: config.verifyNetwork,
+      externalVerifyEnv: validatedVerifyEnv,
+      extraRoMounts: resolvedExtraRoMounts,
+      verifySeccompUnconfined: config.verifySeccompUnconfined,
       scopeToOwnResources: true,
     });
+    await dockerRuntime.hydrateRuntimesFromDisk().catch(() => {});
+    await dockerRuntime.initializeExternalRuntime();
 
     const sessionFactory =
       this.customSessionFactory ??
       createPiAgentSessionFactory({
         dockerRuntime,
+        extraRoMounts: resolvedExtraRoMounts,
         staticSandboxMode: config.staticSandboxMode,
         unsafeHostBash: config.unsafeHostBash,
       });
@@ -667,8 +705,11 @@ export class FlintRunner implements IFlintRunner {
         agentId,
         claimId,
         useVirtualPaths: true,
+        businessContext,
+        customPrompt: roleCfg.customPrompt,
         skills: roleSkills.verifier,
         enableDynamicVerification: true,
+        extraRoMountPaths: config.extraRoMounts?.map((m) => m.containerPath),
       }),
       skills: roleSkills.verifier,
       customTools: [
@@ -683,6 +724,7 @@ export class FlintRunner implements IFlintRunner {
       allowFactWrite: false,
       allowClaimWrite: false,
       allowVerifiedWrite: true,
+      allowEnvNotesWrite: true,
     });
 
     try {
@@ -704,6 +746,10 @@ export class FlintRunner implements IFlintRunner {
             (c) => `- ${c.id}: ${c.title}${c.anchors.length > 0 ? ` (${c.anchors.join(", ")})` : ""}`,
           ),
         );
+      }
+      const peerEnv = (await dockerRuntime.formatPeerEnvIndex().catch(() => ""))?.trim();
+      if (peerEnv) {
+        promptParts.push("", "## Available Peer Environment Snapshots & Notes", peerEnv);
       }
       const prompt = promptParts.join("\n");
 
