@@ -20,6 +20,7 @@ import {
   relativeToAudit,
 } from "../../lib/derive";
 import { formatBytes, formatRelative } from "../../lib/format";
+import { t, useI18n } from "../../lib/i18n";
 import { compactHostPaths } from "../../lib/paths";
 import type { RunDetail } from "../../types/contract";
 
@@ -36,7 +37,7 @@ interface BoardEntry {
   retiredNotice?: string;
 }
 
-function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
+function entriesFor(tab: BoardTab, detail: RunDetail, translate: typeof t = t): BoardEntry[] {
   const auditDir = detail.summary.auditDir;
 
   switch (tab) {
@@ -45,7 +46,9 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
         const retired = fact.status === "superseded";
         const retiredNotice = retired
           ? [
-              fact.supersededBy ? `已由 ${fact.supersededBy} 替代` : "已标记为过时",
+              fact.supersededBy
+                ? translate("live.board.factSupersededBy", { id: fact.supersededBy })
+                : translate("live.board.factOutdated"),
               fact.supersededReason ? fact.supersededReason : null,
             ]
               .filter(Boolean)
@@ -54,9 +57,21 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
         return {
           key: `fact:${fact.id}`,
           title: fact.title,
-          subtitle: retired && fact.supersededBy ? `${fact.relPath} · 已被 ${fact.supersededBy} 替代` : fact.relPath,
+          subtitle:
+            retired && fact.supersededBy
+              ? translate("live.board.factReplacedSubtitle", {
+                  path: fact.relPath,
+                  id: fact.supersededBy,
+                })
+              : fact.relPath,
           relPath: fact.relPath,
-          badge: retired ? "已退役" : fact.anchors.length > 0 ? `${fact.anchors.length} 锚点` : undefined,
+          badge: retired
+            ? translate("live.board.retired")
+            : fact.anchors.length > 0
+              ? translate(fact.anchors.length === 1 ? "live.board.anchorOne" : "live.board.anchors", {
+                  count: fact.anchors.length,
+                })
+              : undefined,
           tone: retired ? ("warn" as Tone) : ("neutral" as Tone),
           retired,
           retiredNotice,
@@ -69,16 +84,19 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
         title: claim.title,
         subtitle:
           claim.status === "duplicate" && claim.duplicateOf
-            ? `${claim.relPath} · 已并入 ${claim.duplicateOf}`
+            ? translate("live.board.claimMergedSubtitle", {
+                path: claim.relPath,
+                id: claim.duplicateOf,
+              })
             : claim.relPath,
         relPath: claim.relPath,
         badge:
           claim.status === "duplicate" && claim.duplicateOf
-            ? `${SEVERITY_LABELS[claim.severity]} · 并入 ${claim.duplicateOf}`
+            ? `${SEVERITY_LABELS[claim.severity]} · ${translate("claimStatus.mergedInto", { id: claim.duplicateOf })}`
             : claim.status === "env_blocked" && claim.verification?.blockReason === "masked"
-              ? `${SEVERITY_LABELS[claim.severity]} · 前置遮蔽`
+              ? `${SEVERITY_LABELS[claim.severity]} · ${translate("claimStatus.masked")}`
               : claim.status === "confirmed" && claim.verification?.sourceBasis === "after_local_fixes"
-                ? `${SEVERITY_LABELS[claim.severity]} · 修复前置后确认`
+                ? `${SEVERITY_LABELS[claim.severity]} · ${translate("live.board.confirmedAfterLocalFixes")}`
                 : `${SEVERITY_LABELS[claim.severity]} · ${CLAIM_STATUS_LABELS[claim.status]}`,
         tone:
           claim.status === "confirmed"
@@ -92,7 +110,9 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
         retiredNotice:
           claim.status === "duplicate"
             ? [
-                claim.duplicateOf ? `已并入 ${claim.duplicateOf}` : "已标记为重复漏洞",
+                claim.duplicateOf
+                  ? translate("live.board.claimMergedNotice", { id: claim.duplicateOf })
+                  : translate("live.board.claimDuplicateNotice"),
                 claim.duplicateReason || null,
               ]
                 .filter(Boolean)
@@ -103,10 +123,10 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
     case "notes":
       return detail.notes.map((note) => {
         const author = detail.agents.find((agent) => agent.agentId === note.agentId);
-        const authorLabel = author ? ROLE_LABELS[author.role] : "历史节点";
+        const authorLabel = author ? ROLE_LABELS[author.role] : translate("live.board.historicalAgent");
         return {
           key: `note:${note.relPath}`,
-          title: `${authorLabel}的分析记录`,
+          title: translate("live.board.noteTitle", { author: authorLabel }),
           subtitle: formatRelative(note.updatedAt),
           relPath: note.relPath,
           badge: note.sizeBytes > 0 ? formatBytes(note.sizeBytes) : undefined,
@@ -133,7 +153,9 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
 
       for (const claim of detail.claims) {
         const verdict = claim.adversaryVerdict;
-        if (verdict) push(claim.id, "复核报告", verdict.reportPath, "neutral");
+        if (verdict) {
+          push(claim.id, translate("live.board.artifactAdversaryReport"), verdict.reportPath, "neutral");
+        }
         const verification = claim.verification;
         if (verification) {
           const tone: Tone =
@@ -142,10 +164,15 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
               : verification.verdict === "REFUTED"
                 ? "danger"
                 : "warn";
-          push(claim.id, "验证报告", verification.reportPath, tone);
-          push(claim.id, "PoC 脚本", verification.pocPath, tone);
-          push(claim.id, "前置修复补丁", verification.localFixPatchPath, tone);
-          push(claim.id, "独立复跑日志", verification.replayLogPath, tone);
+          push(claim.id, translate("live.board.artifactVerificationReport"), verification.reportPath, tone);
+          push(claim.id, translate("live.board.artifactPocScript"), verification.pocPath, tone);
+          push(
+            claim.id,
+            translate("live.board.artifactLocalFixPatch"),
+            verification.localFixPatchPath,
+            tone,
+          );
+          push(claim.id, translate("live.board.artifactReplayLog"), verification.replayLogPath, tone);
         }
       }
       return rows;
@@ -155,7 +182,7 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
       return detail.telemetry.untouchedDirs.map((dir) => ({
         key: `untouched:${dir}`,
         title: dir,
-        subtitle: "未覆盖",
+        subtitle: translate("live.board.untouchedLabel"),
         relPath: null,
         tone: "warn" as Tone,
       }));
@@ -174,15 +201,10 @@ export function countBoardArtifacts(detail: RunDetail): number {
   );
 }
 
-const TABS: Array<{ id: BoardTab; label: string }> = [
-  { id: "claims", label: "候选漏洞" },
-  { id: "facts", label: "关键发现" },
-  { id: "notes", label: "分析记录" },
-  { id: "verified", label: "验证文件" },
-  { id: "untouched", label: "未覆盖目录" },
-];
+const TAB_IDS: readonly BoardTab[] = ["claims", "facts", "notes", "verified", "untouched"];
 
 function FileViewer({ runId, relPath }: { runId: string; relPath: string }) {
+  const { t: translate } = useI18n();
   const { content, loading, error } = useBlackboardFile(runId, relPath);
   const isMarkdown = /\.mdx?$/i.test(relPath);
 
@@ -199,7 +221,7 @@ function FileViewer({ runId, relPath }: { runId: string; relPath: string }) {
   if (error) {
     return (
       <p className="px-6 py-5 text-[12.5px] leading-relaxed text-danger">
-        读取失败：{error}
+        {translate("live.board.readFailed", { error })}
       </p>
     );
   }
@@ -219,13 +241,14 @@ function FileViewer({ runId, relPath }: { runId: string; relPath: string }) {
   );
 }
 
-/** Full-width master-detail blackboard explorer rendered inside the `审计产物` global tab. */
+/** Full-width master-detail blackboard explorer rendered inside the Blackboard global tab. */
 export function BlackboardPane({ detail }: { detail: RunDetail }) {
+  const { t: translate } = useI18n();
   const split = useMediaQuery("(min-width: 1024px)");
   const [tab, setTab] = useState<BoardTab>("claims");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
-  const entries = useMemo(() => entriesFor(tab, detail), [tab, detail]);
+  const entries = useMemo(() => entriesFor(tab, detail, translate), [tab, detail, translate]);
   const counts = useMemo(
     () => ({
       facts: detail.facts.length,
@@ -249,29 +272,20 @@ export function BlackboardPane({ detail }: { detail: RunDetail }) {
 
   const activeEntry = entries.find((entry) => entry.key === selectedKey && entry.relPath !== null) ?? null;
 
-  const emptyTitle =
-    tab === "untouched"
-      ? "全部目录均已覆盖"
-      : tab === "verified"
-        ? "暂无验证文件"
-        : tab === "claims"
-          ? "暂无候选漏洞"
-          : tab === "facts"
-            ? "暂无关键发现"
-            : "暂无分析记录";
+  const emptyTitle = translate(`live.board.empty.${tab}` as const);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center gap-1 border-b border-line px-4 py-2">
-        {TABS.map((item) => {
-          const active = item.id === tab;
+        {TAB_IDS.map((tabId) => {
+          const active = tabId === tab;
           return (
             <button
-              key={item.id}
+              key={tabId}
               type="button"
               aria-pressed={active}
               onClick={() => {
-                setTab(item.id);
+                setTab(tabId);
                 setSelectedKey(null);
               }}
               className={cx(
@@ -279,8 +293,8 @@ export function BlackboardPane({ detail }: { detail: RunDetail }) {
                 active ? "bg-active font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
               )}
             >
-              {item.label}
-              <span className="font-mono text-[11px] tabular-nums text-faint">{counts[item.id]}</span>
+              {translate(`live.board.tab.${tabId}` as const)}
+              <span className="font-mono text-[11px] tabular-nums text-faint">{counts[tabId]}</span>
             </button>
           );
         })}
@@ -367,7 +381,7 @@ export function BlackboardPane({ detail }: { detail: RunDetail }) {
                       {activeEntry.badge}
                     </Pill>
                   ) : null}
-                  <CopyButton value={activeEntry.relPath} label="复制路径" size="xs" />
+                  <CopyButton value={activeEntry.relPath} label={translate("live.board.copyPath")} size="xs" />
                 </div>
                 <div className="min-h-0 flex-1 overflow-y-auto">
                   {activeEntry.retiredNotice ? (
@@ -380,7 +394,7 @@ export function BlackboardPane({ detail }: { detail: RunDetail }) {
               </>
             ) : (
               <div className="flex min-h-0 flex-1 items-center justify-center">
-                <EmptyState title="选择左侧文件查看内容" />
+                <EmptyState title={translate("live.board.selectFile")} />
               </div>
             )}
           </div>

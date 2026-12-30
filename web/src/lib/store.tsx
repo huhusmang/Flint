@@ -17,6 +17,7 @@ import {
 import { api, mergeTelemetry, normalizeRunDetail, normalizeRuns } from "./api";
 import { claimKey, findClaim, recomputeSummary } from "./derive";
 import { errorMessage, isAbortError, scrubHostPaths } from "./errors";
+import { t, useLocale, type Locale } from "./i18n";
 import { buildRoute, parseRoute, routeTitle, type ParsedRoute } from "./router";
 import {
   applyBackfillEvents,
@@ -815,12 +816,14 @@ export interface AppActions {
 interface AppContextValue {
   state: AppState;
   actions: AppActions;
+  locale: Locale;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reducer, undefined, createInitialState);
+  const locale = useLocale();
   const socketRef = useRef<FlintSocket | null>(null);
 
   useEffect(() => {
@@ -846,7 +849,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } else {
       window.history.replaceState(null, "", routeUrl);
     }
-  }, [routeUrl, state.view, state.urlSyncMode]);
+  }, [routeUrl, state.view, state.urlSyncMode, locale]);
 
   const notify = useCallback((tone: ToastTone, title: string, description?: string) => {
     dispatch({ type: "toast_push", toast: { id: ++toastSeq, tone, title, description } });
@@ -874,7 +877,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           dispatch({ type: "runs_loaded", runs: normalizeRuns(message.runs) });
           break;
         case "error":
-          notify("danger", "事件流错误", errorMessage(message.message));
+          notify("danger", t("store.streamError"), errorMessage(message.message));
           break;
         default:
           break;
@@ -1025,7 +1028,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [notify],
   );
 
-  const value = useMemo<AppContextValue>(() => ({ state, actions }), [state, actions]);
+  const value = useMemo<AppContextValue>(() => ({ state, actions, locale }), [state, actions, locale]);
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 }

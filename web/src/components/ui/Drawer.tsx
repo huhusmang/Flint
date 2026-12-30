@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
+import { useI18n } from "../../lib/i18n";
 import { IconButton, cx } from "./primitives";
 
 const EXIT_MS = 220;
@@ -22,6 +23,7 @@ export function Drawer({
   widthClass?: string;
   busy?: boolean;
 }) {
+  const { t } = useI18n();
   const [mounted, setMounted] = useState(open);
   const [entered, setEntered] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -113,7 +115,7 @@ export function Drawer({
       >
         <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line px-5">
           <h2 className="truncate text-[15px] font-semibold text-ink">{title}</h2>
-          <IconButton ref={closeRef} label="关闭" size="sm" disabled={busy} onClick={onClose}>
+          <IconButton ref={closeRef} label={t("action.close")} size="sm" disabled={busy} onClick={onClose}>
             <X className="size-4" />
           </IconButton>
         </header>

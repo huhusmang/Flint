@@ -17,23 +17,26 @@ import type {
   VerificationVerdict,
 } from "../types/domain";
 import type { RunDetail, RunSummary } from "../types/contract";
+import { liveRecord, t } from "./i18n";
 
 export const ROLE_ORDER: RoleName[] = ["lead", "investigator", "adversary", "provisioner", "verifier"];
 
-export const ROLE_LABELS: Record<RoleName, string> = {
-  lead: "主控调度",
-  investigator: "代码分析",
-  adversary: "独立复核",
-  provisioner: "环境构建",
-  verifier: "漏洞验证",
-};
+export const ROLE_LABELS: Record<RoleName, string> = liveRecord(
+  (role) => t(`role.${role}` as const),
+  ROLE_ORDER,
+);
 
-export const ATTACKER_CLASS_LABELS: Record<AttackerClass, string> = {
-  external_unauth: "外部未认证",
-  external_interaction: "外部需交互",
-  authenticated_low: "低权已认证",
-  privileged_or_local: "高权/内部",
-};
+const ATTACKER_CLASSES: readonly AttackerClass[] = [
+  "external_unauth",
+  "external_interaction",
+  "authenticated_low",
+  "privileged_or_local",
+];
+
+export const ATTACKER_CLASS_LABELS: Record<AttackerClass, string> = liveRecord(
+  (cls) => t(`attacker.${cls}` as const),
+  ATTACKER_CLASSES,
+);
 
 /**
  * Resolves a role config safely, defaulting `provisioner` from `verifier`
@@ -58,89 +61,106 @@ export function resolveWebRoleConfig(
 
 export const SEVERITY_ORDER: Severity[] = ["critical", "high", "medium", "low"];
 
-export const SEVERITY_LABELS: Record<Severity, string> = {
-  critical: "严重",
-  high: "高危",
-  medium: "中危",
-  low: "低危",
-};
+export const SEVERITY_LABELS: Record<Severity, string> = liveRecord(
+  (sev) => t(`severity.${sev}` as const),
+  SEVERITY_ORDER,
+);
 
-export const LEAD_STATE_LABELS: Record<LeadWorkState, string> = {
-  idle: "空闲",
-  working: "执行中",
-  waiting_for_children: "等待子代理",
-  completed: "已完成",
-  failed: "失败",
-  aborted: "已中止",
-};
+const LEAD_STATES: readonly LeadWorkState[] = [
+  "idle",
+  "working",
+  "waiting_for_children",
+  "completed",
+  "failed",
+  "aborted",
+];
 
-export const CHILD_STATUS_LABELS: Record<ChildTaskStatus, string> = {
-  queued: "排队",
-  running: "运行中",
-  completed: "完成",
-  failed: "失败",
-  cancelled: "已取消",
-};
+export const LEAD_STATE_LABELS: Record<LeadWorkState, string> = liveRecord(
+  (state) => t(`leadState.${state}` as const),
+  LEAD_STATES,
+);
 
-export const CLAIM_STATUS_LABELS: Record<ClaimStatus, string> = {
-  pending: "未复核",
-  in_review: "复核中",
-  passed: "静态通过",
-  rejected: "已驳回",
-  need_evidence: "证据不足",
-  verifying: "验证中",
-  confirmed: "已确认",
-  refuted: "已推翻",
-  env_blocked: "环境受限",
-  duplicate: "已合并",
-};
+const CHILD_STATUSES: readonly ChildTaskStatus[] = [
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+];
 
-export const ADVERSARY_VERDICT_LABELS: Record<AdversaryVerdict, string> = {
-  PASS: "通过",
-  REJECT: "驳回",
-  NEED_EVIDENCE: "证据不足",
-};
+export const CHILD_STATUS_LABELS: Record<ChildTaskStatus, string> = liveRecord(
+  (status) => t(`childStatus.${status}` as const),
+  CHILD_STATUSES,
+);
 
-export const VERIFICATION_LABELS: Record<VerificationVerdict, string> = {
-  CONFIRMED: "已确认",
-  REFUTED: "已推翻",
-  ENV_BLOCKED: "环境受限",
-};
+const CLAIM_STATUSES: readonly ClaimStatus[] = [
+  "pending",
+  "in_review",
+  "passed",
+  "rejected",
+  "need_evidence",
+  "verifying",
+  "confirmed",
+  "refuted",
+  "env_blocked",
+  "duplicate",
+];
+
+export const CLAIM_STATUS_LABELS: Record<ClaimStatus, string> = liveRecord(
+  (status) => t(`claimStatus.${status}` as const),
+  CLAIM_STATUSES,
+);
+
+const ADVERSARY_VERDICTS: readonly AdversaryVerdict[] = ["PASS", "REJECT", "NEED_EVIDENCE"];
+
+export const ADVERSARY_VERDICT_LABELS: Record<AdversaryVerdict, string> = liveRecord(
+  (verdict) => t(`adversaryVerdict.${verdict}` as const),
+  ADVERSARY_VERDICTS,
+);
+
+const VERIFICATION_VERDICTS: readonly VerificationVerdict[] = ["CONFIRMED", "REFUTED", "ENV_BLOCKED"];
+
+export const VERIFICATION_LABELS: Record<VerificationVerdict, string> = liveRecord(
+  (verdict) => t(`verification.${verdict}` as const),
+  VERIFICATION_VERDICTS,
+);
 
 /** Verification depth: L1 runs the PoC offline as-is, L2 builds a snapshot first. */
-export const VERIFICATION_TIER_LABELS: Record<"L1" | "L2", string> = {
-  L1: "L1 离线执行",
-  L2: "L2 按需构建",
-};
+export const VERIFICATION_TIER_LABELS: Record<"L1" | "L2", string> = liveRecord(
+  (tier) => t(`verificationTier.${tier}` as const),
+  ["L1", "L2"] as const,
+);
+
+const PROOF_MODES: readonly VerificationProofMode[] = [
+  "real_service",
+  "direct_import",
+  "extracted_harness",
+];
 
 /** Honest proof fidelity for dynamically verified claims. */
-export const VERIFICATION_PROOF_MODE_LABELS: Record<VerificationProofMode, string> = {
-  real_service: "真实服务",
-  direct_import: "直接导入",
-  extracted_harness: "源码抽取验证",
-};
+export const VERIFICATION_PROOF_MODE_LABELS: Record<VerificationProofMode, string> = liveRecord(
+  (mode) => t(`proofMode.${mode}` as const),
+  PROOF_MODES,
+);
 
-export const DELIVERY_LABELS: Record<DeliveryBehavior, string> = {
-  steer: "转向",
-  queue: "排队",
-  interrupt: "打断",
-};
+const DELIVERY_MODES: readonly DeliveryBehavior[] = ["steer", "queue", "interrupt"];
 
-export const DELIVERY_HINTS: Record<DeliveryBehavior, string> = {
-  steer: "下一次工具调用结束后插入",
-  queue: "本轮结束后送达",
-  interrupt: "立即打断并开新轮",
-};
+export const DELIVERY_LABELS: Record<DeliveryBehavior, string> = liveRecord(
+  (mode) => t(`delivery.${mode}` as const),
+  DELIVERY_MODES,
+);
 
-export const DELIVERED_LABELS: Record<
-  "immediate_steer" | "queued" | "interrupted" | "woke_lead",
-  string
-> = {
-  immediate_steer: "已转向",
-  queued: "已排队",
-  interrupted: "已打断",
-  woke_lead: "已唤醒主控",
-};
+export const DELIVERY_HINTS: Record<DeliveryBehavior, string> = liveRecord(
+  (mode) => t(`delivery.hint.${mode}` as const),
+  DELIVERY_MODES,
+);
+
+const DELIVERED_KINDS = ["immediate_steer", "queued", "interrupted", "woke_lead"] as const;
+
+export const DELIVERED_LABELS: Record<(typeof DELIVERED_KINDS)[number], string> = liveRecord(
+  (kind) => t(`delivered.${kind}` as const),
+  DELIVERED_KINDS,
+);
 
 /**
  * Honest evidence certainty. A claim only reaches `confirmed` through a
@@ -148,13 +168,18 @@ export const DELIVERED_LABELS: Record<
  */
 export type EvidenceTier = "confirmed" | "env_blocked" | "static_pass" | "pending" | "excluded";
 
-export const EVIDENCE_TIER_LABELS: Record<EvidenceTier, string> = {
-  confirmed: "已确认",
-  env_blocked: "环境受限",
-  static_pass: "静态通过",
-  pending: "未复核",
-  excluded: "已排除",
-};
+const EVIDENCE_TIERS: readonly EvidenceTier[] = [
+  "confirmed",
+  "env_blocked",
+  "static_pass",
+  "pending",
+  "excluded",
+];
+
+export const EVIDENCE_TIER_LABELS: Record<EvidenceTier, string> = liveRecord(
+  (tier) => t(`tier.${tier}` as const),
+  EVIDENCE_TIERS,
+);
 
 export const MATRIX_COLUMNS: EvidenceTier[] = ["confirmed", "env_blocked", "static_pass", "pending"];
 
@@ -195,32 +220,31 @@ export function isLocalReproduced(claim: ClaimRecord): boolean {
 }
 
 /**
- * Honest human-readable badge for a claim, aware of whether the run is still live:
- * - Distinguishes real-service E2E proofs (`真实实例实锤`) from local module reproductions (`局部复现`).
- * - Merged duplicates explicitly point to their canonical claim (`并入 C-001`).
- * - Unreviewed claims never claim to be "分析中" after the run has already ended.
+ * Honest human-readable badge for a claim, aware of whether the run is still live.
  */
 export function claimStatusLabel(claim: ClaimRecord, runLive: boolean): string {
   if (claim.status === "duplicate") {
-    return claim.duplicateOf ? `并入 ${claim.duplicateOf}` : "已合并";
+    return claim.duplicateOf
+      ? t("claimStatus.mergedInto", { id: claim.duplicateOf })
+      : t("claimStatus.duplicate");
   }
   const tier = evidenceTier(claim);
   if (tier === "confirmed") {
-    if (claim.verification?.proofMode === "real_service") return "真实实例实锤";
+    if (claim.verification?.proofMode === "real_service") return t("claimStatus.realServiceConfirmed");
     if (
       claim.verification?.proofMode === "direct_import" ||
       claim.verification?.proofMode === "extracted_harness"
     ) {
-      return "局部复现";
+      return t("claimStatus.localReproduced");
     }
     return EVIDENCE_TIER_LABELS[tier];
   }
   if (tier === "env_blocked" && claim.verification?.blockReason === "masked") {
-    return "前置遮蔽";
+    return t("claimStatus.masked");
   }
   if (tier === "pending") {
-    if (claim.status === "in_review" && runLive) return "复核中";
-    return runLive ? "待复核" : "未复核";
+    if (claim.status === "in_review" && runLive) return t("claimStatus.in_review");
+    return runLive ? t("claimStatus.awaitingReview") : t("claimStatus.pending");
   }
   return EVIDENCE_TIER_LABELS[tier];
 }
@@ -233,14 +257,25 @@ export type InboxTab =
   | "pending"
   | "excluded";
 
-export const INBOX_TABS: Array<{ id: InboxTab; label: string; hint: string }> = [
-  { id: "high", label: "高确定性", hint: "已确认 + 环境受限 + 静态通过" },
-  { id: "confirmed", label: "已确认", hint: "独立复跑通过" },
-  { id: "env_blocked", label: "环境受限", hint: "静态成立但环境跑不通" },
-  { id: "static_pass", label: "静态通过", hint: "已通过独立复核，尚未动态验证" },
-  { id: "pending", label: "未复核", hint: "尚未完成独立复核" },
-  { id: "excluded", label: "已排除", hint: "已驳回、复跑推翻或已合并去重" },
+const INBOX_TAB_IDS: readonly InboxTab[] = [
+  "high",
+  "confirmed",
+  "env_blocked",
+  "static_pass",
+  "pending",
+  "excluded",
 ];
+
+export const INBOX_TABS: Array<{ id: InboxTab; readonly label: string; readonly hint: string }> =
+  INBOX_TAB_IDS.map((id) => ({
+    id,
+    get label() {
+      return t(`inboxTab.${id}` as const);
+    },
+    get hint() {
+      return t(`inboxTab.${id}.hint` as const);
+    },
+  }));
 
 export function matchesInboxTab(claim: ClaimRecord, tab: InboxTab): boolean {
   const tier = evidenceTier(claim);

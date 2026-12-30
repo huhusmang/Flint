@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -13,14 +13,32 @@
     <script>
       (function () {
         var theme = "light";
+        var locale = "en";
         try {
           var stored = window.localStorage.getItem("flint.theme");
           if (stored === "dark" || stored === "light") theme = stored;
         } catch (error) {
           /* storage unavailable: keep the default daylight theme */
         }
+        try {
+          var q = new URLSearchParams(window.location.search).get("lang");
+          if (q === "en" || q === "zh") {
+            locale = q;
+            window.localStorage.setItem("flint.locale", q);
+          } else {
+            var storedLang = window.localStorage.getItem("flint.locale");
+            if (storedLang === "en" || storedLang === "zh") {
+              locale = storedLang;
+            } else if ((window.navigator.language || "").toLowerCase().indexOf("zh") === 0) {
+              locale = "zh";
+            }
+          }
+        } catch (error) {
+          /* storage unavailable */
+        }
         document.documentElement.dataset.theme = theme;
         document.documentElement.style.colorScheme = theme;
+        document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
       })();
     </script>
   </head>

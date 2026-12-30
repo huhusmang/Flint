@@ -1,4 +1,5 @@
 import { Fragment, useMemo, type ReactNode } from "react";
+import { useI18n } from "../lib/i18n";
 import { AnchorChip } from "./AnchorChip";
 import { CodeBlock } from "./CodeBlock";
 import { cx } from "./ui/primitives";
@@ -403,14 +404,15 @@ function renderBlock(block: Block, key: string): ReactNode {
 export function MarkdownView({
   content,
   className,
-  emptyLabel = "（暂无内容）",
+  emptyLabel,
 }: {
   content: string;
   className?: string;
   emptyLabel?: string;
 }) {
+  const { t } = useI18n();
   const blocks = useMemo(() => parseBlocks(content), [content]);
-  if (!content.trim()) return <p className="text-[12.5px] text-faint">{emptyLabel}</p>;
+  if (!content.trim()) return <p className="text-[12.5px] text-faint">{emptyLabel ?? t("md.empty")}</p>;
   return (
     <div className={cx("flint-prose", className)}>
       {blocks.map((block, index) => (

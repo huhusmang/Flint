@@ -158,7 +158,7 @@ export function createApiHandler(opts: ApiHandlerOptions) {
           sendJson(res, 200, status);
         } catch (err) {
           throw new HttpError(
-            `同步 models.dev 价格表失败：${err instanceof Error ? err.message : String(err)}`,
+            `Failed to sync models.dev pricing catalog: ${err instanceof Error ? err.message : String(err)}`,
             502,
           );
         }
@@ -801,7 +801,7 @@ function resolveDirectories(values: string[], configured: string[]): string[] {
   return [...new Set(values.map((value) => {
     if (!value.startsWith("directory:")) return value;
     const dir = known.get(value);
-    if (!dir) throw new HttpError("目录配置已变化，请刷新后重试", 409);
+    if (!dir) throw new HttpError("Directory configuration changed. Refresh and try again.", 409);
     return dir;
   }))];
 }
@@ -809,7 +809,7 @@ function resolveDirectories(values: string[], configured: string[]): string[] {
 function projectLimit(value: unknown): number | null | undefined {
   if (value === null || value === undefined) return value;
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-    throw new HttpError("预算和时长必须为非负数或留空", 400);
+    throw new HttpError("budgetUsd and wallClockMinutes must be non-negative numbers or omitted", 400);
   }
   return value;
 }
@@ -921,7 +921,7 @@ async function streamRequestToFile(
       if (settled) return;
       bytes += chunk.length;
       if (bytes > maxBytes) {
-        fail(new HttpError(`上传文件超过上限（最大 ${Math.round(maxBytes / (1024 * 1024))}MB）`, 413));
+        fail(new HttpError(`Uploaded file exceeds ${Math.round(maxBytes / (1024 * 1024))}MB limit`, 413));
         return;
       }
       if (!out.write(chunk)) {
@@ -935,7 +935,7 @@ async function streamRequestToFile(
         if (settled) return;
         if (bytes === 0) {
           settled = true;
-          reject(new HttpError("上传文件内容为空", 400));
+          reject(new HttpError("Uploaded file is empty", 400));
           return;
         }
         settled = true;

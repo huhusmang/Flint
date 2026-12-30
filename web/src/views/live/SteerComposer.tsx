@@ -15,14 +15,12 @@ import {
   sortAgents,
 } from "../../lib/derive";
 import { errorMessage } from "../../lib/errors";
+import { useI18n } from "../../lib/i18n";
 import { useApp } from "../../lib/store";
 import type { RunDetail, SteerResponse } from "../../types/contract";
 import type { AgentTaskRecord, DeliveryBehavior } from "../../types/domain";
 
 const BEHAVIORS: DeliveryBehavior[] = ["steer", "queue", "interrupt"];
-
-const ADVERSARY_LOCK_HINT =
-  "独立复核节点独立运行，不接受运行中指令。需要止损时请在执行节点中取消该节点。";
 
 interface Feedback {
   delivered: SteerResponse["delivered"];
@@ -38,6 +36,7 @@ export function SteerComposer({
   focusedAgentId?: string | null;
 }) {
   const { actions } = useApp();
+  const { locale, t } = useI18n();
   const [targetId, setTargetId] = useState<string>("");
   const [behavior, setBehavior] = useState<DeliveryBehavior>("steer");
   const [message, setMessage] = useState("");
@@ -46,11 +45,12 @@ export function SteerComposer({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const targets = useMemo<AgentTaskRecord[]>(() => {
+    void locale;
     const children = sortAgents(childAgents(detail)).filter(
       (agent) => agent.status === "running" || agent.status === "queued",
     );
     return [leadNode(detail), ...children];
-  }, [detail]);
+  }, [detail, locale]);
 
   const target = targets.find((agent) => agent.agentId === targetId) ?? targets[0];
   const adversaryTarget = isAdversary(target);
@@ -101,13 +101,15 @@ export function SteerComposer({
         targetId: response.targetAgentId,
       });
       setMessage("");
-      actions.notify("ok", "指令已送达", DELIVERED_LABELS[response.delivered]);
+      actions.notify("ok", t("live.steer.deliveredTitle"), DELIVERED_LABELS[response.delivered]);
     } catch (cause) {
-      actions.notify("danger", "指令发送失败", errorMessage(cause));
+      actions.notify("danger", t("live.steer.failedTitle"), errorMessage(cause));
     } finally {
       setSending(false);
     }
   };
+
+  const adversaryLockHint = t("live.steer.adversaryLockHint");
 
   const targetGroups: PopoverGroup[] = [
     {
@@ -116,9 +118,11 @@ export function SteerComposer({
         const lead = agent.role === "lead";
         return {
           id: agent.agentId,
-          label: lead ? `${ROLE_LABELS.lead}（默认）` : agent.title || ROLE_LABELS[agent.role],
-          description: lead ? "工作台默认目标" : CHILD_STATUS_LABELS[agent.status],
-          hint: isAdversary(agent) ? "已锁定" : undefined,
+          label: lead
+            ? t("live.steer.leadDefault", { role: ROLE_LABELS.lead })
+            : agent.title || ROLE_LABELS[agent.role],
+          description: lead ? t("live.steer.leadDefaultDesc") : CHILD_STATUS_LABELS[agent.status],
+          hint: isAdversary(agent) ? t("live.steer.locked") : undefined,
           selected: agent.agentId === target?.agentId,
           onSelect: () => setTargetId(agent.agentId),
         };
@@ -133,12 +137,12 @@ export function SteerComposer({
       <div className="rounded-2xl border border-line-control bg-elevated shadow-card transition-colors duration-150 focus-within:border-line-hover">
         <textarea
           ref={textareaRef}
-          aria-label="指令内容"
+          aria-label={t("live.steer.inputAria")}
           rows={1}
           disabled={adversaryTarget}
           value={message}
           placeholder={
-            adversaryTarget ? "独立复核已锁定，无法发送指令" : "给主控调度或某个节点下达指令…"
+            adversaryTarget ? t("live.steer.placeholderLocked") : t("live.steer.placeholder")
           }
           onChange={(event) => setMessage(event.target.value)}
           onKeyDown={(event) => {
@@ -150,23 +154,29 @@ export function SteerComposer({
         />
 
         <div className="flex items-center gap-1 px-2 pb-2">
-          <PopoverMenu label="选择目标节点" groups={targetGroups} side="top" align="start" width={300}>
+          <PopoverMenu
+            label={t("live.steer.selectTargetAria")}
+            groups={targetGroups}
+            side="top"
+            align="start"
+            width={300}
+          >
             {({ ref, open, toggle }) => (
               <PopoverPill
                 triggerRef={ref}
                 open={open}
                 onToggle={toggle}
-                label="选择目标节点"
+                label={t("live.steer.selectTargetAria")}
                 icon={<Target className="size-3.5" />}
               >
-                {target ? target.title || ROLE_LABELS[target.role] : "选择节点"}
+                {target ? target.title || ROLE_LABELS[target.role] : t("live.steer.selectTargetFallback")}
               </PopoverPill>
             )}
           </PopoverMenu>
 
           <div
             role="radiogroup"
-            aria-label="发送方式"
+            aria-label={t("live.steer.deliveryAria")}
             className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5"
           >
             {BEHAVIORS.map((item) => {
@@ -178,7 +188,7 @@ export function SteerComposer({
                   role="radio"
                   aria-checked={active}
                   disabled={adversaryTarget}
-                  title={adversaryTarget ? ADVERSARY_LOCK_HINT : DELIVERY_HINTS[item]}
+                  title={adversaryTarget ? adversaryLockHint : DELIVERY_HINTS[item]}
                   onClick={() => setBehavior(item)}
                   className={cx(
                     "flint-focus inline-flex h-7 items-center rounded-md px-2 font-mono text-[11.5px] whitespace-nowrap",
@@ -204,7 +214,7 @@ export function SteerComposer({
 
           <button
             type="button"
-            aria-label="发送指令"
+            aria-label={t("live.steer.sendAria")}
             disabled={adversaryTarget || message.trim().length === 0 || sending}
             onClick={() => void send()}
             className={cx(
@@ -222,16 +232,16 @@ export function SteerComposer({
         {adversaryTarget ? (
           <>
             <Lock className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">{ADVERSARY_LOCK_HINT}</span>
+            <span className="min-w-0 flex-1 truncate">{adversaryLockHint}</span>
           </>
         ) : (
           <>
             <span className="min-w-0 flex-1 truncate">{DELIVERY_HINTS[behavior]}</span>
             <span className="flex shrink-0 items-center gap-1">
               <Kbd>Enter</Kbd>
-              <span>发送</span>
+              <span>{t("live.steer.keySend")}</span>
               <Kbd>Shift</Kbd>
-              <span>+ Enter 换行</span>
+              <span>{t("live.steer.keyNewline")}</span>
             </span>
           </>
         )}

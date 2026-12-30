@@ -3,7 +3,7 @@ import { inferModelFamily as sharedInferModelFamily } from "../../../src/shared/
 
 /**
  * Single source of truth for model family inference shared with backend (`src/shared/model-family.ts`)
- * so UI heterogeneity indicators and backend同源告警 never drift.
+ * so UI heterogeneity indicators and backend same-family warnings never drift.
  */
 export function inferModelFamily(spec: Pick<ModelSpec, "provider" | "model" | "family">): string {
   return sharedInferModelFamily(spec);

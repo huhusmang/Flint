@@ -31,6 +31,7 @@ import {
 } from "../../lib/derive";
 import { scrubHostPaths } from "../../lib/errors";
 import { formatTime, formatUsd } from "../../lib/format";
+import { t, useI18n } from "../../lib/i18n";
 import { compactHostPaths } from "../../lib/paths";
 import { runProjectName } from "../../lib/projectDisplay";
 import { useApp, type TimelineEntry } from "../../lib/store";
@@ -39,14 +40,14 @@ import type { AgentTaskRecord, FlintEvent } from "../../types/domain";
 
 type Category = "lifecycle" | "agents" | "blackboard" | "verdicts" | "steer" | "budget";
 
-const CATEGORY_TABS: Array<{ id: Category | "all"; label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "lifecycle", label: "生命周期" },
-  { id: "agents", label: "节点" },
-  { id: "blackboard", label: "审计产物" },
-  { id: "verdicts", label: "裁决" },
-  { id: "steer", label: "指令" },
-  { id: "budget", label: "预算" },
+const CATEGORY_IDS: readonly (Category | "all")[] = [
+  "all",
+  "lifecycle",
+  "agents",
+  "blackboard",
+  "verdicts",
+  "steer",
+  "budget",
 ];
 
 interface Described {
@@ -60,31 +61,40 @@ interface Described {
   agentId?: string;
 }
 
-function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Described | null {
+function describe(
+  event: FlintEvent,
+  projects: readonly ProjectRecord[],
+  translate: typeof t = t,
+): Described | null {
   switch (event.type) {
     case "run_started":
       return {
         category: "lifecycle",
         icon: Play,
         tone: "info",
-        title: `审计启动 · ${runProjectName({ repoPath: event.repoPath }, projects)}`,
-        badge: event.freshRound ? "重新扫描" : undefined,
-        detail: event.sameFamilyWarning ? "独立复核与代码分析同源" : undefined,
+        title: translate("live.event.runStarted", {
+          project: runProjectName({ repoPath: event.repoPath }, projects),
+        }),
+        badge: event.freshRound ? translate("live.event.freshRound") : undefined,
+        detail: event.sameFamilyWarning ? translate("live.event.sameFamilyWarning") : undefined,
       };
     case "run_resumed":
       return {
         category: "lifecycle",
         icon: RotateCcw,
         tone: "info",
-        title: "继续运行",
-        detail: `沿用 ${event.existingFacts} 条关键发现、${event.existingClaims} 条候选漏洞`,
+        title: translate("live.event.runResumed"),
+        detail: translate("live.event.runResumedDetail", {
+          facts: event.existingFacts,
+          claims: event.existingClaims,
+        }),
       };
     case "run_completed":
       return {
         category: "lifecycle",
         icon: CheckCircle2,
         tone: "ok",
-        title: "审计完成",
+        title: translate("live.event.runCompleted"),
         badge: formatUsd(event.totalCostUsd),
         detail: event.summary,
       };
@@ -93,7 +103,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "lifecycle",
         icon: XCircle,
         tone: "danger",
-        title: "审计失败",
+        title: translate("live.event.runFailed"),
         detail: scrubHostPaths(event.error),
       };
     case "run_aborted":
@@ -101,7 +111,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "lifecycle",
         icon: Ban,
         tone: "warn",
-        title: "审计中止",
+        title: translate("live.event.runAborted"),
         detail: scrubHostPaths(event.reason),
       };
     case "lead_state_changed":
@@ -117,7 +127,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "agents",
         icon: Play,
         tone: "neutral",
-        title: `${ROLE_LABELS[event.agent.role]} 入队`,
+        title: translate("live.event.agentQueued", { role: ROLE_LABELS[event.agent.role] }),
         agentId: event.agent.agentId,
         detail: event.agent.brief || event.agent.title,
       };
@@ -126,7 +136,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "agents",
         icon: Play,
         tone: "info",
-        title: `${ROLE_LABELS[event.role]} 启动`,
+        title: translate("live.event.agentStarted", { role: ROLE_LABELS[event.role] }),
         badge: event.family,
         agentId: event.agentId,
         detail: event.model,
@@ -136,7 +146,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "agents",
         icon: CheckCircle2,
         tone: "ok",
-        title: `${ROLE_LABELS[event.role]} 完成`,
+        title: translate("live.event.agentCompleted", { role: ROLE_LABELS[event.role] }),
         badge: event.costUsd > 0 ? formatUsd(event.costUsd) : undefined,
         agentId: event.agentId,
         detail: event.summary,
@@ -146,7 +156,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "agents",
         icon: XCircle,
         tone: "danger",
-        title: `${ROLE_LABELS[event.role]} 失败`,
+        title: translate("live.event.agentFailed", { role: ROLE_LABELS[event.role] }),
         agentId: event.agentId,
         detail: scrubHostPaths(event.error),
       };
@@ -155,7 +165,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "agents",
         icon: Ban,
         tone: "warn",
-        title: `${ROLE_LABELS[event.role]} 已取消`,
+        title: translate("live.event.agentCancelled", { role: ROLE_LABELS[event.role] }),
         agentId: event.agentId,
         detail: scrubHostPaths(event.reason),
       };
@@ -164,7 +174,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "blackboard",
         icon: FileText,
         tone: "neutral",
-        title: `新增关键发现 · ${event.fact.title}`,
+        title: translate("live.event.factWritten", { title: event.fact.title }),
         agentId: event.fact.authorId,
         detail: event.fact.relPath,
         anchors: event.fact.anchors,
@@ -174,8 +184,8 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "blackboard",
         icon: FileText,
         tone: "warn",
-        title: `退役关键发现 · ${event.factId}`,
-        badge: `由 ${event.supersededBy} 替代`,
+        title: translate("live.event.factSuperseded", { id: event.factId }),
+        badge: translate("live.event.supersededBy", { id: event.supersededBy }),
         detail: event.reason,
       };
     case "watchdog_alert":
@@ -183,7 +193,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "agents",
         icon: AlertTriangle,
         tone: "warn",
-        title: `${ROLE_LABELS[event.role]} 状态告警`,
+        title: translate("live.event.watchdogAlert", { role: ROLE_LABELS[event.role] }),
         agentId: event.agentId,
         detail: scrubHostPaths(event.detail),
       };
@@ -192,7 +202,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "blackboard",
         icon: Gavel,
         tone: "neutral",
-        title: `新增候选漏洞 · ${event.claim.title}`,
+        title: translate("live.event.claimSubmitted", { title: event.claim.title }),
         badge: SEVERITY_LABELS[event.claim.severity],
         agentId: event.claim.authorId,
         detail: event.claim.relPath,
@@ -203,8 +213,8 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "blackboard",
         icon: Gavel,
         tone: "neutral",
-        title: `合并重复漏洞 · ${event.claimId}`,
-        badge: `并入 ${event.duplicateOf}`,
+        title: translate("live.event.claimDuplicated", { id: event.claimId }),
+        badge: translate("claimStatus.mergedInto", { id: event.duplicateOf }),
         detail: event.reason,
       };
     case "note_written":
@@ -212,7 +222,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "blackboard",
         icon: NotebookPen,
         tone: "neutral",
-        title: "更新分析记录",
+        title: translate("live.event.noteWritten"),
         agentId: event.agentId,
       };
     case "adversary_verdict":
@@ -225,8 +235,12 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
             : event.result.verdict === "REJECT"
               ? "danger"
               : "warn",
-        title: `独立复核 · ${ADVERSARY_VERDICT_LABELS[event.result.verdict]}`,
-        badge: event.result.heterogeneous ? "异构" : "同源",
+        title: translate("live.event.adversaryVerdict", {
+          verdict: ADVERSARY_VERDICT_LABELS[event.result.verdict],
+        }),
+        badge: event.result.heterogeneous
+          ? translate("live.event.heterogeneous")
+          : translate("live.event.sameFamily"),
         agentId: event.result.agentId,
         detail: event.result.summary,
         anchors: event.result.counterEvidenceAnchors,
@@ -241,7 +255,9 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
             : event.result.verdict === "REFUTED"
               ? "danger"
               : "warn",
-        title: `动态验证 · ${VERIFICATION_LABELS[event.result.verdict]}`,
+        title: translate("live.event.verificationResult", {
+          verdict: VERIFICATION_LABELS[event.result.verdict],
+        }),
         badge: VERIFICATION_TIER_LABELS[event.result.tier],
         agentId: event.result.agentId,
         detail: event.result.summary,
@@ -251,7 +267,7 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "verdicts",
         icon: ShieldCheck,
         tone: event.passed ? "ok" : "danger",
-        title: `独立复跑${event.passed ? "通过" : "未通过"}`,
+        title: event.passed ? translate("live.event.replayPassed") : translate("live.event.replayFailed"),
         badge: `exit_code: ${event.exitCode}`,
       };
     case "runtime_ready": {
@@ -261,9 +277,9 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         icon: FlaskConical,
         tone: ok ? "ok" : "warn",
         title: ok
-          ? `运行时环境就绪 · ${event.runtime.profile}`
-          : `运行时环境受阻 · ${event.runtime.profile}`,
-        badge: ok ? "离线冷启已验" : "构建受阻",
+          ? translate("live.event.runtimeReady", { profile: event.runtime.profile })
+          : translate("live.event.runtimeBlocked", { profile: event.runtime.profile }),
+        badge: ok ? translate("live.event.offlineBootVerified") : translate("live.event.buildBlocked"),
         agentId: event.runtime.agentId,
         detail: [event.runtime.image, event.runtime.serviceUrl, event.runtime.summary]
           .filter(Boolean)
@@ -275,7 +291,9 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "verdicts",
         icon: Scale,
         tone: event.hasGaps ? "warn" : "ok",
-        title: event.hasGaps ? "独立盲区复审 · 发现潜在盲区" : "独立盲区复审 · 覆盖充分",
+        title: event.hasGaps
+          ? translate("live.event.coverageGaps")
+          : translate("live.event.coverageSufficient"),
         badge: event.model,
         detail: event.opinion,
       };
@@ -284,7 +302,10 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "steer",
         icon: MessageSquare,
         tone: "info",
-        title: `${event.source === "human" ? "人工" : "主控"}指令已送达`,
+        title:
+          event.source === "human"
+            ? translate("live.event.humanPromptDelivered")
+            : translate("live.event.leadPromptDelivered"),
         badge: DELIVERY_LABELS[event.behavior],
         agentId: event.targetAgentId,
         detail: event.message,
@@ -294,7 +315,12 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "budget",
         icon: AlertTriangle,
         tone: "warn",
-        title: `预算预警 · ${event.scope === "global" ? "全场" : "子代理"}`,
+        title: translate("live.event.budgetWarning", {
+          scope:
+            event.scope === "global"
+              ? translate("live.budgetScope.global")
+              : translate("live.budgetScope.child"),
+        }),
         badge: `${formatUsd(event.costUsd)} / ${formatUsd(event.limitUsd)}`,
         agentId: event.agentId,
       };
@@ -303,9 +329,12 @@ function describe(event: FlintEvent, projects: readonly ProjectRecord[]): Descri
         category: "verdicts",
         icon: MessageSquare,
         tone: "info",
-        title: `已回复提问（${ROLE_LABELS[event.entry.role]}）`,
+        title: translate("live.event.askCompleted", { role: ROLE_LABELS[event.entry.role] }),
         agentId: event.entry.agentId,
-        detail: `问：${event.entry.question}\n答：${event.entry.answer}`,
+        detail: translate("live.event.askDetail", {
+          question: event.entry.question,
+          answer: event.entry.answer,
+        }),
       };
     default:
       return null;
@@ -335,6 +364,7 @@ function plainify(text: string): string {
 }
 
 function TimelineDetail({ text }: { text: string }) {
+  const { t: translate } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const safe = useMemo(() => compactHostPaths(text), [text]);
   const preview = useMemo(() => plainify(safe), [safe]);
@@ -363,7 +393,7 @@ function TimelineDetail({ text }: { text: string }) {
           onClick={() => setExpanded((current) => !current)}
           className="flint-focus mt-1 text-[11.5px] text-faint transition-colors duration-150 hover:text-ink"
         >
-          {expanded ? "收起" : "展开全文"}
+          {expanded ? translate("live.timeline.collapse") : translate("live.timeline.expand")}
         </button>
       ) : null}
     </div>
@@ -380,6 +410,7 @@ export function EventTimeline({
   /** The single-node context currently selected in the workbench, if any. */
   selectedAgentId?: string | null;
 }) {
+  const { locale, t: translate } = useI18n();
   const [category, setCategory] = useState<Category | "all">("all");
   const [scope, setScope] = useState<"all" | "agent">("all");
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -395,18 +426,23 @@ export function EventTimeline({
   }, [selectedAgent]);
 
   const agentLabels = useMemo(() => {
+    void locale;
     const map = new Map<string, string>();
     for (const agent of agents) map.set(agent.agentId, agentDisplayTitle(agent));
     return map;
-  }, [agents]);
+  }, [agents, locale]);
 
   const { state } = useApp();
   const described = useMemo(
     () =>
       entries
-        .map((entry) => ({ key: entry.key, ts: entry.event.ts, item: describe(entry.event, state.projects) }))
+        .map((entry) => ({
+          key: entry.key,
+          ts: entry.event.ts,
+          item: describe(entry.event, state.projects, translate),
+        }))
         .filter((row): row is { key: string; ts: string; item: Described } => row.item !== null),
-    [entries, state.projects],
+    [entries, state.projects, translate],
   );
 
   const scoped = useMemo(
@@ -452,22 +488,22 @@ export function EventTimeline({
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center gap-3 border-b border-line px-4 py-2">
         <div className="flint-scrollbar-none flex min-w-0 items-center gap-1 overflow-x-auto">
-          {CATEGORY_TABS.map((tab) => {
-            const active = tab.id === category;
+          {CATEGORY_IDS.map((tabId) => {
+            const active = tabId === category;
             return (
               <button
-                key={tab.id}
+                key={tabId}
                 type="button"
                 aria-pressed={active}
-                onClick={() => setCategory(tab.id)}
+                onClick={() => setCategory(tabId)}
                 className={cx(
                   "flint-focus inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2 text-[12px] whitespace-nowrap transition-[background-color,color] duration-150",
                   active ? "bg-active font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
                 )}
               >
-                {tab.label}
+                {translate(`live.timeline.cat.${tabId}` as const)}
                 <span className="font-mono text-[11px] tabular-nums text-faint">
-                  {counts[tab.id] ?? 0}
+                  {counts[tabId] ?? 0}
                 </span>
               </button>
             );
@@ -477,7 +513,7 @@ export function EventTimeline({
         {selectedAgent ? (
           <div
             role="group"
-            aria-label="事件范围"
+            aria-label={translate("live.timeline.scopeAria")}
             className="ml-auto flex shrink-0 items-center gap-1 rounded-full bg-subtle p-0.5"
           >
             <button
@@ -489,7 +525,7 @@ export function EventTimeline({
                 scope === "all" ? "bg-elevated font-medium text-ink ring-1 ring-line" : "text-muted hover:text-ink",
               )}
             >
-              全部节点
+              {translate("live.timeline.scopeAll")}
             </button>
             <button
               type="button"
@@ -499,13 +535,17 @@ export function EventTimeline({
                 "flint-focus h-6 max-w-[180px] rounded-full px-2 text-[12px] whitespace-nowrap transition-[background-color,color] duration-150",
                 scope === "agent" ? "bg-elevated font-medium text-ink ring-1 ring-line" : "text-muted hover:text-ink",
               )}
-              title={`仅看 ${agentDisplayTitle(selectedAgent)}`}
+              title={translate("live.timeline.scopeOnly", { agent: agentDisplayTitle(selectedAgent) })}
             >
-              <span className="block truncate">仅看 {agentDisplayTitle(selectedAgent)}</span>
+              <span className="block truncate">
+                {translate("live.timeline.scopeOnly", { agent: agentDisplayTitle(selectedAgent) })}
+              </span>
             </button>
           </div>
         ) : (
-          <span className="ml-auto shrink-0 text-[11.5px] text-faint">全部节点</span>
+          <span className="ml-auto shrink-0 text-[11.5px] text-faint">
+            {translate("live.timeline.scopeAll")}
+          </span>
         )}
       </div>
 
@@ -513,7 +553,11 @@ export function EventTimeline({
         <div ref={scrollRef} onScroll={onScroll} className="h-full overflow-y-auto">
           {filtered.length === 0 ? (
             <EmptyState
-              title={category === "all" ? "事件流还没有内容" : "该分类下暂无事件"}
+              title={
+                category === "all"
+                  ? translate("live.timeline.emptyAll")
+                  : translate("live.timeline.emptyCategory")
+              }
             />
           ) : (
             <ol className="py-1">
@@ -567,7 +611,7 @@ export function EventTimeline({
             className="flint-focus absolute right-4 bottom-4 inline-flex items-center gap-1.5 rounded-full border border-line bg-elevated px-3 py-1.5 text-[12px] text-ink shadow-pop transition-colors duration-150 hover:bg-hover"
           >
             <ArrowDown className="size-3.5" />
-            回到最新
+            {translate("live.jumpToLatest")}
           </button>
         ) : null}
       </div>

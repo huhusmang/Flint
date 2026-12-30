@@ -1,57 +1,87 @@
 /**
- * Single gate for every user-facing failure string. Backend text is English and
- * sometimes embeds host paths, so nothing reaches a toast, an inline notice or
- * the run banner without passing through here first.
+ * Single gate for every user-facing failure string. Backend text is normalized and
+ * scrubbed of host paths, then localized to the active UI locale before reaching
+ * any toast, inline notice, or run banner.
  */
 
 import { ApiError } from "./api";
+import { getLocale, t, type MessageKey } from "./i18n";
 import { HOST_PATH_RE } from "./paths";
-
-const NETWORK_MESSAGE = "无法连接 Flint 服务，请确认服务正在运行";
-const DEFAULT_MESSAGE = "操作失败，请稍后重试";
 
 const CJK_RE = /[\u3400-\u9fff]/;
 
-/** Known backend phrases, mapped to what the operator can actually do about them. */
-const KNOWN_MESSAGES: Array<[RegExp, string]> = [
-  [/run is already (active|live)/i, "该审计正在运行中，请先中止或等待其结束"],
-  [/invalid json/i, "请求内容格式不正确"],
-  [/content-type must be application\/json/i, "请求格式不受支持"],
-  [/request body (is required|must be a json object)/i, "请求内容不完整"],
-  [/request body exceeds/i, "提交的内容超出大小限制"],
-  [/skill file exceeds/i, "技能文件超过 1MB 上限"],
-  [/invalid skill slug/i, "技能标识不合法，请使用小写字母、数字、连字符或下划线"],
-  [/outside managed skills directory|invalid skill directory/i, "只能管理内置技能目录中的技能"],
-  [/skill file (path escapes|not found)|target is not a file/i, "技能文件不存在或不在允许的目录内"],
-  [/target repository directory does not exist/i, "目标仓库目录不存在"],
-  [/(repo)?path must exist and be a directory|not a directory/i, "目标目录不存在或不是目录"],
-  [/missing repopath|cannot resume|cannot start fresh round/i, "该审计缺少仓库信息，无法继续"],
-  [/claim .* not found/i, "未找到对应的候选漏洞"],
-  [/budgetusd|wallclockminutes/i, "预算与时长必须为非负数（0 表示不限）"],
-  [/maxconcurrentagents/i, "并发子代理数必须为正整数"],
-  [/childbudgetshare/i, "子代理预算占比需在 0 到 1 之间"],
-  [/staticSandboxMode/i, "静态沙箱模式无效"],
-  [/behavior must be/i, "投递方式无效"],
-  [/role must be adversary or verifier/i, "提问对象无效"],
-  [/failed to register model/i, "模型注册失败，请检查模型配置"],
-  [/escapes the static directory/i, "路径超出允许范围"],
-  [/\bnot found\b/i, "请求的内容不存在"],
-  [/^aborted$/i, "操作已取消"],
+/** Known backend phrases (English & legacy Chinese), mapped to localized actionable messages. */
+const KNOWN_MESSAGES: Array<[RegExp, MessageKey]> = [
+  [/run is already (active|live)/i, "err.runAlreadyActive"],
+  [/invalid json/i, "err.invalidJson"],
+  [/content-type must be application\/json/i, "err.unsupportedMedia"],
+  [/request body (is required|must be a json object)/i, "err.incompleteBody"],
+  [/request body exceeds/i, "err.bodyTooLarge"],
+  [/skill file exceeds/i, "err.skillTooLarge"],
+  [/invalid skill slug|技能标识必须为/i, "err.invalidSkillSlug"],
+  [/outside managed skills directory|invalid skill directory|无权读取该技能文件/i, "err.outsideManagedSkills"],
+  [/skill file (path escapes|not found)|target is not a file|技能文件不存在/i, "err.skillFileMissing"],
+  [/target repository directory does not exist/i, "err.repoDirMissing"],
+  [/(repo)?path must exist and be a directory|not a directory|必须是存在的本地目录/i, "err.dirMissing"],
+  [/missing repopath|cannot resume|cannot start fresh round/i, "err.missingRepo"],
+  [/claim .* not found/i, "err.claimNotFound"],
+  [/budgetusd|wallclockminutes|预算和时长必须为非负数/i, "err.invalidBudget"],
+  [/maxconcurrentagents/i, "err.invalidConcurrency"],
+  [/childbudgetshare/i, "err.invalidBudgetShare"],
+  [/staticSandboxMode/i, "err.invalidSandbox"],
+  [/behavior must be/i, "err.invalidBehavior"],
+  [/role must be adversary or verifier/i, "err.invalidAskRole"],
+  [/failed to register model/i, "err.modelRegisterFailed"],
+  [/escapes the static directory/i, "err.pathEscapes"],
+  [/目录配置已变化|directory configuration changed/i, "err.dirConfigChanged"],
+  [/消息内容不能为空|message content cannot be empty/i, "err.emptyMessage"],
+  [/no api key configured for role|未配置 API 密钥/i, "err.roleMissingKey"],
+  [/上传文件超过上限|uploaded file exceeds/i, "err.uploadTooLarge"],
+  [/上传文件内容为空|uploaded file is empty/i, "err.uploadEmpty"],
+  [/同步 models\.dev 价格表失败|failed to sync models\.dev/i, "err.pricingSyncFailed"],
+  [/分支名称不合法|版本标识不合法|目标版本不合法|invalid git ref/i, "err.gitRefInvalid"],
+  [/请输入有效的 HTTPS Git|valid HTTPS Git repository URL/i, "err.gitUrlInvalid"],
+  [/仅支持通过 HTTPS\/HTTP 协议|only HTTPS\/HTTP Git/i, "err.gitHttpOnly"],
+  [/克隆 Git 仓库失败|failed to clone git/i, "err.gitCloneFailed"],
+  [/仅 Git 仓库项目支持同步|only git projects support syncing/i, "err.gitSyncOnly"],
+  [/仅 Git 仓库项目支持按分支|only git projects support branch/i, "err.gitBranchOnly"],
+  [/仅 Git 仓库项目支持按指定版本|only git projects support ref/i, "err.gitRefOnly"],
+  [/拉取目标版本.*失败|拉取分支.*失败|failed to fetch (ref|branch)/i, "err.gitRefFetchFailed"],
+  [/正在审计运行中.*同步|audit is running.*sync/i, "err.gitBusy"],
+  [/项目缺少 Git 仓库地址|missing git repository url/i, "err.gitMissingUrl"],
+  [/仅支持同步由 Flint 托管|only flint-managed git/i, "err.gitManagedOnly"],
+  [/不是有效的 Git 仓库|not a valid git repository/i, "err.gitInvalidWorkspace"],
+  [/同步 Git 仓库失败|failed to sync git/i, "err.gitSyncFailed"],
+  [/未检测到有效源码文件|no valid source files/i, "err.archiveEmpty"],
+  [/解压体积超过 1GB|exceeds 1GB/i, "err.archiveTooLarge"],
+  [/仅支持 \.zip|only \.zip/i, "err.archiveUnsupported"],
+  [/安全拦截：压缩包|安全拦截：归档|unsafe archive/i, "err.archiveUnsafePath"],
+  [/解压导入失败|无法解压该文件|failed to extract archive/i, "err.archiveExtractFailed"],
+  [/SKILL\.md 内容不能为空|skill\.md content cannot be empty/i, "err.skillEmpty"],
+  [/仅允许从 HTTPS 链接导入|请输入有效的 HTTPS 链接|valid HTTPS URL/i, "err.skillUrlInvalid"],
+  [/拉取失败|网络拉取失败|failed to fetch skill/i, "err.skillFetchFailed"],
+  [/超过 512KB|exceeds 512KB/i, "err.skillRemoteTooLarge"],
+  [/使用访问令牌时必须通过 HTTPS|access tokens require https/i, "err.tokenNeedsHttps"],
+  [/网络请求超时|request timed out/i, "err.timeout"],
+  [/模型请求失败|model request failed/i, "err.modelFailed"],
+  [/模型连接异常|model connection/i, "err.modelConn"],
+  [/\bnot found\b/i, "err.notFound"],
+  [/^aborted$/i, "err.aborted"],
 ];
 
-const STATUS_MESSAGES: Record<number, string> = {
-  400: "请求参数不正确",
-  401: "没有访问权限",
-  403: "没有权限执行该操作",
-  404: "请求的内容不存在",
-  409: "当前状态不允许该操作",
-  413: "提交的内容超出大小限制",
-  415: "请求格式不受支持",
-  429: "操作过于频繁，请稍后重试",
-  500: "服务内部错误，请稍后重试",
-  502: "上游服务不可用",
-  503: "服务暂时不可用",
-  504: "服务响应超时",
+const STATUS_KEYS: Record<number, MessageKey> = {
+  400: "err.status.400",
+  401: "err.status.401",
+  403: "err.status.403",
+  404: "err.status.404",
+  409: "err.status.409",
+  413: "err.status.413",
+  415: "err.status.415",
+  429: "err.status.429",
+  500: "err.status.500",
+  502: "err.status.502",
+  503: "err.status.503",
+  504: "err.status.504",
 };
 
 function scrub(text: string): string {
@@ -68,30 +98,30 @@ export function scrubHostPaths(text: string): string {
 }
 
 function translate(text: string): string | null {
-  for (const [pattern, message] of KNOWN_MESSAGES) {
-    if (pattern.test(text)) return message;
+  for (const [pattern, key] of KNOWN_MESSAGES) {
+    if (pattern.test(text)) return t(key);
   }
   return null;
 }
 
-/**
- * Backend messages are trusted only when they are already written for humans in
- * Chinese; English jargon degrades to a known phrase or a status-level sentence.
- */
 export function errorMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   const status = error instanceof ApiError ? error.status : undefined;
 
-  if (status === 0) return NETWORK_MESSAGE;
+  if (status === 0) return t("err.network");
 
   const cleaned = scrub(raw);
-  if (cleaned && CJK_RE.test(cleaned)) return cleaned;
-
   const known = cleaned ? translate(cleaned) : null;
   if (known) return known;
 
-  if (status !== undefined && STATUS_MESSAGES[status]) return STATUS_MESSAGES[status];
-  return DEFAULT_MESSAGE;
+  const locale = getLocale();
+  if (locale === "zh" && cleaned && CJK_RE.test(cleaned)) return cleaned;
+  if (locale === "en" && cleaned && !CJK_RE.test(cleaned) && cleaned.length <= 160 && !/^(\d{3}\s)/.test(cleaned)) {
+    return cleaned;
+  }
+
+  if (status !== undefined && STATUS_KEYS[status]) return t(STATUS_KEYS[status]);
+  return t("err.default");
 }
 
 export function isAbortError(error: unknown): boolean {
@@ -102,18 +132,14 @@ const UPSTREAM_STATUS_RE = /\bHTTP\s+(\d{3})\b/i;
 const UPSTREAM_NETWORK_RE =
   /fetch failed|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPROTO|ENETUNREACH|EHOSTUNREACH|UND_ERR|aborted|timeout|certificate|self[- ]signed/i;
 
-/**
- * Provider probes answer with raw transport text (upstream bodies, Node fetch
- * errors). Only the actionable part survives: a Chinese hint from the backend,
- * the upstream HTTP status, or a plain connectivity sentence.
- */
 export function upstreamDetail(detail: string | undefined | null, fallback: string): string {
   const cleaned = scrub(detail ?? "");
   if (!cleaned) return fallback;
 
   const status = UPSTREAM_STATUS_RE.exec(cleaned);
-  if (status) return `上游服务返回 HTTP ${status[1]}`;
-  if (CJK_RE.test(cleaned)) return cleaned;
-  if (UPSTREAM_NETWORK_RE.test(cleaned)) return "无法连接上游服务，请检查网络与接口地址";
+  if (status) return t("err.upstreamHttp", { status: status[1] });
+  if (getLocale() === "zh" && CJK_RE.test(cleaned)) return cleaned;
+  if (UPSTREAM_NETWORK_RE.test(cleaned)) return t("err.upstreamNetwork");
+  if (getLocale() === "en" && !CJK_RE.test(cleaned) && cleaned.length <= 140) return cleaned;
   return fallback;
 }

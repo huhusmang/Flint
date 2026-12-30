@@ -4,14 +4,15 @@
  */
 
 import { baseName } from "./format";
+import { liveRecord, t } from "./i18n";
 import type { ProjectRecord, ProjectSourceType, RunSummary } from "../types/contract";
 
-export const PROJECT_SOURCE_LABELS: Record<ProjectSourceType, string> = {
-  git: "Git 仓库",
-  archive: "压缩包",
-  upload: "本地上传",
-  local: "本地仓库",
-};
+const SOURCE_TYPES: readonly ProjectSourceType[] = ["git", "archive", "upload", "local"];
+
+export const PROJECT_SOURCE_LABELS: Record<ProjectSourceType, string> = liveRecord(
+  (type) => t(`projectSource.${type}` as const),
+  SOURCE_TYPES,
+);
 
 export function projectSourceLabel(project: Pick<ProjectRecord, "sourceType">): string {
   return PROJECT_SOURCE_LABELS[project.sourceType ?? "local"];
@@ -23,14 +24,16 @@ export function projectSourceSummary(
   if (project.sourceType === "git") {
     if (project.sourceLabel) return project.sourceLabel;
     if (project.repoUrl) return project.repoUrl.replace(/^https?:\/\//i, "").replace(/\.git$/i, "");
-    return "Git 仓库";
+    return t("projectSource.git");
   }
   if (project.sourceType === "archive") {
-    return project.sourceLabel || "源码压缩包";
+    return project.sourceLabel || t("projectSource.archiveFallback");
   }
   if (project.sourceType === "upload") {
     if (project.sourceLabel) return project.sourceLabel;
-    return typeof project.fileCount === "number" ? `${project.fileCount} 个源码文件` : "本地文件夹";
+    return typeof project.fileCount === "number"
+      ? t("projectSource.fileCount", { count: project.fileCount })
+      : t("projectSource.folderFallback");
   }
   return project.sourceLabel || baseName(project.repoPath) || project.name;
 }
@@ -49,7 +52,9 @@ export function runProjectName(
 ): string {
   const matched = findProjectForRun(run, projects);
   const tail = baseName(run.repoPath);
-  const name = matched?.name ?? (/^(?:proj-[a-f0-9]{8,}|[a-f0-9]{64})$/i.test(tail) ? "已导入项目" : tail);
+  const name =
+    matched?.name ??
+    (/^(?:proj-[a-f0-9]{8,}|[a-f0-9]{64})$/i.test(tail) ? t("projectDisplay.importedProject") : tail);
   return run.repoGitBranch ? `${name} · ${run.repoGitBranch}` : name;
 }
 
@@ -60,7 +65,9 @@ export function runProjectSubtitle(
   const matched = findProjectForRun(run, projects);
   if (matched) return projectSourceSummary(matched);
   const tail = baseName(run.repoPath);
-  return /^(?:proj-[a-f0-9]{8,}|[a-f0-9]{64})$/i.test(tail) ? "托管工作区" : tail;
+  return /^(?:proj-[a-f0-9]{8,}|[a-f0-9]{64})$/i.test(tail)
+    ? t("projectDisplay.managedWorkspace")
+    : tail;
 }
 
 export function projectHasRun(project: ProjectRecord, run: Pick<RunSummary, "repoPath">): boolean {

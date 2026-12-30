@@ -23,6 +23,7 @@ import { api } from "../lib/api";
 import { ROLE_LABELS, agentDisplayTitle } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { formatUsd, shortId } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import { compactHostPaths } from "../lib/paths";
 import { useApp } from "../lib/store";
 import { clampThinkingLevel, resolveThinkingSupport, THINKING_LABELS } from "../lib/thinking";
@@ -47,18 +48,12 @@ export interface SideChatDrawerProps {
 
 type ScopeMode = "focused" | "run";
 
-interface AgentProfile {
-  label: string;
-  capability: string;
-  icon: LucideIcon;
-}
-
-const AGENT_PROFILES: Record<RoleName, AgentProfile> = {
-  investigator: { label: ROLE_LABELS.investigator, capability: "只读源码 · 深入追踪", icon: FileSearch },
-  lead: { label: ROLE_LABELS.lead, capability: "全局视角 · 架构与覆盖", icon: Network },
-  adversary: { label: ROLE_LABELS.adversary, capability: "反方证伪 · 独立审视", icon: Scale },
-  provisioner: { label: ROLE_LABELS.provisioner, capability: "镜像构建 · 离线冷启环境", icon: Box },
-  verifier: { label: ROLE_LABELS.verifier, capability: "离线复现 · PoC 分析", icon: FlaskConical },
+const AGENT_ICONS: Record<RoleName, LucideIcon> = {
+  investigator: FileSearch,
+  lead: Network,
+  adversary: Scale,
+  provisioner: Box,
+  verifier: FlaskConical,
 };
 
 const AGENT_ORDER: RoleName[] = ["investigator", "lead", "adversary", "provisioner", "verifier"];
@@ -66,33 +61,8 @@ const AGENT_ORDER: RoleName[] = ["investigator", "lead", "adversary", "provision
 const COMPOSER_PILL_CLASS =
   "flint-focus inline-flex h-7 max-w-[168px] items-center gap-1.5 rounded-lg px-2 text-[12px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink";
 
-function starterPrompts(
-  scope: ScopeMode,
-  focusAgent: AgentTaskRecord | null | undefined,
-  focusClaim: ClaimRecord | null | undefined,
-): string[] {
-  if (scope === "focused" && focusClaim) {
-    return [
-      `评估 ${focusClaim.id} 的真实可利用性与影响面`,
-      `给出 ${focusClaim.id} 的最小修复方案与回归检查点`,
-      `核查 ${focusClaim.id} 证据链是否存在薄弱环节`,
-    ];
-  }
-  if (scope === "focused" && focusAgent) {
-    return [
-      "总结该节点的核心发现与尚未完成的部分",
-      "分析该节点执行中遇到阻力或报错的原因",
-      "基于该节点已读源码，还有哪些关联攻击面值得排查",
-    ];
-  }
-  return [
-    "总结本场审计最值得优先修复的高危漏洞",
-    "哪些结论环境受限，本地如何补齐验证",
-    "当前还有哪些高风险目录尚未覆盖",
-  ];
-}
-
 function SideToolTraces({ traces }: { traces: NonNullable<ChatMessageRecord["toolTraces"]> }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   return (
     <div className="mt-2">
@@ -103,7 +73,7 @@ function SideToolTraces({ traces }: { traces: NonNullable<ChatMessageRecord["too
         className="flint-focus flex items-center gap-1 text-[11.5px] text-muted transition-colors duration-150 hover:text-ink"
       >
         {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-        只读工具调用
+        {t("drawer.sideChat.toolTraces")}
         <span className="font-mono text-[11px] tabular-nums text-faint">({traces.length})</span>
       </button>
       {open ? (
@@ -138,6 +108,7 @@ export function SideChatDrawer({
   focusClaim = null,
   defaultRole = "investigator",
 }: SideChatDrawerProps) {
+  const { t } = useI18n();
   const { actions } = useApp();
   const { config } = useConfig();
 
@@ -257,15 +228,14 @@ export function SideChatDrawer({
     () => [
       {
         id: "roles",
-        label: "Agent 角色",
+        label: t("drawer.sideChat.agentRoleGroup"),
         items: AGENT_ORDER.map((role) => {
-          const profile = AGENT_PROFILES[role];
-          const Icon = profile.icon;
+          const Icon = AGENT_ICONS[role];
           const modelName = config?.config.roles[role]?.model.model;
           return {
             id: role,
-            label: profile.label,
-            description: profile.capability,
+            label: ROLE_LABELS[role],
+            description: t(`drawer.sideChat.capability.${role}`),
             hint: modelName,
             icon: <Icon className="size-3.5" />,
             selected: role === agentRole,
@@ -277,14 +247,14 @@ export function SideChatDrawer({
         }),
       },
     ],
-    [agentRole, config],
+    [agentRole, config, t],
   );
 
   const thinkingGroups = useMemo<PopoverGroup[]>(
     () => [
       {
         id: "thinking",
-        label: "思考强度",
+        label: t("drawer.sideChat.thinkingLabel"),
         items: thinkingSupport.levels.map((level) => ({
           id: level,
           label: THINKING_LABELS[level],
@@ -293,7 +263,7 @@ export function SideChatDrawer({
         })),
       },
     ],
-    [thinkingSupport.levels, activeThinking],
+    [thinkingSupport.levels, activeThinking, t],
   );
 
   const startFreshSession = () => {
@@ -361,24 +331,41 @@ export function SideChatDrawer({
   };
 
   const focusLabel = focusClaim
-    ? `漏洞 · ${focusClaim.id}`
+    ? t("drawer.sideChat.focusClaim", { id: focusClaim.id })
     : focusAgent
-      ? `节点 · ${agentDisplayTitle(focusAgent)}`
+      ? t("drawer.sideChat.focusAgent", { name: agentDisplayTitle(focusAgent) })
       : null;
 
-  const ActiveRoleIcon = AGENT_PROFILES[agentRole].icon;
+  const ActiveRoleIcon = AGENT_ICONS[agentRole];
   const messages = session?.messages ?? [];
-  const starters = starterPrompts(scope, focusAgent, focusClaim);
+  const starters =
+    scope === "focused" && focusClaim
+      ? [
+          t("drawer.sideChat.starter.claimExploitability", { id: focusClaim.id }),
+          t("drawer.sideChat.starter.claimFix", { id: focusClaim.id }),
+          t("drawer.sideChat.starter.claimEvidence", { id: focusClaim.id }),
+        ]
+      : scope === "focused" && focusAgent
+        ? [
+            t("drawer.sideChat.starter.agentSummary"),
+            t("drawer.sideChat.starter.agentBlockers"),
+            t("drawer.sideChat.starter.agentRelated"),
+          ]
+        : [
+            t("drawer.sideChat.starter.runTopRisks"),
+            t("drawer.sideChat.starter.runEnvBlocked"),
+            t("drawer.sideChat.starter.runUncovered"),
+          ];
 
   return (
-    <Drawer open={open} onClose={onClose} title="侧边追问" widthClass="max-w-[560px]">
+    <Drawer open={open} onClose={onClose} title={t("drawer.sideChat.title")} widthClass="max-w-[560px]">
       <div className="flex h-full min-h-0 flex-col">
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-5 py-2">
           <div className="flex min-w-0 items-center gap-1">
             {hasFocus && focusLabel ? (
               <div
                 role="group"
-                aria-label="追问范围"
+                aria-label={t("drawer.sideChat.scopeAria")}
                 className="inline-flex min-w-0 items-center rounded-lg bg-subtle p-0.5"
               >
                 <button
@@ -408,12 +395,12 @@ export function SideChatDrawer({
                       : "text-muted hover:text-ink",
                   )}
                 >
-                  整场运行
+                  {t("drawer.sideChat.wholeRun")}
                 </button>
               </div>
             ) : (
               <span className="truncate font-mono text-[12px] text-muted">
-                整场运行 · {shortId(detail.summary.runId, 8)}
+                {t("drawer.sideChat.wholeRunWithId", { id: shortId(detail.summary.runId, 8) })}
               </span>
             )}
           </div>
@@ -427,7 +414,7 @@ export function SideChatDrawer({
                 className="flint-focus inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[12px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
               >
                 <Plus className="size-3.5" />
-                新会话
+                {t("drawer.sideChat.newSession")}
               </button>
             ) : null}
             <button
@@ -435,7 +422,7 @@ export function SideChatDrawer({
               onClick={openFullChat}
               className="flint-focus inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[12px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
             >
-              对话页
+              {t("drawer.sideChat.openFullChat")}
               <ArrowUpRight className="size-3.5" />
             </button>
           </div>
@@ -487,9 +474,13 @@ export function SideChatDrawer({
                     ) : null}
                     <p className="mt-2 font-mono text-[11px] text-faint">
                       {[
-                        AGENT_PROFILES[message.agentRole ?? agentRole].label,
+                        ROLE_LABELS[message.agentRole ?? agentRole],
                         message.model,
-                        message.thinkingLevel ? `思考: ${THINKING_LABELS[message.thinkingLevel]}` : null,
+                        message.thinkingLevel
+                          ? t("drawer.sideChat.thinkingMeta", {
+                              level: THINKING_LABELS[message.thinkingLevel],
+                            })
+                          : null,
                         message.costUsd ? formatUsd(message.costUsd) : null,
                       ]
                         .filter(Boolean)
@@ -510,7 +501,7 @@ export function SideChatDrawer({
               {sending ? (
                 <div className="flex items-center gap-2 text-[12.5px] text-muted">
                   <Spinner className="size-3.5" />
-                  正在分析
+                  {t("drawer.sideChat.analyzing")}
                 </div>
               ) : null}
             </div>
@@ -521,15 +512,15 @@ export function SideChatDrawer({
           <div className="rounded-2xl border border-line-control bg-elevated shadow-card transition-colors duration-150 focus-within:border-line-hover">
             <textarea
               ref={textareaRef}
-              aria-label="侧边追问输入"
+              aria-label={t("drawer.sideChat.inputAria")}
               rows={1}
               value={draft}
               placeholder={
                 scope === "focused" && focusClaim
-                  ? `围绕 ${focusClaim.id} 只读追问…`
+                  ? t("drawer.sideChat.placeholderClaim", { id: focusClaim.id })
                   : scope === "focused" && focusAgent
-                    ? `围绕「${agentDisplayTitle(focusAgent)}」只读追问…`
-                    : "只读追问本场审计，不影响主线执行…"
+                    ? t("drawer.sideChat.placeholderAgent", { name: agentDisplayTitle(focusAgent) })
+                    : t("drawer.sideChat.placeholderRun")
               }
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
@@ -541,18 +532,24 @@ export function SideChatDrawer({
             />
 
             <div className="flex items-center gap-1 px-2 pb-2">
-              <PopoverMenu label="选择 Agent 角色" groups={roleGroups} side="top" align="start" width={260}>
+              <PopoverMenu
+                label={t("drawer.sideChat.selectRoleAria")}
+                groups={roleGroups}
+                side="top"
+                align="start"
+                width={260}
+              >
                 {({ ref, open: menuOpen, toggle }) => (
                   <button
                     ref={ref}
                     type="button"
-                    aria-label="选择 Agent 角色"
+                    aria-label={t("drawer.sideChat.selectRoleAria")}
                     aria-expanded={menuOpen}
                     onClick={toggle}
                     className={cx(COMPOSER_PILL_CLASS, "font-medium text-ink", menuOpen && "bg-hover")}
                   >
                     <ActiveRoleIcon className="size-3.5 shrink-0 text-faint" />
-                    <span className="truncate">{AGENT_PROFILES[agentRole].label}</span>
+                    <span className="truncate">{ROLE_LABELS[agentRole]}</span>
                     <ChevronDown className="size-3 shrink-0 text-faint" />
                   </button>
                 )}
@@ -562,23 +559,29 @@ export function SideChatDrawer({
                 <button
                   type="button"
                   disabled
-                  aria-label="思考强度"
-                  title="当前模型不支持推理思考强度调节"
+                  aria-label={t("drawer.sideChat.thinkingLabel")}
+                  title={t("drawer.common.thinkingUnsupportedTitle")}
                   className={cx(
                     COMPOSER_PILL_CLASS,
                     "cursor-not-allowed opacity-50 hover:bg-transparent hover:text-muted",
                   )}
                 >
                   <Brain className="size-3.5 shrink-0 text-faint" />
-                  <span className="truncate">不支持</span>
+                  <span className="truncate">{t("drawer.sideChat.thinkingUnsupportedShort")}</span>
                 </button>
               ) : (
-                <PopoverMenu label="思考强度" groups={thinkingGroups} side="top" align="start" width={150}>
+                <PopoverMenu
+                  label={t("drawer.sideChat.thinkingLabel")}
+                  groups={thinkingGroups}
+                  side="top"
+                  align="start"
+                  width={150}
+                >
                   {({ ref, open: menuOpen, toggle }) => (
                     <button
                       ref={ref}
                       type="button"
-                      aria-label="选择思考强度"
+                      aria-label={t("drawer.sideChat.selectThinkingAria")}
                       aria-expanded={menuOpen}
                       onClick={toggle}
                       className={cx(COMPOSER_PILL_CLASS, menuOpen && "bg-hover text-ink")}
@@ -595,7 +598,7 @@ export function SideChatDrawer({
 
               <button
                 type="button"
-                aria-label="发送追问"
+                aria-label={t("drawer.sideChat.sendAria")}
                 disabled={draft.trim().length === 0 || sending || loadingSession}
                 onClick={() => void sendMessage()}
                 className={cx(

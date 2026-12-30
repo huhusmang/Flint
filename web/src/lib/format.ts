@@ -1,6 +1,7 @@
 /** Pure display formatters. No fake precision: telemetry numbers are shown as measured. */
 
 import type { AgentTaskRecord } from "../types/domain";
+import { intlLocale, t } from "./i18n";
 
 const usdFormatter = new Intl.NumberFormat("en-US", {
   minimumFractionDigits: 2,
@@ -47,7 +48,7 @@ export function formatDateTime(iso: string | undefined | null): string {
   if (!iso) return "—";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString("zh-CN", {
+  return date.toLocaleString(intlLocale(), {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -61,7 +62,7 @@ export function formatTime(iso: string | undefined | null): string {
   if (!iso) return "--:--:--";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleTimeString("zh-CN", { hour12: false });
+  return date.toLocaleTimeString(intlLocale(), { hour12: false });
 }
 
 export function formatRelative(iso: string | undefined | null, now = Date.now()): string {
@@ -69,11 +70,11 @@ export function formatRelative(iso: string | undefined | null, now = Date.now())
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   const diffSec = Math.round((now - date.getTime()) / 1000);
-  if (diffSec < 5) return "刚刚";
-  if (diffSec < 60) return `${diffSec} 秒前`;
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  return `${Math.floor(diffSec / 86400)} 天前`;
+  if (diffSec < 5) return t("format.justNow");
+  if (diffSec < 60) return t("format.secondsAgo", { n: diffSec });
+  if (diffSec < 3600) return t("format.minutesAgo", { n: Math.floor(diffSec / 60) });
+  if (diffSec < 86400) return t("format.hoursAgo", { n: Math.floor(diffSec / 3600) });
+  return t("format.daysAgo", { n: Math.floor(diffSec / 86400) });
 }
 
 /** Last path segment, tolerant of trailing slashes. */
@@ -117,13 +118,13 @@ export function formatAgentCost(agent: AgentCostFields): CostDisplay {
   const unpriced =
     agent.pricingKnown === false ||
     (agent.pricingKnown !== true && agent.turns > 0 && agent.costUsd === 0);
-  return unpriced ? { text: "未定价", unpriced: true } : { text: formatUsd(agent.costUsd), unpriced: false };
+  return unpriced ? { text: t("format.unpriced"), unpriced: true } : { text: formatUsd(agent.costUsd), unpriced: false };
 }
 
 export function formatRunCost(costUsd: number | undefined | null, hasUnpriced?: boolean): CostDisplay {
   if (hasUnpriced) {
     return {
-      text: typeof costUsd === "number" && costUsd > 0 ? `${formatUsd(costUsd)}+` : "未定价",
+      text: typeof costUsd === "number" && costUsd > 0 ? `${formatUsd(costUsd)}+` : t("format.unpriced"),
       unpriced: true,
     };
   }
@@ -184,5 +185,5 @@ export function agentRuntimeSeconds(agent: AgentRuntimeFields, nowMs: number): n
 export function formatAgentRuntime(agent: AgentRuntimeFields, nowMs: number): string {
   const seconds = agentRuntimeSeconds(agent, nowMs);
   if (seconds !== null) return formatDuration(seconds);
-  return agent.status === "queued" ? "排队中" : "—";
+  return agent.status === "queued" ? t("format.queued") : "—";
 }

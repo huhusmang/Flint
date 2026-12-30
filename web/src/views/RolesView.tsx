@@ -18,6 +18,7 @@ import { api } from "../lib/api";
 import { ROLE_LABELS, ROLE_ORDER, resolveWebRoleConfig } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { inferModelFamily } from "../lib/family";
+import { useI18n } from "../lib/i18n";
 import { useApp } from "../lib/store";
 import { clampThinkingLevel, resolveThinkingSupport, THINKING_LABELS } from "../lib/thinking";
 import { useConfig } from "../lib/useConfig";
@@ -45,6 +46,7 @@ function NumberField({
   zeroMeansUnlimited?: boolean;
   onChange: (next: number) => void;
 }) {
+  const { t } = useI18n();
   const formatVal = (v: number) => (zeroMeansUnlimited && v === 0 ? "" : String(v));
   const [text, setText] = useState(formatVal(value));
   useEffect(() => setText(formatVal(value)), [value, zeroMeansUnlimited]);
@@ -55,7 +57,7 @@ function NumberField({
         id={id}
         type="number"
         value={text}
-        placeholder={zeroMeansUnlimited ? "不限" : undefined}
+        placeholder={zeroMeansUnlimited ? t("roles.unlimited") : undefined}
         min={min}
         max={max}
         step={step}
@@ -121,6 +123,7 @@ function RoleRow({
   sameFamily: boolean;
   onChange: (patch: Partial<RoleConfig>) => void;
 }) {
+  const { t } = useI18n();
   const [advanced, setAdvanced] = useState(false);
   const [customModel, setCustomModel] = useState("");
   const model = config.model;
@@ -170,8 +173,11 @@ function RoleRow({
     const toItem = (item: ProviderProfileWithStatus) => ({
       id: item.id,
       label: item.name,
-      description: `${item.id} · ${item.models.length} 个模型`,
-      hint: item.hasApiKey ? undefined : "无密钥",
+      description:
+        item.models.length === 1
+          ? t("roles.providerModelCountOne", { id: item.id })
+          : t("roles.providerModelCount", { id: item.id, count: item.models.length }),
+      hint: item.hasApiKey ? undefined : t("roles.noKeyHint"),
       dot: (item.hasApiKey ? "ok" : "faint") as "ok" | "faint",
       selected: profile?.id === item.id,
       onSelect: () => {
@@ -189,16 +195,16 @@ function RoleRow({
       },
     });
     return [
-      { id: "enabled", label: enabled.length > 0 ? "已启用" : undefined, items: enabled.map(toItem) },
-      { id: "others", label: others.length > 0 ? "其他服务商" : undefined, items: others.map(toItem) },
+      { id: "enabled", label: enabled.length > 0 ? t("providers.group.enabled") : undefined, items: enabled.map(toItem) },
+      { id: "others", label: others.length > 0 ? t("providers.group.others") : undefined, items: others.map(toItem) },
     ].filter((group) => group.items.length > 0);
-  }, [providers, profile?.id, model, onChange]);
+  }, [providers, profile?.id, model, onChange, t]);
 
   const modelGroups = useMemo<PopoverGroup[]>(
     () => [
       {
         id: "models",
-        label: profile ? `${profile.name} 模型` : undefined,
+        label: profile ? t("roles.providerModelsLabel", { name: profile.name }) : undefined,
         items: (profile?.models ?? []).map((item) => ({
           id: item,
           label: item,
@@ -208,7 +214,7 @@ function RoleRow({
         })),
       },
     ],
-    [profile, model.model, patchModel],
+    [profile, model.model, patchModel, t],
   );
 
   const thinkingGroups = useMemo<PopoverGroup[]>(
@@ -232,28 +238,28 @@ function RoleRow({
         <div className="flex min-w-0 flex-col gap-1.5">
           <span className="text-[13.5px] font-medium text-ink">{ROLE_LABELS[role]}</span>
           <span className="flex flex-wrap items-center gap-1.5">
-            <Pill tone={role === "adversary" && sameFamily ? "warn" : "neutral"} mono title="模型家族">
+            <Pill tone={role === "adversary" && sameFamily ? "warn" : "neutral"} mono title={t("roles.modelFamilyTitle")}>
               {family}
-              {role === "adversary" && sameFamily ? " · 同源" : ""}
+              {role === "adversary" && sameFamily ? t("roles.sameFamilySuffix") : ""}
             </Pill>
-            {profile && !profile.hasApiKey ? <Pill tone="warn">未配置密钥</Pill> : null}
+            {profile && !profile.hasApiKey ? <Pill tone="warn">{t("providers.keySource.none")}</Pill> : null}
           </span>
         </div>
 
-        <Field label="模型服务商">
+        <Field label={t("roles.field.provider")}>
           <PopoverMenu
-            label={`${ROLE_LABELS[role]} 模型服务商`}
+            label={t("roles.field.providerAria", { role: ROLE_LABELS[role] })}
             groups={providerGroups}
             width={300}
-            searchPlaceholder="搜索服务商…"
-            emptyLabel="没有匹配的服务商"
+            searchPlaceholder={t("providers.searchPlaceholder")}
+            emptyLabel={t("providers.noMatches")}
           >
             {({ ref, open, toggle }) => (
               <PopoverPill
                 triggerRef={ref}
                 open={open}
                 onToggle={toggle}
-                label={`${ROLE_LABELS[role]} 模型服务商`}
+                label={t("roles.field.providerAria", { role: ROLE_LABELS[role] })}
                 className={CONTROL_PILL}
               >
                 {profile?.name ?? model.provider}
@@ -262,14 +268,14 @@ function RoleRow({
           </PopoverMenu>
         </Field>
 
-        <Field label="模型">
+        <Field label={t("roles.field.model")}>
           <PopoverMenu
-            label={`${ROLE_LABELS[role]} 模型`}
+            label={t("roles.field.modelAria", { role: ROLE_LABELS[role] })}
             groups={modelGroups}
             width={300}
             searchThreshold={6}
-            searchPlaceholder="搜索模型…"
-            emptyLabel="该服务商尚未添加模型"
+            searchPlaceholder={t("roles.searchModelPlaceholder")}
+            emptyLabel={t("roles.emptyModels")}
             footer={(close) => (
               <form className="flex items-center gap-1.5 p-1" onSubmit={(event) => {
                 event.preventDefault();
@@ -280,10 +286,10 @@ function RoleRow({
                 close();
               }}>
                 <input
-                  aria-label={`${ROLE_LABELS[role]} 自定义模型 ID`}
+                  aria-label={t("roles.customModelAria", { role: ROLE_LABELS[role] })}
                   value={customModel}
                   onChange={(event) => setCustomModel(event.target.value)}
-                  placeholder="输入自定义模型 ID"
+                  placeholder={t("roles.customModelPlaceholder")}
                   className="h-7 min-w-0 flex-1 rounded-md bg-transparent px-2 font-mono text-[12px] text-ink outline-none placeholder:text-faint"
                 />
                 <Button
@@ -293,7 +299,7 @@ function RoleRow({
                   disabled={!customModel.trim()}
                   type="submit"
                 >
-                  使用
+                  {t("roles.customModelUse")}
                 </Button>
               </form>
             )}
@@ -303,35 +309,35 @@ function RoleRow({
                 triggerRef={ref}
                 open={open}
                 onToggle={toggle}
-                label={`${ROLE_LABELS[role]} 模型`}
+                label={t("roles.field.modelAria", { role: ROLE_LABELS[role] })}
                 mono
                 className={CONTROL_PILL}
               >
-                {model.model || "选择模型"}
+                {model.model || t("roles.selectModel")}
               </PopoverPill>
             )}
           </PopoverMenu>
         </Field>
 
-        <Field label="思考强度">
+        <Field label={t("roles.field.thinking")}>
           {thinkingSupport.unsupported ? (
             <button
               type="button"
               disabled
-              aria-label={`${ROLE_LABELS[role]} 思考强度`}
-              title="当前模型不支持推理思考强度调节"
+              aria-label={t("roles.field.thinkingAria", { role: ROLE_LABELS[role] })}
+              title={t("roles.thinking.unsupportedTitle")}
               className="flex h-8 w-full cursor-not-allowed items-center justify-between rounded-lg border border-line bg-subtle px-2.5 text-[12.5px] text-faint"
             >
-              <span>不支持</span>
+              <span>{t("roles.thinking.unsupported")}</span>
             </button>
           ) : (
-            <PopoverMenu label={`${ROLE_LABELS[role]} 思考强度`} groups={thinkingGroups} width={180}>
+            <PopoverMenu label={t("roles.field.thinkingAria", { role: ROLE_LABELS[role] })} groups={thinkingGroups} width={180}>
               {({ ref, open, toggle }) => (
                 <PopoverPill
                   triggerRef={ref}
                   open={open}
                   onToggle={toggle}
-                  label={`${ROLE_LABELS[role]} 思考强度`}
+                  label={t("roles.field.thinkingAria", { role: ROLE_LABELS[role] })}
                   className={CONTROL_PILL}
                 >
                   {THINKING_LABELS[effectiveThinking]}
@@ -348,17 +354,17 @@ function RoleRow({
           className="flint-focus inline-flex h-8 items-center gap-1.5 rounded-md px-1 text-[12.5px] text-muted transition-colors duration-150 hover:text-ink"
         >
           <ChevronRight className={cx("size-3.5 transition-transform duration-150", advanced && "rotate-90")} />
-          自定义指令
+          {t("roles.customPrompt.toggle")}
         </button>
       </div>
 
       {advanced ? (
         <div className="mt-4 max-w-[760px]">
           <Textarea
-            aria-label={`${ROLE_LABELS[role]} 自定义指令`}
+            aria-label={t("roles.customPrompt.aria", { role: ROLE_LABELS[role] })}
             rows={3}
             value={config.customPrompt ?? ""}
-            placeholder="例如：优先审计鉴权与越权路径，忽略纯前端样式代码。"
+            placeholder={t("roles.customPrompt.placeholder")}
             onChange={(event) => onChange({ customPrompt: event.target.value })}
           />
         </div>
@@ -369,6 +375,7 @@ function RoleRow({
 
 export function RolesView() {
   const { actions } = useApp();
+  const { t } = useI18n();
   const { config, loading, error, reload, setConfig } = useConfig();
   const [draft, setDraft] = useState<FlintSavedConfig | null>(null);
   const [saving, setSaving] = useState(false);
@@ -422,9 +429,9 @@ export function RolesView() {
     try {
       const next = await api.saveConfig(draft);
       setConfig(next);
-      actions.notify("ok", "配置已保存");
+      actions.notify("ok", t("roles.toast.saved"));
     } catch (cause) {
-      actions.notify("danger", "保存失败", errorMessage(cause));
+      actions.notify("danger", t("providers.toast.saveFailed"), errorMessage(cause));
     } finally {
       setSaving(false);
     }
@@ -453,7 +460,7 @@ export function RolesView() {
         ...specFromProfile(profile, profile.models[0] ?? ""),
       },
     });
-    actions.notify("ok", "独立复核已切换为异构模型", `${profile.name} · ${profile.models[0] ?? ""}`);
+    actions.notify("ok", t("roles.toast.heterogeneousApplied"), `${profile.name} · ${profile.models[0] ?? ""}`);
   };
 
   const sandboxGroups = useMemo<PopoverGroup[]>(
@@ -463,7 +470,7 @@ export function RolesView() {
         items: [
           {
             id: "auto",
-            label: "自动选择",
+            label: t("roles.sandbox.auto"),
             selected: draft?.staticSandboxMode === "auto" || !draft?.staticSandboxMode,
             onSelect: () => setDraft((current) => (current ? { ...current, staticSandboxMode: "auto" } : current)),
           },
@@ -484,13 +491,13 @@ export function RolesView() {
         ],
       },
     ],
-    [draft?.staticSandboxMode],
+    [draft?.staticSandboxMode, t],
   );
 
   if (loading && !config) {
     return (
       <div className="flex h-full min-h-0 flex-col">
-        <PageHeader title="Agent 角色" />
+        <PageHeader title={t("nav.roles")} />
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-6 py-5">
           <Skeleton className="h-12 w-full" />
           <Skeleton className="h-24 w-full" />
@@ -503,7 +510,7 @@ export function RolesView() {
   if (error) {
     return (
       <div className="flex h-full min-h-0 flex-col">
-        <PageHeader title="Agent 角色" />
+        <PageHeader title={t("nav.roles")} />
         <div className="min-h-0 flex-1 overflow-y-auto p-6">
           <ErrorNotice message={error} onRetry={reload} />
         </div>
@@ -514,9 +521,9 @@ export function RolesView() {
   if (!config || !draft) {
     return (
       <div className="flex h-full min-h-0 flex-col">
-        <PageHeader title="Agent 角色" />
+        <PageHeader title={t("nav.roles")} />
         <div className="flex min-h-0 flex-1 items-center justify-center">
-          <EmptyState title="无法读取配置" action={<Button onClick={reload}>刷新</Button>} />
+          <EmptyState title={t("roles.emptyConfig")} action={<Button onClick={reload}>{t("action.refresh")}</Button>} />
         </div>
       </div>
     );
@@ -525,15 +532,15 @@ export function RolesView() {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader
-        title="Agent 角色"
+        title={t("nav.roles")}
         controls={
           <div className="flex items-center gap-2">
             {sameFamily ? (
-              <Pill tone="warn" title={`独立复核与代码分析同属 ${families?.adversary} 家族`}>
-                同源模型提醒
+              <Pill tone="warn" title={t("roles.sameFamilyTitle", { family: families?.adversary ?? "" })}>
+                {t("roles.sameFamilyWarning")}
               </Pill>
             ) : (
-              <Pill tone="ok">异构复核已就绪</Pill>
+              <Pill tone="ok">{t("roles.heterogeneousReady")}</Pill>
             )}
             {heterogeneousCandidate ? (
               <Button
@@ -542,7 +549,7 @@ export function RolesView() {
                 icon={<Sparkles className="size-3.5" />}
                 onClick={makeHeterogeneous}
               >
-                一键设为异构
+                {t("roles.makeHeterogeneous")}
               </Button>
             ) : null}
           </div>
@@ -554,13 +561,13 @@ export function RolesView() {
               variant="ghost"
               icon={<RefreshCw className="size-3.5" />}
               disabled={dirty || saving}
-              title={dirty ? "请先保存或放弃修改" : undefined}
+              title={dirty ? t("roles.refreshDirtyHint") : undefined}
               onClick={() => {
                 reload();
                 setToken((current) => current + 1);
               }}
             >
-              刷新
+              {t("action.refresh")}
             </Button>
             <Button
               size="sm"
@@ -569,7 +576,7 @@ export function RolesView() {
               disabled={!dirty || saving}
               onClick={() => setDraft(config.config)}
             >
-              放弃
+              {t("roles.discard")}
             </Button>
             <Button
               size="sm"
@@ -579,7 +586,7 @@ export function RolesView() {
               disabled={!dirty}
               onClick={() => void save()}
             >
-              保存配置
+              {t("roles.saveConfig")}
             </Button>
           </>
         }
@@ -612,11 +619,11 @@ export function RolesView() {
         </ul>
 
         <section className="border-t border-line">
-          <h2 className="px-6 py-3 text-[13px] font-semibold text-ink">全局默认参数</h2>
+          <h2 className="px-6 py-3 text-[13px] font-semibold text-ink">{t("roles.defaults.heading")}</h2>
           <div className="grid gap-x-4 gap-y-4 px-6 pb-6 sm:grid-cols-2 lg:grid-cols-3">
             <NumberField
               id="default-budget"
-              label="预算上限 USD（留空不限）"
+              label={t("roles.defaults.budget")}
               value={draft.budgetUsd}
               min={0}
               step={1}
@@ -625,7 +632,7 @@ export function RolesView() {
             />
             <NumberField
               id="default-wallclock"
-              label="时长上限 分钟（留空不限）"
+              label={t("roles.defaults.wallClock")}
               value={draft.wallClockMinutes}
               min={0}
               step={10}
@@ -636,7 +643,7 @@ export function RolesView() {
             />
             <NumberField
               id="default-concurrency"
-              label="最大并发节点数"
+              label={t("roles.defaults.concurrency")}
               value={draft.maxConcurrentAgents}
               min={1}
               step={1}
@@ -646,7 +653,7 @@ export function RolesView() {
             />
             <NumberField
               id="default-child-share"
-              label="单节点预算软提醒占比"
+              label={t("roles.defaults.childBudgetShare")}
               value={draft.childBudgetShare}
               min={0}
               max={1}
@@ -657,28 +664,28 @@ export function RolesView() {
               }
             />
 
-            <Field label="静态沙箱后端">
-              <PopoverMenu label="静态沙箱后端" groups={sandboxGroups} width={220}>
+            <Field label={t("roles.defaults.staticSandbox")}>
+              <PopoverMenu label={t("roles.defaults.staticSandbox")} groups={sandboxGroups} width={220}>
                 {({ ref, open, toggle }) => (
                   <PopoverPill
                     triggerRef={ref}
                     open={open}
                     onToggle={toggle}
-                    label="静态沙箱后端"
+                    label={t("roles.defaults.staticSandbox")}
                     className={CONTROL_PILL}
                   >
                     {draft.staticSandboxMode === "bwrap"
                       ? "bwrap"
                       : draft.staticSandboxMode === "docker"
                         ? "docker"
-                        : "自动选择"}
+                        : t("roles.sandbox.auto")}
                   </PopoverPill>
                 )}
               </PopoverMenu>
             </Field>
 
             <div className="flex flex-col gap-1.5">
-              <span className="text-[12.5px] font-medium text-muted">动态验证</span>
+              <span className="text-[12.5px] font-medium text-muted">{t("roles.defaults.dynamicVerification")}</span>
               <div className="flex h-8 items-center gap-2">
                 <SwitchControl
                   checked={draft.enableDynamicVerification}
@@ -687,10 +694,10 @@ export function RolesView() {
                       current ? { ...current, enableDynamicVerification: !current.enableDynamicVerification } : current,
                     )
                   }
-                  label="默认开启动态验证"
+                  label={t("roles.defaults.dynamicVerificationAria")}
                 />
                 <span className="text-[12.5px] text-muted">
-                  {draft.enableDynamicVerification ? "已开启" : "已关闭"}
+                  {draft.enableDynamicVerification ? t("roles.toggle.on") : t("roles.toggle.off")}
                 </span>
               </div>
             </div>

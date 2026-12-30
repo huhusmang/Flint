@@ -20,20 +20,11 @@ import {
 import { api } from "../lib/api";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { formatBytes, formatRelative } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import { useApp } from "../lib/store";
 import type { SkillDetailItem, SkillsResponse } from "../types/contract";
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-_]{0,63}$/;
-
-const NEW_SKILL_TEMPLATE = `---
-name: my-skill
-description: 一句话说明这个技能解决什么问题
----
-
-# 技能说明
-
-写清楚触发场景、步骤与输出格式。
-`;
 
 function isMarkdown(path: string): boolean {
   return path.toLowerCase().endsWith(".md");
@@ -133,6 +124,7 @@ function editorFromSource(source: string): EditorState {
 
 export function SkillsView() {
   const { state, actions } = useApp();
+  const { t } = useI18n();
   const [data, setData] = useState<SkillsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -147,7 +139,7 @@ export function SkillsView() {
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [creating, setCreating] = useState(false);
   const [slugDraft, setSlugDraft] = useState("");
-  const [newContent, setNewContent] = useState(NEW_SKILL_TEMPLATE);
+  const [newContent, setNewContent] = useState(() => t("skills.newTemplate"));
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -261,7 +253,7 @@ export function SkillsView() {
     try {
       setData(await api.updateSkillsSettings({ disabledSkills: [...disabled] }));
     } catch (cause) {
-      actions.notify("danger", "更新失败", errorMessage(cause));
+      actions.notify("danger", t("skills.toast.updateFailed"), errorMessage(cause));
     }
   };
 
@@ -271,18 +263,18 @@ export function SkillsView() {
     setEditor(null);
     setConfirmDelete(false);
     setSlugDraft("");
-    setNewContent(NEW_SKILL_TEMPLATE);
+    setNewContent(t("skills.newTemplate"));
     setFormError(null);
   };
 
   const saveNew = async () => {
     const slug = slugDraft.trim();
     if (!SLUG_RE.test(slug)) {
-      setFormError("技能标识只能包含小写字母、数字、连字符与下划线");
+      setFormError(t("skills.err.invalidSlug"));
       return;
     }
     if (skills.some((skill) => skill.slug === slug)) {
-      setFormError("技能标识已存在，请更换标识或编辑已有技能");
+      setFormError(t("skills.err.duplicateSlug"));
       return;
     }
     setBusy(true);
@@ -293,7 +285,7 @@ export function SkillsView() {
       const created = response.skills.find((skill) => skill.slug === slug);
       setQuery("");
       if (created) select(created);
-      actions.notify("ok", "技能已创建", slug);
+      actions.notify("ok", t("skills.toast.created"), slug);
     } catch (cause) {
       setFormError(errorMessage(cause));
     } finally {
@@ -310,9 +302,9 @@ export function SkillsView() {
       setMode("preview");
       setEditor(null);
       setContent(draftContent);
-      actions.notify("ok", "技能已保存", active.slug);
+      actions.notify("ok", t("skills.toast.saved"), active.slug);
     } catch (cause) {
-      actions.notify("danger", "保存失败", errorMessage(cause));
+      actions.notify("danger", t("providers.toast.saveFailed"), errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -329,9 +321,9 @@ export function SkillsView() {
       setMode("preview");
       setEditor(null);
       setConfirmDelete(false);
-      actions.notify("ok", "技能已删除", active.slug);
+      actions.notify("ok", t("skills.toast.deleted"), active.slug);
     } catch (cause) {
-      actions.notify("danger", "删除失败", errorMessage(cause));
+      actions.notify("danger", t("skills.toast.deleteFailed"), errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -345,16 +337,16 @@ export function SkillsView() {
       setData(await api.updateSkillsSettings({ skillsDirs: [...data.skillsDirs, value] }));
       setDirDraft("");
     } catch (cause) {
-      actions.notify("danger", "添加目录失败", errorMessage(cause));
+      actions.notify("danger", t("skills.toast.addDirFailed"), errorMessage(cause));
     }
-  }, [data, dirDraft, actions]);
+  }, [data, dirDraft, actions, t]);
 
   const removeDir = async (dir: string) => {
     if (!data) return;
     try {
       setData(await api.updateSkillsSettings({ skillsDirs: data.skillsDirs.filter((item) => item !== dir) }));
     } catch (cause) {
-      actions.notify("danger", "移除目录失败", errorMessage(cause));
+      actions.notify("danger", t("skills.toast.removeDirFailed"), errorMessage(cause));
     }
   };
 
@@ -369,9 +361,9 @@ export function SkillsView() {
       setImportOpen(false);
       setUrlDraft("");
       setImportSlug("");
-      actions.notify("ok", "技能已导入");
+      actions.notify("ok", t("skills.toast.imported"));
     } catch (cause) {
-      actions.notify("danger", "导入失败", errorMessage(cause));
+      actions.notify("danger", t("skills.toast.importFailed"), errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -382,7 +374,7 @@ export function SkillsView() {
 
   return (
     <>
-      <PageHeader title="技能管理" />
+      <PageHeader title={t("nav.skills")} />
 
       <div className="flex min-h-0 flex-1">
         <aside className="flex w-[300px] shrink-0 flex-col border-r border-line">
@@ -390,15 +382,15 @@ export function SkillsView() {
             <div className="relative min-w-0 flex-1">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint" />
               <Input
-                aria-label="搜索技能"
+                aria-label={t("skills.searchPlaceholder")}
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索技能"
+                placeholder={t("skills.searchPlaceholder")}
                 className="h-8 pl-8"
               />
             </div>
             <Button size="sm" icon={<Plus className="size-3.5" />} disabled={creating || busy} onClick={startCreate}>
-              新建技能
+              {t("skills.new")}
             </Button>
           </div>
 
@@ -412,7 +404,9 @@ export function SkillsView() {
             ) : error ? (
               <ErrorNotice message={error} onRetry={() => setToken((current) => current + 1)} className="m-3" />
             ) : filtered.length === 0 ? (
-              <p className="px-4 py-10 text-center text-[12.5px] text-faint">{query.trim() ? "没有匹配的技能" : "还没有技能"}</p>
+              <p className="px-4 py-10 text-center text-[12.5px] text-faint">
+                {query.trim() ? t("skills.noMatches") : t("skills.empty")}
+              </p>
             ) : (
               <ul className="p-1.5">
                 {filtered.map((skill) => {
@@ -434,7 +428,7 @@ export function SkillsView() {
                         <span className="flex min-w-0 items-center gap-2">
                           <span className="truncate text-[13px] font-medium text-ink">{skill.name}</span>
                           <Pill tone="neutral" className="shrink-0">
-                            {skill.source === "managed" ? "本地托管" : "外部只读"}
+                            {skill.source === "managed" ? t("skills.source.managed") : t("skills.source.external")}
                           </Pill>
                         </span>
                         <span className="mt-1 block truncate text-[12px] text-muted">{skill.description}</span>
@@ -442,7 +436,7 @@ export function SkillsView() {
                       <SwitchControl
                         checked={skill.enabled}
                         onChange={() => void toggle(skill)}
-                        label={`启用 ${skill.name}`}
+                        label={t("skills.enableAria", { name: skill.name })}
                         size="sm"
                         className="mt-0.5"
                       />
@@ -453,8 +447,12 @@ export function SkillsView() {
             )}
           </div>
           <div className="flex shrink-0 items-center justify-between gap-2 border-t border-line p-2">
-            <Button size="sm" variant="ghost" onClick={() => setImportOpen(true)}>链接导入</Button>
-            <Button size="sm" variant="ghost" onClick={() => setDirsOpen(true)}>外部目录</Button>
+            <Button size="sm" variant="ghost" onClick={() => setImportOpen(true)}>
+              {t("skills.importUrl.open")}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setDirsOpen(true)}>
+              {t("skills.externalDirs.open")}
+            </Button>
           </div>
         </aside>
 
@@ -462,21 +460,21 @@ export function SkillsView() {
           {creating ? (
             <>
               <div className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line px-6">
-                <h2 className="text-[13.5px] font-medium text-ink">新建技能</h2>
+                <h2 className="text-[13.5px] font-medium text-ink">{t("skills.new")}</h2>
                 <div className="flex items-center gap-2">
                   <Button size="sm" variant="ghost" disabled={busy} onClick={() => setCreating(false)}>
-                    取消
+                    {t("action.cancel")}
                   </Button>
                   <Button size="sm" variant="primary" loading={busy} onClick={() => void saveNew()}>
-                    保存
+                    {t("action.save")}
                   </Button>
                 </div>
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
                 <div className="max-w-[420px]">
-                  <Field label="技能标识">
+                  <Field label={t("skills.field.slug")}>
                     <Input
-                      aria-label="技能标识"
+                      aria-label={t("skills.field.slug")}
                       value={slugDraft}
                       onChange={(event) => setSlugDraft(event.target.value)}
                       placeholder="my-skill"
@@ -487,7 +485,7 @@ export function SkillsView() {
                 </div>
                 {formError ? <ErrorNotice message={formError} className="mt-3 max-w-[420px]" /> : null}
                 <Textarea
-                  aria-label="SKILL.md 内容"
+                  aria-label={t("skills.field.contentAria")}
                   value={newContent}
                   onChange={(event) => setNewContent(event.target.value)}
                   className="mt-4 min-h-[420px] font-mono text-[12.5px]"
@@ -527,7 +525,7 @@ export function SkillsView() {
                   {editableFile && content !== null && !contentLoading ? (
                     <>
                       <SegmentedControl
-                        ariaLabel="技能内容模式"
+                        ariaLabel={t("skills.mode.aria")}
                         value={mode}
                         onChange={(next) => {
                           if (next === mode) return;
@@ -535,13 +533,13 @@ export function SkillsView() {
                           else setMode("preview");
                         }}
                         options={[
-                          { id: "preview", label: "预览" },
-                          { id: "edit", label: "编辑" },
+                          { id: "preview", label: t("skills.mode.preview") },
+                          { id: "edit", label: t("action.edit") },
                         ]}
                       />
                       {mode === "edit" ? (
                         <Button size="sm" variant="primary" loading={busy} onClick={() => void saveEdit()}>
-                          保存
+                          {t("action.save")}
                         </Button>
                       ) : null}
                     </>
@@ -550,12 +548,18 @@ export function SkillsView() {
                     confirmDelete ? (
                       <>
                         <Button size="sm" variant="danger" loading={busy} onClick={() => void remove()}>
-                          确认删除
+                          {t("providers.confirmDelete")}
                         </Button>
-                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirmDelete(false)}>取消</Button>
+                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirmDelete(false)}>
+                          {t("action.cancel")}
+                        </Button>
                       </>
                     ) : (
-                      <IconButton label={`删除 ${active.name}`} size="sm" onClick={() => setConfirmDelete(true)}>
+                      <IconButton
+                        label={t("skills.deleteAria", { name: active.name })}
+                        size="sm"
+                        onClick={() => setConfirmDelete(true)}
+                      >
                         <Trash2 className="size-4" />
                       </IconButton>
                     )
@@ -575,7 +579,7 @@ export function SkillsView() {
                 ) : mode === "edit" && editor ? (
                   <div className="max-w-[920px]">
                     <SegmentedControl
-                      ariaLabel="编辑方式"
+                      ariaLabel={t("skills.editorMode.aria")}
                       value={rawMode ? "raw" : "structured"}
                       onChange={(next) => {
                         const wantRaw = next === "raw";
@@ -595,14 +599,14 @@ export function SkillsView() {
                         setRawMode(wantRaw);
                       }}
                       options={[
-                        { id: "structured", label: "结构化" },
-                        { id: "raw", label: "原始 SKILL.md" },
+                        { id: "structured", label: t("skills.editorMode.structured") },
+                        { id: "raw", label: t("skills.editorMode.raw") },
                       ]}
                     />
 
                     {rawMode ? (
                       <Textarea
-                        aria-label="SKILL.md 内容"
+                        aria-label={t("skills.field.contentAria")}
                         value={editor.raw}
                         onChange={(event) => setEditor({ ...editor, raw: event.target.value })}
                         className="mt-4 min-h-[520px] font-mono text-[12.5px]"
@@ -611,16 +615,16 @@ export function SkillsView() {
                     ) : (
                       <>
                         <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-                          <Field label="名称">
+                          <Field label={t("skills.field.name")}>
                             <Input
-                              aria-label="技能名称"
+                              aria-label={t("skills.field.nameAria")}
                               value={editor.name}
                               onChange={(event) => setEditor({ ...editor, name: event.target.value })}
                             />
                           </Field>
-                          <Field label="简介">
+                          <Field label={t("skills.field.description")}>
                             <Input
-                              aria-label="技能简介"
+                              aria-label={t("skills.field.descriptionAria")}
                               value={editor.description}
                               onChange={(event) => setEditor({ ...editor, description: event.target.value })}
                             />
@@ -628,9 +632,9 @@ export function SkillsView() {
                         </div>
 
                         <div className="mt-4">
-                          <span className="text-[12.5px] font-medium text-muted">正文（Markdown）</span>
+                          <span className="text-[12.5px] font-medium text-muted">{t("skills.field.body")}</span>
                           <Textarea
-                            aria-label="技能正文"
+                            aria-label={t("skills.field.bodyAria")}
                             value={editor.body}
                             onChange={(event) => setEditor({ ...editor, body: event.target.value })}
                             className="mt-1.5 min-h-[420px] font-mono text-[12.5px]"
@@ -657,17 +661,21 @@ export function SkillsView() {
             </>
           ) : !loading && !error && skills.length === 0 ? (
             <div className="flex min-h-0 flex-1 items-center justify-center">
-              <EmptyState icon={<FileText className="size-6" />} title="还没有技能" description="可在左侧新建技能、从链接导入或添加外部目录。" />
+              <EmptyState
+                icon={<FileText className="size-6" />}
+                title={t("skills.empty")}
+                description={t("skills.emptyDescription")}
+              />
             </div>
           ) : null}
         </div>
       </div>
 
-      <Drawer open={dirsOpen} onClose={() => setDirsOpen(false)} title="外部目录" widthClass="max-w-md">
+      <Drawer open={dirsOpen} onClose={() => setDirsOpen(false)} title={t("skills.externalDirs.title")} widthClass="max-w-md">
         <div className="px-5 py-4">
           <div className="flex items-center gap-2">
             <Input
-              aria-label="外部目录路径"
+              aria-label={t("skills.externalDirs.inputAria")}
               value={dirDraft}
               onChange={(event) => setDirDraft(event.target.value)}
               onKeyDown={(event) => {
@@ -676,12 +684,12 @@ export function SkillsView() {
                   void addDir();
                 }
               }}
-              placeholder="输入外部技能目录"
+              placeholder={t("skills.externalDirs.inputPlaceholder")}
               className="font-mono text-[12.5px]"
               spellCheck={false}
             />
             <Button disabled={!dirDraft.trim()} onClick={() => void addDir()}>
-              添加
+              {t("providers.models.add")}
             </Button>
           </div>
 
@@ -689,24 +697,30 @@ export function SkillsView() {
             <ul className="mt-4 divide-y divide-line border-t border-line">
               {data.skillsDirs.map((dir, index) => (
                 <li key={dir} className="flex items-center justify-between gap-3 py-2.5">
-                  <span className="min-w-0 truncate font-mono text-[12px] text-ink">外部目录 {index + 1}</span>
-                  <IconButton label={`移除外部目录 ${index + 1}`} size="sm" onClick={() => void removeDir(dir)}>
+                  <span className="min-w-0 truncate font-mono text-[12px] text-ink">
+                    {t("skills.externalDirs.item", { index: index + 1 })}
+                  </span>
+                  <IconButton
+                    label={t("skills.externalDirs.removeAria", { index: index + 1 })}
+                    size="sm"
+                    onClick={() => void removeDir(dir)}
+                  >
                     <Trash2 className="size-3.5" />
                   </IconButton>
                 </li>
               ))}
             </ul>
           ) : (
-            <p className="mt-4 text-[12.5px] text-faint">尚未配置外部目录</p>
+            <p className="mt-4 text-[12.5px] text-faint">{t("skills.externalDirs.empty")}</p>
           )}
         </div>
       </Drawer>
 
-      <Drawer open={importOpen} busy={busy} onClose={() => setImportOpen(false)} title="链接导入" widthClass="max-w-md">
+      <Drawer open={importOpen} busy={busy} onClose={() => setImportOpen(false)} title={t("skills.importUrl.title")} widthClass="max-w-md">
         <div className="space-y-4 px-5 py-4">
-          <Field label="SKILL.md 地址">
+          <Field label={t("skills.importUrl.urlLabel")}>
             <Input
-              aria-label="SKILL.md 地址"
+              aria-label={t("skills.importUrl.urlLabel")}
               value={urlDraft}
               onChange={(event) => setUrlDraft(event.target.value)}
               placeholder="https://github.com/owner/repo/blob/main/SKILL.md"
@@ -714,9 +728,9 @@ export function SkillsView() {
               spellCheck={false}
             />
           </Field>
-          <Field label="技能标识（可选）">
+          <Field label={t("skills.importUrl.slugLabel")}>
             <Input
-              aria-label="技能标识"
+              aria-label={t("skills.field.slug")}
               value={importSlug}
               onChange={(event) => setImportSlug(event.target.value)}
               className="font-mono text-[12.5px]"
@@ -724,7 +738,7 @@ export function SkillsView() {
             />
           </Field>
           <Button variant="primary" loading={busy} disabled={!urlDraft.trim()} onClick={() => void importUrl()}>
-            导入
+            {t("skills.importUrl.submit")}
           </Button>
         </div>
       </Drawer>

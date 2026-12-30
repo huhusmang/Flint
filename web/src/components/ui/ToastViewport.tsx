@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from "lucide-react";
+import { useI18n } from "../../lib/i18n";
 import { useApp, type Toast, type ToastTone } from "../../lib/store";
 import { IconButton, cx } from "./primitives";
 
@@ -18,6 +19,7 @@ const TONE_ICON_COLOR: Record<ToastTone, string> = {
 };
 
 function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number) => void }) {
+  const { t } = useI18n();
   useEffect(() => {
     const timer = window.setTimeout(() => onDismiss(toast.id), 6500);
     return () => window.clearTimeout(timer);
@@ -37,7 +39,7 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
           <p className="mt-0.5 break-words text-[12px] leading-relaxed text-muted">{toast.description}</p>
         ) : null}
       </div>
-      <IconButton label="关闭提示" size="sm" onClick={() => onDismiss(toast.id)}>
+      <IconButton label={t("ui.toast.dismiss")} size="sm" onClick={() => onDismiss(toast.id)}>
         <X className="size-3.5" />
       </IconButton>
     </div>

@@ -96,7 +96,7 @@ function commitsMatch(a: string | undefined, b: string | undefined): boolean {
   return x === y || x.startsWith(y) || y.startsWith(x);
 }
 
-function assertValidGitRef(raw: string, label = "版本标识"): string {
+function assertValidGitRef(raw: string, label = "ref"): string {
   const ref = raw.trim();
   if (
     !ref ||
@@ -109,13 +109,13 @@ function assertValidGitRef(raw: string, label = "版本标识"): string {
     ref.includes("@{") ||
     /[\s\0~^:?*[\]\\]/.test(ref)
   ) {
-    throw new RunManagerError(`${label}不合法`, 400);
+    throw new RunManagerError(`Invalid Git ref (${label})`, 400);
   }
   return ref;
 }
 
 function assertValidBranchName(raw: string): string {
-  return assertValidGitRef(raw, "分支名称");
+  return assertValidGitRef(raw, "branch");
 }
 
 function mergeGitRecords(records: ProjectRecord[], runs: RunSummary[]): ProjectRecord[] {
@@ -236,7 +236,7 @@ export class WorkspaceStore {
         name: path.basename(normalized) || normalized,
         repoPath: normalized,
         sourceType: "local",
-        sourceLabel: path.basename(normalized) || "本地仓库",
+        sourceLabel: path.basename(normalized) || "Local Repo",
         createdAt: now,
         updatedAt: run.updatedAt || now,
       });
@@ -283,7 +283,7 @@ export class WorkspaceStore {
               name: req.name?.trim() || path.basename(repoPath) || repoPath,
               repoPath,
               sourceType: "local",
-              sourceLabel: path.basename(repoPath) || "本地仓库",
+              sourceLabel: path.basename(repoPath) || "Local Repo",
               description: req.description?.trim() || undefined,
               businessContextText: req.businessContextText || undefined,
               defaultBudgetUsd: req.defaultBudgetUsd,
@@ -308,17 +308,17 @@ export class WorkspaceStore {
     return serializeProjectWrite(async () => {
       const rawUrl = (req.repoUrl ?? "").trim();
       if (!rawUrl || rawUrl.startsWith("-") || /[\s\0]/.test(rawUrl)) {
-        throw new RunManagerError("请输入有效的 HTTPS Git 仓库地址", 400);
+        throw new RunManagerError("Please enter a valid HTTPS Git repository URL", 400);
       }
 
       let parsed: URL;
       try {
         parsed = new URL(rawUrl);
       } catch {
-        throw new RunManagerError("请输入有效的 HTTPS Git 仓库地址（例如 https://github.com/owner/repo）", 400);
+        throw new RunManagerError("Please enter a valid HTTPS Git repository URL (e.g. https://github.com/owner/repo)", 400);
       }
       if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-        throw new RunManagerError("仅支持通过 HTTPS/HTTP 协议导入 Git 仓库", 400);
+        throw new RunManagerError("Only HTTPS/HTTP Git repository URLs are supported", 400);
       }
 
       const branch = req.branch?.trim() ? assertValidBranchName(req.branch) : undefined;
@@ -395,8 +395,8 @@ export class WorkspaceStore {
         await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
         throw new RunManagerError(
           formatSafeGitError(err, {
-            prefix: "克隆 Git 仓库失败",
-            fallback: "克隆 Git 仓库失败，请检查地址、分支、网络代理和访问权限",
+            prefix: "Failed to clone Git repository",
+            fallback: "Failed to clone Git repository. Check URL, branch, proxy, and access permissions.",
             destDir,
             token,
           }),
@@ -627,7 +627,7 @@ export class WorkspaceStore {
       const project = data.projects.find((p) => p.id === id || p.aliasProjectIds?.includes(id));
       if (!project) throw new RunManagerError("Project not found", 404);
       if (project.sourceType !== "git" || !project.repoUrl) {
-        throw new RunManagerError("仅 Git 仓库项目支持同步最新代码", 400);
+        throw new RunManagerError("Only Git projects support syncing latest code", 400);
       }
 
       const token = req.token?.trim() || undefined;
@@ -679,7 +679,7 @@ export class WorkspaceStore {
       const validBranch = assertValidBranchName(requested);
       if (project.sourceType !== "git" || !project.repoUrl) {
         if (project.gitBranch === validBranch) return project.repoPath;
-        throw new RunManagerError("仅 Git 仓库项目支持按分支启动审计", 400);
+        throw new RunManagerError("Only Git projects support branch selection", 400);
       }
 
       const beforeWorkspaces = JSON.stringify(project.branchWorkspaces ?? {});
@@ -709,7 +709,7 @@ export class WorkspaceStore {
       const requested = rawRef?.trim();
       if (!requested) return project.repoPath;
 
-      const validRef = assertValidGitRef(requested, "目标版本");
+      const validRef = assertValidGitRef(requested, "target ref");
       const allDirs = [...new Set(await Promise.all(projectPaths(project).map(safeRealpath)))];
 
       // 1. Instant 0ms reuse if an existing local workspace directory is already at this exact commit
@@ -745,17 +745,17 @@ export class WorkspaceStore {
       }
 
       if (project.sourceType !== "git" || !project.repoUrl) {
-        throw new RunManagerError("仅 Git 仓库项目支持按指定版本（Tag / Commit）启动审计", 400);
+        throw new RunManagerError("Only Git projects support ref (tag or commit) selection", 400);
       }
 
       let parsed: URL;
       try {
         parsed = new URL(project.repoUrl);
       } catch {
-        throw new RunManagerError("项目的 Git 仓库地址无效", 400);
+        throw new RunManagerError("Project does not have a valid HTTPS Git repository URL", 400);
       }
       if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-        throw new RunManagerError("仅支持通过 HTTPS/HTTP 协议拉取目标版本", 400);
+        throw new RunManagerError("Only HTTPS/HTTP Git URLs are supported for fetching refs", 400);
       }
       parsed.username = "";
       parsed.password = "";
@@ -835,8 +835,8 @@ export class WorkspaceStore {
       if (!checkedOut) {
         throw new RunManagerError(
           formatSafeGitError(lastErr, {
-            prefix: `拉取目标版本 ${validRef} 失败`,
-            fallback: `拉取目标版本 ${validRef} 失败，请检查分支、Tag 或 Commit 是否存在`,
+            prefix: `Failed to fetch ref ${validRef}`,
+            fallback: `Failed to fetch ref ${validRef}. Check that the branch, tag, or commit exists.`,
             destDir,
           }),
           400,
@@ -900,7 +900,7 @@ export class WorkspaceStore {
     fileCount: number;
   }> {
     if (await this.hasLiveRunOnDir(project.repoPath, runs)) {
-      throw new RunManagerError("该项目正在审计运行中，请等待运行结束后再同步代码", 409);
+      throw new RunManagerError("An audit is running on this project; wait for it to finish before syncing", 409);
     }
     const synced = await this.syncManagedGitWorkspace(project.repoPath, repoUrl, branch, token);
     return { repoDir: await safeRealpath(project.repoPath), ...synced };
@@ -923,7 +923,7 @@ export class WorkspaceStore {
     const validBranch = assertValidBranchName(branch);
     const repoUrl = opts.overrideRepoUrl ?? project.repoUrl;
     if (!repoUrl) {
-      throw new RunManagerError("项目缺少 Git 仓库地址", 400);
+      throw new RunManagerError("Project is missing Git repository URL", 400);
     }
 
     const map: Record<string, string> = { ...(project.branchWorkspaces ?? {}) };
@@ -954,7 +954,7 @@ export class WorkspaceStore {
           };
         }
         if (await this.hasLiveRunOnDir(realDir, runs)) {
-          throw new RunManagerError(`分支 ${validBranch} 正在审计运行中，请等待运行结束后再同步代码`, 409);
+          throw new RunManagerError(`An audit is running on branch ${validBranch}; wait for it to finish before syncing`, 409);
         }
         const synced = await this.syncManagedGitWorkspace(realDir, repoUrl, validBranch, token);
         return {
@@ -973,10 +973,10 @@ export class WorkspaceStore {
     try {
       parsed = new URL(repoUrl);
     } catch {
-      throw new RunManagerError("项目的 Git 仓库地址无效", 400);
+      throw new RunManagerError("Project does not have a valid HTTPS Git repository URL", 400);
     }
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      throw new RunManagerError("仅支持通过 HTTPS/HTTP 协议拉取 Git 分支", 400);
+      throw new RunManagerError("Only HTTPS/HTTP Git URLs are supported for fetching branches", 400);
     }
     parsed.username = "";
     parsed.password = "";
@@ -1007,8 +1007,8 @@ export class WorkspaceStore {
       await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
       throw new RunManagerError(
         formatSafeGitError(err, {
-          prefix: `拉取分支 ${validBranch} 失败`,
-          fallback: `拉取分支 ${validBranch} 失败，请检查分支名称、网络代理和仓库访问权限`,
+          prefix: `Failed to fetch branch ${validBranch}`,
+          fallback: `Failed to fetch branch ${validBranch}. Check branch name, proxy, and access permissions.`,
           destDir,
           token,
         }),
@@ -1052,7 +1052,7 @@ export class WorkspaceStore {
       path.dirname(realRepo) !== root ||
       !path.basename(realRepo).startsWith("proj-")
     ) {
-      throw new RunManagerError("仅支持同步由 Flint 托管导入的 Git 项目，外部本地目录请自行管理", 400);
+      throw new RunManagerError("Only Flint-managed Git workspaces can be synced automatically", 400);
     }
     return realRepo;
   }
@@ -1074,10 +1074,10 @@ export class WorkspaceStore {
     try {
       parsed = new URL(repoUrl);
     } catch {
-      throw new RunManagerError("项目的 Git 仓库地址无效", 400);
+      throw new RunManagerError("Project does not have a valid HTTPS Git repository URL", 400);
     }
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      throw new RunManagerError("仅支持通过 HTTPS/HTTP 协议同步 Git 仓库", 400);
+      throw new RunManagerError("Only HTTPS/HTTP Git URLs are supported for syncing repositories", 400);
     }
     parsed.username = "";
     parsed.password = "";
@@ -1086,7 +1086,7 @@ export class WorkspaceStore {
 
     const before = await inspectGitRepo(realDir);
     if (!before.isGitRepo) {
-      throw new RunManagerError("项目工作区不是有效的 Git 仓库，无法同步", 400);
+      throw new RunManagerError("Workspace is not a valid Git repository", 400);
     }
 
     const targetBranch =
@@ -1096,7 +1096,7 @@ export class WorkspaceStore {
           ? before.branch
           : undefined;
     if (targetBranch && (targetBranch.startsWith("-") || /[\s\0]/.test(targetBranch))) {
-      throw new RunManagerError("分支名称不合法", 400);
+      throw new RunManagerError("Invalid Git ref (branch)", 400);
     }
 
     const { args: fetchArgs, env } = await buildSafeGitExec(parsed, token);
@@ -1121,8 +1121,8 @@ export class WorkspaceStore {
     } catch (err) {
       throw new RunManagerError(
         formatSafeGitError(err, {
-          prefix: "同步 Git 仓库失败",
-          fallback: "同步 Git 仓库失败，请检查网络连接、代理设置、分支名称或访问权限",
+          prefix: "Failed to sync Git repository",
+          fallback: "Failed to sync Git repository. Check network, proxy, branch, and access permissions.",
           destDir: realDir,
           token,
         }),
@@ -1164,13 +1164,13 @@ export class WorkspaceStore {
 
         const fileCount = await countWorkspaceFiles(destDir);
         if (fileCount === 0) {
-          throw new RunManagerError("上传的内容中未检测到有效源码文件", 400);
+          throw new RunManagerError("No valid source files found in uploaded archive", 400);
         }
 
         const realDest = await safeRealpath(destDir);
         const cleanFilename = path.basename(input.filename || "project.zip").trim() || "project.zip";
         const derivedName =
-          cleanFilename.replace(/\.(tar\.gz|tgz|tar|zip)$/i, "").trim() || "导入项目";
+          cleanFilename.replace(/\.(tar\.gz|tgz|tar|zip)$/i, "").trim() || "Imported Project";
         const sourceType: ProjectSourceType = input.sourceType === "upload" ? "upload" : "archive";
         const sourceLabel = sourceType === "upload" ? `${derivedName}/` : cleanFilename;
 
@@ -1197,7 +1197,7 @@ export class WorkspaceStore {
         await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
         if (err instanceof RunManagerError) throw err;
         throw new RunManagerError(
-          `解压导入失败：${err instanceof Error ? err.message : String(err)}`,
+          `Failed to extract archive: ${err instanceof Error ? err.message : String(err)}`,
           400,
         );
       }
@@ -1320,9 +1320,9 @@ export class WorkspaceStore {
       data = JSON.parse(await fs.readFile(this.projectsFile, "utf8"));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return { projects: [] };
-      throw new RunManagerError("无法读取项目列表，未修改原始数据", 500);
+      throw new RunManagerError("Failed to read projects list; original data left untouched", 500);
     }
-    if (!Array.isArray(data?.projects)) throw new RunManagerError("项目列表格式错误", 500);
+    if (!Array.isArray(data?.projects)) throw new RunManagerError("Invalid projects list format", 500);
     await Promise.all(data.projects.map(async (project) => {
       project.repoPath = await safeRealpath(project.repoPath);
       if (project.aliasRepoPaths) project.aliasRepoPaths = await Promise.all(project.aliasRepoPaths.map(safeRealpath));
@@ -1411,12 +1411,12 @@ export class WorkspaceStore {
     }
     const { skills } = await this.listSkills(config);
     const skill = skills.find((item) => filePath.startsWith(`${skillRef(item.id)}/`));
-    if (!skill) throw new RunManagerError("无权读取该技能文件", 403);
+    if (!skill) throw new RunManagerError("Skill file is outside managed skills directory", 403);
     const relative = filePath.slice(skillRef(skill.id).length + 1);
     const realTarget = await fs.realpath(path.resolve(skill.dirPath, relative)).catch(() => null);
-    if (!realTarget) throw new RunManagerError("技能文件不存在", 404);
+    if (!realTarget) throw new RunManagerError("Skill file not found", 404);
     if (!realTarget.startsWith(`${skill.dirPath}${path.sep}`)) {
-      throw new RunManagerError("无权读取该技能文件", 403);
+      throw new RunManagerError("Skill file is outside managed skills directory", 403);
     }
 
     const stat = await fs.stat(realTarget);
@@ -1430,12 +1430,12 @@ export class WorkspaceStore {
     const slug = req.slug.trim().toLowerCase();
     if (!SLUG_RE.test(slug)) {
       throw new RunManagerError(
-        "技能标识必须为 1-64 位小写字母、数字、连字符或下划线（如 ssrf-checklist）",
+        "Invalid skill slug: use 1-64 lowercase letters, digits, hyphens, or underscores (e.g. ssrf-checklist)",
         400,
       );
     }
     if (typeof req.content !== "string" || !req.content.trim()) {
-      throw new RunManagerError("SKILL.md 内容不能为空", 400);
+      throw new RunManagerError("SKILL.md content cannot be empty", 400);
     }
     await fs.mkdir(this.managedSkillsDir, { recursive: true });
     const managedReal = await fs.realpath(this.managedSkillsDir);
@@ -1456,10 +1456,10 @@ export class WorkspaceStore {
     try {
       parsedUrl = new URL(req.url.trim());
     } catch {
-      throw new RunManagerError("请输入有效的 HTTPS 链接", 400);
+      throw new RunManagerError("Please enter a valid HTTPS URL", 400);
     }
     if (parsedUrl.protocol !== "https:") {
-      throw new RunManagerError("仅允许从 HTTPS 链接导入 SKILL.md", 400);
+      throw new RunManagerError("SKILL.md import requires a valid HTTPS URL", 400);
     }
 
     // Convert github.com/<owner>/<repo>/blob/<ref>/<path> -> raw.githubusercontent.com
@@ -1477,13 +1477,13 @@ export class WorkspaceStore {
     try {
       const res = await fetch(fetchUrl, { signal: controller.signal });
       if (!res.ok) {
-        throw new RunManagerError(`拉取失败（HTTP ${res.status}）`, 400);
+        throw new RunManagerError(`Failed to fetch SKILL.md (HTTP ${res.status})`, 400);
       }
       content = await res.text();
     } catch (err) {
       if (err instanceof RunManagerError) throw err;
       throw new RunManagerError(
-        `网络拉取失败：${err instanceof Error ? err.message : String(err)}`,
+        `Failed to fetch SKILL.md: ${err instanceof Error ? err.message : String(err)}`,
         400,
       );
     } finally {
@@ -1491,10 +1491,10 @@ export class WorkspaceStore {
     }
 
     if (Buffer.byteLength(content, "utf8") > 512 * 1024) {
-      throw new RunManagerError("导入的 SKILL.md 超过 512KB 限制", 413);
+      throw new RunManagerError("Imported SKILL.md exceeds 512KB limit", 413);
     }
     if (!content.trim()) {
-      throw new RunManagerError("拉取的 SKILL.md 内容为空", 400);
+      throw new RunManagerError("Fetched SKILL.md content cannot be empty", 400);
     }
 
     const derivedSlug =
@@ -1562,7 +1562,7 @@ export class WorkspaceStore {
     const id = `chat-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
     const session: ChatSessionDetail = {
       id,
-      title: req.title?.trim() || "新对话",
+      title: req.title?.trim() || "New Chat",
       agentRole: req.agentRole ?? "investigator",
       thinkingLevel: req.thinkingLevel,
       projectId: req.projectId?.trim() || undefined,
@@ -1602,7 +1602,7 @@ export class WorkspaceStore {
     if (!session) throw new RunManagerError("Chat session not found", 404);
 
     const content = req.content.trim();
-    if (!content) throw new RunManagerError("消息内容不能为空", 400);
+    if (!content) throw new RunManagerError("Message content cannot be empty", 400);
 
     if (req.agentRole !== undefined) session.agentRole = req.agentRole;
     if (req.thinkingLevel !== undefined) session.thinkingLevel = req.thinkingLevel;
@@ -1622,7 +1622,7 @@ export class WorkspaceStore {
       createdAt: now,
     };
     session.messages.push(userMsg);
-    if (session.messages.length === 1 && (session.title === "新对话" || !session.title)) {
+    if (session.messages.length === 1 && (session.title === "New Chat" || session.title === "新对话" || !session.title)) {
       session.title = content.replace(/\s+/g, " ").slice(0, 32);
     }
 
@@ -1676,7 +1676,7 @@ export class WorkspaceStore {
     const apiKey = resolveApiKeyForModel(modelSpec);
     if (!apiKey) {
       throw new RunManagerError(
-        `当前 Agent 角色（${activeRole}）使用的模型 ${modelSpec.provider}/${modelSpec.model} 缺少可用 API Key，请先在「模型配置」填写密钥或注入环境变量。`,
+        `No API key configured for role "${activeRole}" (${modelSpec.provider}/${modelSpec.model}). Add a key in Providers or export its environment variable.`,
         400,
       );
     }
@@ -1687,43 +1687,43 @@ export class WorkspaceStore {
       const isSideFocus = Boolean(session.focusAgentId || session.focusClaimId);
       const parts: string[] = [
         isSideFocus
-          ? "## 运行侧边追问模式（只读旁路）\n你当前处于 Flint 运行工作台的侧边追问抽屉（只读旁路会话，完全独立于主审计进程，不会干扰或污染总审计官及运行中的子代理）。请基于当前绑定运行、聚焦节点/漏洞的真实轨迹与目标仓源码直接作答，所有代码论断必须标注精确 `file:line`。"
-          : "## 交互式对话模式说明\n你当前在 Flint 交互式工作台以本 Agent 角色直接与安全工程师协作。请使用简洁、直接、准确的中文工程语言回应，所有源码结论必须标明精确的 `file:line` 位置，绝不编造不存在的代码或漏洞。",
+          ? "## Side-Chat Mode (Read-Only)\nYou are in Flint's read-only side-chat drawer, completely isolated from the live audit process (you do not interfere with Lead or active subagents). Answer directly based on the bound run, focused agent/finding trace, and target repository source code. Reply concisely in the same language as the user's message (e.g., English for English, Chinese for Chinese), and cite exact `file:line` locations for all code claims."
+          : "## Interactive Chat Mode\nYou are collaborating directly with a security engineer in Flint's interactive workbench under this Agent role. Respond concisely, directly, and accurately in the same language as the user's message (e.g., English for English, Chinese for Chinese). Cite exact `file:line` locations for all source-code claims, and never fabricate code or vulnerabilities.",
       ];
       if (boundProject) {
         parts.push(
-          `## 当前绑定项目\n- 名称: ${boundProject.name}\n- 路径: /repo${boundProject.gitBranch ? `\n- 分支: ${boundProject.gitBranch}` : ""}${boundProject.businessContextText ? `\n- 业务边界:\n${boundProject.businessContextText}` : ""}`,
+          `## Bound Project\n- Name: ${boundProject.name}\n- Path: /repo${boundProject.gitBranch ? `\n- Branch: ${boundProject.gitBranch}` : ""}${boundProject.businessContextText ? `\n- Business Context:\n${boundProject.businessContextText}` : ""}`,
         );
       }
       if (boundRun) {
         const claimsBrief = boundRun.claims
           .map(
             (c) =>
-              `- [${c.id}] (${c.severity} / ${c.status}) ${c.title} | 锚点: ${c.anchors.join(", ") || "无"}${c.verification ? ` | 验证: ${c.verification.verdict} (${c.verification.summary})` : ""}`,
+              `- [${c.id}] (${c.severity} / ${c.status}) ${c.title} | Anchors: ${c.anchors.join(", ") || "none"}${c.verification ? ` | Verification: ${c.verification.verdict} (${c.verification.summary})` : ""}`,
           )
           .join("\n");
         const factsBrief = boundRun.facts
           .map(
             (f) =>
-              `- [${f.id}]${f.status === "superseded" ? " [已退役]" : ""} ${f.title} (${f.relPath})`,
+              `- [${f.id}]${f.status === "superseded" ? " [superseded]" : ""} ${f.title} (${f.relPath})`,
           )
           .join("\n");
         parts.push(
-          `## 当前绑定审计运行 (${boundRun.summary.runId})\n- 状态: ${boundRun.summary.status}\n- 仓库: /repo\n- 统计: 已确认 ${boundRun.summary.confirmedCount} · 环境受限 ${boundRun.summary.envBlockedCount} · 候选 ${boundRun.summary.claimsCount} · 发现 ${boundRun.summary.factsCount}\n\n### 候选与确认漏洞\n${claimsBrief || "无"}\n\n### 关键发现\n${factsBrief || "无"}`,
+          `## Bound Audit Run (${boundRun.summary.runId})\n- Status: ${boundRun.summary.status}\n- Repository: /repo\n- Stats: confirmed ${boundRun.summary.confirmedCount} · env_blocked ${boundRun.summary.envBlockedCount} · claims ${boundRun.summary.claimsCount} · facts ${boundRun.summary.factsCount}\n\n### Candidate & Confirmed Findings\n${claimsBrief || "None"}\n\n### Key Facts\n${factsBrief || "None"}`,
         );
 
         if (session.focusAgentId) {
           const focusedAgent = boundRun.agents.find((a) => a.agentId === session.focusAgentId);
           if (focusedAgent) {
             const agentLines = [
-              `## 当前聚焦执行节点 (${focusedAgent.agentId})`,
-              `- 角色: ${focusedAgent.role} | 状态: ${focusedAgent.status} | 模型: ${focusedAgent.model} (${focusedAgent.family})`,
-              `- 标题: ${focusedAgent.title}`,
-              `- 轮次: ${focusedAgent.turns} | 费用: $${focusedAgent.costUsd.toFixed(4)}`,
-              focusedAgent.claimId ? `- 关联漏洞: ${focusedAgent.claimId}` : "",
-              `- 任务简报:\n${focusedAgent.brief}`,
-              focusedAgent.summary ? `- 节点结语:\n${focusedAgent.summary}` : "",
-              focusedAgent.error ? `- 错误/取消原因: ${focusedAgent.error}` : "",
+              `## Focused Agent (${focusedAgent.agentId})`,
+              `- Role: ${focusedAgent.role} | Status: ${focusedAgent.status} | Model: ${focusedAgent.model} (${focusedAgent.family})`,
+              `- Title: ${focusedAgent.title}`,
+              `- Turns: ${focusedAgent.turns} | Cost: $${focusedAgent.costUsd.toFixed(4)}`,
+              focusedAgent.claimId ? `- Related Claim: ${focusedAgent.claimId}` : "",
+              `- Brief:\n${focusedAgent.brief}`,
+              focusedAgent.summary ? `- Summary:\n${focusedAgent.summary}` : "",
+              focusedAgent.error ? `- Error / Cancel Reason: ${focusedAgent.error}` : "",
             ].filter(Boolean);
 
             try {
@@ -1738,20 +1738,20 @@ export class WorkspaceStore {
                   if (item.kind === "tool") {
                     const args = item.argsPreview || "";
                     if (item.isError) {
-                      return `- [工具报错 ${item.toolName}] args=${args}\n  错误详情: ${item.resultPreview || "(empty error)"}`;
+                      return `- [Tool Error ${item.toolName}] args=${args}\n  Error: ${item.resultPreview || "(empty error)"}`;
                     }
                     const out = item.resultPreview || "";
                     if (item.toolName === "read" && out.length > 600) {
-                      return `- [工具 ${item.toolName}] args=${args} -> (已读文件内容 ${out.length} 字符，需要时请直接用 read 查阅原文件)`;
+                      return `- [Tool ${item.toolName}] args=${args} -> (read ${out.length} chars; use read tool directly if full content is needed)`;
                     }
-                    return `- [工具 ${item.toolName}] args=${args}${out ? ` -> ${out}` : ""}`;
+                    return `- [Tool ${item.toolName}] args=${args}${out ? ` -> ${out}` : ""}`;
                   }
                   if (item.kind === "milestone") {
-                    return `- [里程碑] ${item.title}${item.detail ? `: ${item.detail}` : ""}`;
+                    return `- [Milestone] ${item.title}${item.detail ? `: ${item.detail}` : ""}`;
                   }
-                  return `- [输出] ${item.text || ""}`;
+                  return `- [Output] ${item.text || ""}`;
                 });
-                agentLines.push(`\n### 该节点完整执行轨迹（共 ${signalItems.length} 条关键事件）\n${traceLines.join("\n")}`);
+                agentLines.push(`\n### Full Agent Execution Trace (${signalItems.length} key events)\n${traceLines.join("\n")}`);
               }
             } catch {
               // ignore trace read errors
@@ -1764,24 +1764,24 @@ export class WorkspaceStore {
           const focusedClaim = boundRun.claims.find((c) => c.id === session.focusClaimId);
           if (focusedClaim) {
             const claimLines = [
-              `## 当前聚焦漏洞 (${focusedClaim.id} v${focusedClaim.version})`,
-              `- 标题: ${focusedClaim.title}`,
-              `- 严重度: ${focusedClaim.severity} | 状态: ${focusedClaim.status}`,
-              `- 源码锚点: ${focusedClaim.anchors.join(", ") || "无"}`,
+              `## Focused Finding (${focusedClaim.id} v${focusedClaim.version})`,
+              `- Title: ${focusedClaim.title}`,
+              `- Severity: ${focusedClaim.severity} | Status: ${focusedClaim.status}`,
+              `- Source Anchors: ${focusedClaim.anchors.join(", ") || "none"}`,
               focusedClaim.adversaryVerdict
-                ? `- 独立复核 (${focusedClaim.adversaryVerdict.verdict} · ${focusedClaim.adversaryVerdict.model}): ${focusedClaim.adversaryVerdict.summary}`
+                ? `- Adversary Review (${focusedClaim.adversaryVerdict.verdict} · ${focusedClaim.adversaryVerdict.model}): ${focusedClaim.adversaryVerdict.summary}`
                 : "",
               focusedClaim.verification
-                ? `- 动态验证 (${focusedClaim.verification.verdict}${focusedClaim.verification.blockReason ? `/${focusedClaim.verification.blockReason}` : ""} [${focusedClaim.verification.tier}]${focusedClaim.verification.sourceBasis === "after_local_fixes" ? ` · 修复前置 ${focusedClaim.verification.maskedByClaimId ?? "上游"} 后复现` : ""}): ${focusedClaim.verification.summary}${focusedClaim.verification.pocPath ? ` | PoC: ${focusedClaim.verification.pocPath}` : ""}${focusedClaim.verification.pocSha256 ? ` (SHA-256: ${focusedClaim.verification.pocSha256})` : ""}${focusedClaim.verification.localFixPatchPath ? ` | 前置补丁: ${focusedClaim.verification.localFixPatchPath}` : ""}`
+                ? `- Dynamic Verification (${focusedClaim.verification.verdict}${focusedClaim.verification.blockReason ? `/${focusedClaim.verification.blockReason}` : ""} [${focusedClaim.verification.tier}]${focusedClaim.verification.sourceBasis === "after_local_fixes" ? ` · reproduced after fixing upstream ${focusedClaim.verification.maskedByClaimId ?? "blocker"}` : ""}): ${focusedClaim.verification.summary}${focusedClaim.verification.pocPath ? ` | PoC: ${focusedClaim.verification.pocPath}` : ""}${focusedClaim.verification.pocSha256 ? ` (SHA-256: ${focusedClaim.verification.pocSha256})` : ""}${focusedClaim.verification.localFixPatchPath ? ` | Local Fix Patch: ${focusedClaim.verification.localFixPatchPath}` : ""}`
                 : "",
-              focusedClaim.content ? `\n### 漏洞声明原文\n${focusedClaim.content}` : "",
+              focusedClaim.content ? `\n### Original Claim\n${focusedClaim.content}` : "",
             ].filter(Boolean);
             parts.push(claimLines.join("\n"));
           }
         }
 
         if (boundRun.reportMarkdown && !session.focusAgentId && !session.focusClaimId) {
-          parts.push(`### 审计报告\n${boundRun.reportMarkdown}`);
+          parts.push(`### Audit Report\n${boundRun.reportMarkdown}`);
         }
       }
       return parts.join("\n\n");
@@ -1790,15 +1790,15 @@ export class WorkspaceStore {
     const extraContext = buildContextBlock();
     const historyText = session.messages
       .slice(0, -1)
-      .map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content}`)
+      .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`)
       .join("\n\n");
 
     const excerptBlock = req.excerpt?.trim()
-      ? `\n\n用户引用的证据/日志片段：\n\`\`\`\n${req.excerpt.trim()}\n\`\`\``
+      ? `\n\nUser-quoted evidence/log excerpt:\n\`\`\`\n${req.excerpt.trim()}\n\`\`\``
       : "";
 
     const promptText = historyText
-      ? `以下是此前对话上下文：\n\n${historyText}\n\n---\n\n用户最新问题：\n${content}${excerptBlock}`
+      ? `Previous conversation context:\n\n${historyText}\n\n---\n\nLatest user message:\n${content}${excerptBlock}`
       : `${content}${excerptBlock}`;
 
     let replyText = "";
@@ -1896,8 +1896,8 @@ export class WorkspaceStore {
     if (!replyText) {
       const roleSystemPrompt = buildRoleSystemPrompt({
         role: activeRole,
-        repoPath: repoPath ? "/repo" : "(未绑定仓库)",
-        auditDir: boundRun ? "/audit" : "(无黑板目录)",
+        repoPath: repoPath ? "/repo" : "(no repository bound)",
+        auditDir: boundRun ? "/audit" : "(no audit directory)",
         agentId: `chat-${session.id}`,
         useVirtualPaths: true,
         businessContext: boundProject?.businessContextText,
@@ -1923,7 +1923,7 @@ export class WorkspaceStore {
     const assistantMsg: ChatMessageRecord = {
       id: `m-${Date.now().toString(36)}-a`,
       role: "assistant",
-      content: replyText.trim() || "（模型未返回内容）",
+      content: replyText.trim() || "(Model returned no content)",
       createdAt: new Date().toISOString(),
       agentRole: activeRole,
       thinkingLevel: effectiveThinkingLevel,
@@ -2001,7 +2001,7 @@ async function callDirectChatCompletion(opts: {
       },
     );
     if (response.stopReason === "error" || response.stopReason === "aborted") {
-      throw new RunManagerError(response.errorMessage || "模型请求失败", 502);
+      throw new RunManagerError(response.errorMessage || "Model request failed", 502);
     }
     const text = response.content
       .filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
@@ -2018,7 +2018,7 @@ async function callDirectChatCompletion(opts: {
   } catch (err) {
     if (err instanceof RunManagerError) throw err;
     throw new RunManagerError(
-      `模型连接异常：${err instanceof Error ? err.message : String(err)}`,
+      `Model connection error: ${err instanceof Error ? err.message : String(err)}`,
       502,
     );
   }
@@ -2078,7 +2078,7 @@ async function requireDirectory(value: string, field: string): Promise<string> {
     if (!stat.isDirectory()) throw new Error("not a directory");
     return real;
   } catch {
-    throw new RunManagerError(`${field} 必须是存在的本地目录`, 400);
+    throw new RunManagerError(`${field} must exist and be a directory`, 400);
   }
 }
 
@@ -2205,7 +2205,7 @@ export async function buildSafeGitExec(
   }
   if (token) {
     if (parsed.protocol !== "https:") {
-      throw new RunManagerError("使用访问令牌时必须通过 HTTPS 连接", 400);
+      throw new RunManagerError("Access tokens require HTTPS", 400);
     }
     env.FLINT_GIT_AUTH = `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
     args.push("--config-env=http.extraHeader=FLINT_GIT_AUTH", "-c", "http.followRedirects=false");
@@ -2225,11 +2225,11 @@ export function formatSafeGitError(
     .map((line) => line.trim())
     .filter((line) => line && !/^Cloning into /i.test(line));
   const diagnosticLines = lines.filter((line) => /^(?:fatal|error):/i.test(line));
-  const picked = (diagnosticLines.length > 0 ? diagnosticLines : lines.slice(-3)).join("；");
+  const picked = (diagnosticLines.length > 0 ? diagnosticLines : lines.slice(-3)).join("; ");
 
   let detail = picked;
   if (!detail && (e?.killed || e?.code === "ETIMEDOUT")) {
-    detail = "网络请求超时";
+    detail = "Request timed out";
   }
   if (!detail) return opts.fallback;
 
@@ -2249,7 +2249,7 @@ export function formatSafeGitError(
   }
   detail = detail.replace(/(?:\/home|\/Users|\/root|\/tmp|\/var\/folders)\/[^\s'"]+/g, "<path>");
 
-  return `${opts.prefix}：${detail}`;
+  return `${opts.prefix}: ${detail}`;
 }
 
 async function resolveRemoteDefaultBranch(
@@ -2364,22 +2364,22 @@ MAX_UNCOMPRESSED = 1024 * 1024 * 1024  # 1 GB zip-bomb guard
 
 def validate_rel(raw):
     if not raw or "\\x00" in raw:
-        raise ValueError("压缩包包含非法空路径")
+        raise ValueError("Unsafe archive: empty or null path")
     norm = raw.replace("\\\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
     if not norm or norm == ".":
         return None
     if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()):
-        raise ValueError(f"安全拦截：压缩包包含绝对路径 ({raw})")
+        raise ValueError(f"Unsafe archive: absolute path ({raw})")
     parts = [p for p in norm.split("/") if p]
     if any(p == ".." for p in parts):
-        raise ValueError(f"安全拦截：压缩包包含路径穿越 ({raw})")
+        raise ValueError(f"Unsafe archive: path traversal ({raw})")
     if parts[0] == "__MACOSX" or parts[-1] == ".DS_Store":
         return None
     target = os.path.realpath(os.path.join(dest_real, *parts))
     if target != dest_real and not target.startswith(dest_real + os.sep):
-        raise ValueError(f"安全拦截：目标路径逃逸工作区 ({raw})")
+        raise ValueError(f"Unsafe archive: target path escapes workspace ({raw})")
     return target
 
 with open(archive_path, "rb") as f:
@@ -2392,12 +2392,12 @@ if is_zip:
     try:
         zf = zipfile.ZipFile(archive_path, "r")
     except zipfile.BadZipFile:
-        raise ValueError("无效的 ZIP 压缩包")
+        raise ValueError("Failed to extract archive: invalid ZIP file")
     with zf:
         for info in zf.infolist():
             mode = (info.external_attr >> 16) & 0o170000
             if mode == stat.S_IFLNK:
-                raise ValueError(f"安全拦截：压缩包禁止包含符号链接 ({info.filename})")
+                raise ValueError(f"Unsafe archive: symlinks are not allowed ({info.filename})")
             target = validate_rel(info.filename)
             if not target:
                 continue
@@ -2412,17 +2412,17 @@ if is_zip:
                         break
                     total_written += len(chunk)
                     if total_written > MAX_UNCOMPRESSED:
-                        raise ValueError("解压体积超过 1GB 安全上限")
+                        raise ValueError("Extracted archive exceeds 1GB safety limit")
                     dst.write(chunk)
 else:
     try:
         tf = tarfile.open(archive_path, "r:*")
     except tarfile.TarError:
-        raise ValueError("仅支持 .zip、.tar.gz、.tgz 或 .tar 格式压缩包")
+        raise ValueError("Only .zip, .tar.gz, .tgz, or .tar archives are supported")
     with tf:
         for member in tf.getmembers():
             if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                raise ValueError(f"安全拦截：归档文件禁止包含链接或设备节点 ({member.name})")
+                raise ValueError(f"Unsafe archive: links and device nodes are not allowed ({member.name})")
             target = validate_rel(member.name)
             if not target:
                 continue
@@ -2442,7 +2442,7 @@ else:
                         break
                     total_written += len(chunk)
                     if total_written > MAX_UNCOMPRESSED:
-                        raise ValueError("解压体积超过 1GB 安全上限")
+                        raise ValueError("Extracted archive exceeds 1GB safety limit")
                     dst.write(chunk)
 `;
 
@@ -2463,7 +2463,7 @@ async function extractArchiveSafely(
       .map((l) => l.trim())
       .filter(Boolean)
       .pop();
-    const cleaned = lastLine?.replace(/^ValueError:\s*/, "") || "无法解压该文件";
+    const cleaned = lastLine?.replace(/^ValueError:\s*/, "") || "Failed to extract archive";
     throw new RunManagerError(cleaned, 400);
   }
 }

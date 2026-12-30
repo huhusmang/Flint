@@ -281,7 +281,7 @@ Flint 将任意待审计目标仓库视为 **100% 不可信输入**（防范提�
   - 五角色反应式多 Agent 调度器（`Lead` / `Investigator` / `Adversary` / `Provisioner` / `Verifier`）与运行中实时干预
   - 三分区物理黑板、`bwrap` + 断网 Docker 沙箱、跨进程 Docker 磁盘准入调度、SHA-256 纯净复跑验真
   - 受控绕过前置崩溃以验证深层漏洞，并引入独立 `Adversary` Diff 审查
-  - 9 页 React Web 工作台（概览 / 项目 / 对话 / 运行 / 漏洞 / 模型配置 / Agent 角色 / 技能管理 / 环境检查）
+  - 中英双语一键切换（EN / 中文）与明暗主题的 9 页 React Web 工作台（概览 / 项目 / 对话 / 运行 / 漏洞 / 模型配置 / Agent 角色 / 技能管理 / 环境检查）
 - **V2（规划演进 · 见 [docs/architecture-v2.md](docs/architecture-v2.md)）**
   - **MCP Server 与多 Harness 联邦**：通过统一 Agent 会话接口平等混编 Pi / Claude Code / Codex / ACP 代理并共享黑板边界
   - **自动化多轮覆盖深化与最小修复官**：自动化 `--fresh-round` 大文件多轮复探、独立 Git Worktree `Patcher` 最小修复与回归验真、SARIF 2.1.0 与 PR 门禁

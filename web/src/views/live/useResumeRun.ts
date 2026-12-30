@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api } from "../../lib/api";
 import { errorMessage } from "../../lib/errors";
+import { t } from "../../lib/i18n";
 import { useApp } from "../../lib/store";
 
 export function useResumeRun(runId: string) {
@@ -12,13 +13,16 @@ export function useResumeRun(runId: string) {
     try {
       const cleaned = instruction?.trim();
       const result = await api.resumeRun(runId, cleaned ? { instruction: cleaned } : {});
-      actions.notify("ok", cleaned ? "已按新方向继续运行" : "已继续运行");
+      actions.notify(
+        "ok",
+        cleaned ? t("live.resume.resumedWithDirection") : t("live.resume.resumed"),
+      );
       await actions.refreshRuns();
       actions.openRun(result.runId, "live");
       actions.refreshDetail();
       return true;
     } catch (cause) {
-      actions.notify("danger", "继续运行失败", errorMessage(cause));
+      actions.notify("danger", t("live.resume.failed"), errorMessage(cause));
       return false;
     } finally {
       setResuming(false);

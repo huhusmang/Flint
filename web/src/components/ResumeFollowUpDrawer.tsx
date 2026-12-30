@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { RotateCcw } from "lucide-react";
+import { useI18n } from "../lib/i18n";
 import { Drawer } from "./ui/Drawer";
 import { Button, Field } from "./ui/primitives";
 import { useResumeRun } from "../views/live/useResumeRun";
@@ -13,6 +14,7 @@ export function ResumeFollowUpDrawer({
   open: boolean;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const [instruction, setInstruction] = useState("");
   const { resuming, resume } = useResumeRun(runId);
 
@@ -31,12 +33,12 @@ export function ResumeFollowUpDrawer({
       open={open}
       busy={resuming}
       onClose={onClose}
-      title="继续运行"
+      title={t("drawer.resume.title")}
       widthClass="max-w-md"
       footer={
         <div className="flex items-center justify-end gap-2">
           <Button size="sm" variant="ghost" disabled={resuming} onClick={onClose}>
-            取消
+            {t("action.cancel")}
           </Button>
           <Button
             size="sm"
@@ -45,13 +47,13 @@ export function ResumeFollowUpDrawer({
             loading={resuming}
             onClick={() => void submit()}
           >
-            继续运行
+            {t("drawer.resume.submit")}
           </Button>
         </div>
       }
     >
       <div className="space-y-4 px-5 py-4">
-        <Field label="追加方向（可选）" htmlFor={`resume-instruction-${runId}`}>
+        <Field label={t("drawer.resume.instructionLabel")} htmlFor={`resume-instruction-${runId}`}>
           <textarea
             id={`resume-instruction-${runId}`}
             rows={5}
@@ -64,7 +66,7 @@ export function ResumeFollowUpDrawer({
                 void submit();
               }
             }}
-            placeholder="填写需要补充的内容，留空则沿用原有记录继续运行。"
+            placeholder={t("drawer.resume.instructionPlaceholder")}
             className="flint-focus block w-full resize-y rounded-lg border border-line-control bg-canvas px-3 py-2 text-[13px] leading-relaxed text-ink placeholder:text-faint hover:border-line-hover"
           />
         </Field>

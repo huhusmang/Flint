@@ -9,6 +9,7 @@ import {
   formatUsd,
   shortId,
 } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import { runProjectName } from "../lib/projectDisplay";
 import { useApp } from "../lib/store";
 import { useNow } from "../lib/useNow";
@@ -37,6 +38,7 @@ export function RunTable({
   runs: RunSummary[];
   onFreshRound: (run: RunSummary) => void;
 }) {
+  const { t } = useI18n();
   const { state, actions } = useApp();
   const [resumeRunId, setResumeRunId] = useState<string | null>(null);
   const anyLive = runs.some(isRunLive);
@@ -48,12 +50,12 @@ export function RunTable({
       <table className="w-full min-w-[760px] border-collapse text-left text-[13px]">
         <thead>
           <tr className="border-b border-line text-[12px] font-normal text-muted">
-            <th className="px-6 py-2.5 font-normal">项目</th>
-            <th className="w-[140px] px-3 py-2.5 font-normal">状态</th>
-            <th className="w-[100px] px-3 py-2.5 font-normal">耗时</th>
-            <th className="w-[140px] px-3 py-2.5 font-normal">费用</th>
-            <th className="w-[210px] px-3 py-2.5 font-normal">结论</th>
-            <th className="w-[220px] px-6 py-2.5 text-right font-normal">操作</th>
+            <th className="px-6 py-2.5 font-normal">{t("runTable.col.project")}</th>
+            <th className="w-[140px] px-3 py-2.5 font-normal">{t("runTable.col.status")}</th>
+            <th className="w-[100px] px-3 py-2.5 font-normal">{t("runTable.col.duration")}</th>
+            <th className="w-[140px] px-3 py-2.5 font-normal">{t("runTable.col.cost")}</th>
+            <th className="w-[210px] px-3 py-2.5 font-normal">{t("runTable.col.findings")}</th>
+            <th className="w-[220px] px-6 py-2.5 text-right font-normal">{t("runTable.col.actions")}</th>
           </tr>
         </thead>
         <tbody>
@@ -69,7 +71,7 @@ export function RunTable({
               <tr
                 key={run.runId}
                 tabIndex={0}
-                aria-label={`打开运行 ${projectName}`}
+                aria-label={t("runTable.openRunAria", { project: projectName })}
                 onClick={() => actions.openRun(run.runId, "live")}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter" && event.key !== " ") return;
@@ -117,7 +119,7 @@ export function RunTable({
                       className={cx(
                         run.budgetUsd > 0 && ratio >= 1 ? "text-danger" : "text-ink",
                       )}
-                      title={cost.unpriced ? "部分历史节点未记录价格信息" : undefined}
+                      title={cost.unpriced ? t("runTable.unpricedTooltip") : undefined}
                     >
                       {run.totalCostUsd > 0 ? formatUsd(run.totalCostUsd) : "—"}
                     </span>
@@ -129,7 +131,7 @@ export function RunTable({
                     <ProgressBar
                       ratio={ratio}
                       tone={ratio >= 1 ? "danger" : ratio >= 0.8 ? "warn" : "ink"}
-                      label={`预算使用 ${Math.round(ratio * 100)}%`}
+                      label={t("runTable.budgetUsageLabel", { percent: Math.round(ratio * 100) })}
                       className="mt-1.5"
                     />
                   ) : null}
@@ -140,23 +142,25 @@ export function RunTable({
                     <div className="flex flex-wrap items-center gap-1.5">
                       {run.confirmedCount > 0 ? (
                         <Pill tone="ok" mono>
-                          {run.confirmedCount} 已确认
+                          {t("runTable.confirmedCount", { count: run.confirmedCount })}
                         </Pill>
                       ) : null}
                       {run.envBlockedCount > 0 ? (
                         <Pill tone="warn" mono>
-                          {run.envBlockedCount} 环境受限
+                          {t("runTable.envBlockedCount", { count: run.envBlockedCount })}
                         </Pill>
                       ) : null}
                       {staticPass > 0 ? (
                         <Pill tone="neutral" mono>
-                          {staticPass} 待验证
+                          {t("runTable.pendingVerifyCount", { count: staticPass })}
                         </Pill>
                       ) : null}
                     </div>
                   ) : (
                     <span className="font-mono text-[12px] text-faint tabular-nums">
-                      {run.claimsCount > 0 ? `${run.claimsCount} 候选` : "无检出"}
+                      {run.claimsCount > 0
+                        ? t("runTable.candidatesCount", { count: run.claimsCount })
+                        : t("runTable.noFindings")}
                     </span>
                   )}
                 </td>
@@ -172,7 +176,7 @@ export function RunTable({
                         setResumeRunId(run.runId);
                       }}
                     >
-                      继续运行
+                      {t("runTable.action.resume")}
                     </Button>
                     <Button
                       size="xs"
@@ -182,7 +186,7 @@ export function RunTable({
                         onFreshRound(run);
                       }}
                     >
-                      重新扫描
+                      {t("runTable.action.freshRound")}
                     </Button>
                     <Button
                       size="xs"
@@ -193,7 +197,7 @@ export function RunTable({
                         actions.setLiveTab("report");
                       }}
                     >
-                      报告
+                      {t("runTable.action.report")}
                     </Button>
                   </div>
                 </td>

@@ -62,6 +62,7 @@ import {
 } from "../lib/derive";
 import { errorMessage } from "../lib/errors";
 import { formatDateTime, formatRelative, shortId } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import { compactHostPaths } from "../lib/paths";
 import { runProjectName } from "../lib/projectDisplay";
 import { buildRunPopoverGroups } from "../lib/runMenu";
@@ -96,6 +97,7 @@ function claimTierTone(claim: ClaimRecord): Tone {
 }
 
 function TierStatusPill({ claim, runLive }: { claim: ClaimRecord; runLive: boolean }) {
+  useI18n();
   const tier = evidenceTier(claim);
   const tone = claimTierTone(claim);
   const dot =
@@ -145,6 +147,7 @@ function stripLeadingDuplicateHeading(content: string, title: string): string {
 }
 
 function FileBody({ runId, relPath }: { runId: string; relPath: string }) {
+  const { t } = useI18n();
   const { content, loading, error } = useBlackboardFile(runId, relPath);
   const isMarkdown = /\.mdx?$/i.test(relPath);
 
@@ -158,7 +161,7 @@ function FileBody({ runId, relPath }: { runId: string; relPath: string }) {
     );
   }
   if (error) {
-    return <p className="py-2 text-[12px] leading-relaxed text-danger">读取失败：{error}</p>;
+    return <p className="py-2 text-[12px] leading-relaxed text-danger">{t("findings.readFailed", { error })}</p>;
   }
   if (content === null) return null;
   const safe = compactHostPaths(content);
@@ -221,6 +224,7 @@ function FileSection({
 }
 
 function AnchorStrip({ anchors }: { anchors: string[] }) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   if (anchors.length === 0) return null;
 
@@ -249,7 +253,7 @@ function AnchorStrip({ anchors }: { anchors: string[] }) {
           onClick={() => setExpanded((current) => !current)}
           className="flint-focus rounded-md px-1.5 py-0.5 font-mono text-[11.5px] leading-none text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
         >
-          {expanded ? "收起" : `+${rest} 更多`}
+          {expanded ? t("findings.collapse") : t("findings.moreCount", { count: rest })}
         </button>
       ) : null}
     </div>
@@ -269,6 +273,7 @@ const ANCHOR_SEARCH_THRESHOLD = 8;
 
 /** Every cited `file:line` stays scannable: filterable, and expandable past the preview. */
 function AnchorRail({ anchors }: { anchors: string[] }) {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState(false);
 
@@ -280,7 +285,7 @@ function AnchorRail({ anchors }: { anchors: string[] }) {
   const collapsible = matched.length > ANCHOR_PREVIEW;
   const shown = expanded || needle ? matched : matched.slice(0, ANCHOR_PREVIEW);
 
-  if (anchors.length === 0) return <p className="text-[12.5px] text-faint">暂无代码锚点</p>;
+  if (anchors.length === 0) return <p className="text-[12.5px] text-faint">{t("findings.noAnchors")}</p>;
 
   return (
     <div>
@@ -288,17 +293,17 @@ function AnchorRail({ anchors }: { anchors: string[] }) {
         <div className="relative mb-2">
           <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-faint" />
           <Input
-            aria-label="筛选锚点"
+            aria-label={t("findings.filterAnchorsAria")}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="筛选锚点…"
+            placeholder={t("findings.filterAnchorsPlaceholder")}
             className="h-7 pl-7 text-[12px]"
           />
         </div>
       ) : null}
 
       {matched.length === 0 ? (
-        <p className="text-[12px] text-faint">没有匹配的锚点</p>
+        <p className="text-[12px] text-faint">{t("findings.noMatchingAnchors")}</p>
       ) : (
         <ul
           className={cx(
@@ -330,7 +335,7 @@ function AnchorRail({ anchors }: { anchors: string[] }) {
           onClick={() => setExpanded((current) => !current)}
           className="flint-focus mt-1.5 text-[11.5px] text-faint transition-colors duration-150 hover:text-ink"
         >
-          {expanded ? "收起" : `展开全部 ${matched.length} 个锚点`}
+          {expanded ? t("findings.collapse") : t("findings.expandAllAnchors", { count: matched.length })}
         </button>
       ) : null}
     </div>
@@ -355,16 +360,17 @@ function ConfirmedProof({
   auditDir: string;
   verification: VerificationRecord;
 }) {
+  const { t } = useI18n();
   const isRealService = verification.proofMode === "real_service";
   const isLocal =
     verification.proofMode === "direct_import" || verification.proofMode === "extracted_harness";
   const isAfterLocalFixes = verification.sourceBasis === "after_local_fixes";
   const replay =
     verification.replayPassed === undefined
-      ? "复跑结果未知"
+      ? t("findings.replay.unknown")
       : verification.replayPassed
-        ? "复跑通过"
-        : "复跑未通过";
+        ? t("findings.replay.passed")
+        : t("findings.replay.failed");
 
   return (
     <>
@@ -378,21 +384,26 @@ function ConfirmedProof({
         <div className="min-w-0">
           <p className={cx("text-[13px] font-medium", isLocal ? "text-info" : "text-ok")}>
             {isRealService
-              ? "真实实例端到端实锤"
+              ? t("findings.proof.realService")
               : isLocal
-                ? `局部代码复现（${VERIFICATION_PROOF_MODE_LABELS[verification.proofMode!]}）`
-                : "已确认"}
+                ? t("findings.proof.localMode", {
+                    mode: VERIFICATION_PROOF_MODE_LABELS[verification.proofMode!],
+                  })
+                : t("tier.confirmed")}
             {isAfterLocalFixes
-              ? ` · 修复前置 ${verification.maskedByClaimId ?? "上游漏洞"} 后`
+              ? ` · ${t("findings.proof.afterFixSuffix", { id: verification.maskedByClaimId ?? t("findings.upstreamBug") })}`
               : ""}
           </p>
           <p className="mt-1 text-[12px] leading-relaxed text-muted">
-            全新断网容器内独立复跑 PoC，
+            {t("findings.proof.replayIntro")}
             <span className="font-mono tabular-nums text-ink">
               exit_code: {verification.replayExitCode ?? "—"}
             </span>
-            ，{replay}
-            {verification.runtimeProfile ? ` · 运行时 ${verification.runtimeProfile}` : ""}。
+            {t("findings.proof.replayTail", { replay })}
+            {verification.runtimeProfile
+              ? t("findings.proof.runtimeProfile", { profile: verification.runtimeProfile })
+              : ""}
+            {t("findings.proof.period")}
           </p>
         </div>
       </div>
@@ -404,16 +415,17 @@ function ConfirmedProof({
         <dl className="grid gap-2 rounded-lg bg-subtle px-3 py-2.5 text-[12px]">
           {isAfterLocalFixes ? (
             <div>
-              <dt className="text-[11px] text-info">源码基准</dt>
+              <dt className="text-[11px] text-info">{t("findings.proof.sourceBasis")}</dt>
               <dd className="mt-0.5 break-words text-ink">
-                在工作副本中局部修复已确认前置漏洞{" "}
-                <span className="font-mono">{verification.maskedByClaimId ?? "—"}</span> 后复现
+                {t("findings.proof.afterFixBasisPrefix")}
+                <span className="font-mono">{verification.maskedByClaimId ?? "—"}</span>
+                {t("findings.proof.afterFixBasisSuffix")}
               </dd>
             </div>
           ) : null}
           {isAfterLocalFixes && verification.localFixPatchReviewSummary ? (
             <div>
-              <dt className="text-[11px] text-faint">补丁独立复核</dt>
+              <dt className="text-[11px] text-faint">{t("findings.proof.patchReview")}</dt>
               <dd className="mt-0.5 break-words text-muted">
                 {compactHostPaths(verification.localFixPatchReviewSummary)}
               </dd>
@@ -421,19 +433,19 @@ function ConfirmedProof({
           ) : null}
           {verification.observedImpact ? (
             <div>
-              <dt className="text-[11px] text-faint">实测影响</dt>
+              <dt className="text-[11px] text-faint">{t("findings.proof.observedImpact")}</dt>
               <dd className="mt-0.5 break-words text-ink">{compactHostPaths(verification.observedImpact)}</dd>
             </div>
           ) : null}
           {verification.negativeControl ? (
             <div>
-              <dt className="text-[11px] text-faint">负向对照</dt>
+              <dt className="text-[11px] text-faint">{t("findings.proof.negativeControl")}</dt>
               <dd className="mt-0.5 break-words text-muted">{compactHostPaths(verification.negativeControl)}</dd>
             </div>
           ) : null}
           {verification.configDiff ? (
             <div>
-              <dt className="text-[11px] text-warn">配置偏离</dt>
+              <dt className="text-[11px] text-warn">{t("findings.proof.configDiff")}</dt>
               <dd className="mt-0.5 break-words text-ink">{compactHostPaths(verification.configDiff)}</dd>
             </div>
           ) : null}
@@ -445,7 +457,7 @@ function ConfirmedProof({
           <code className="min-w-0 flex-1 break-all font-mono text-[11.5px] leading-relaxed text-ink">
             {verification.pocCommand}
           </code>
-          <CopyButton value={verification.pocCommand} label="复制" />
+          <CopyButton value={verification.pocCommand} label={t("action.copy")} />
         </div>
       ) : null}
 
@@ -457,7 +469,7 @@ function ConfirmedProof({
           >
             PoC SHA-256 · {verification.pocSha256.slice(0, 16)}…
           </span>
-          <CopyButton value={verification.pocSha256} label="复制哈希" size="xs" />
+          <CopyButton value={verification.pocSha256} label={t("findings.copyHash")} size="xs" />
         </div>
       ) : null}
 
@@ -465,34 +477,35 @@ function ConfirmedProof({
         <div className="flex items-center justify-between gap-2 rounded-lg bg-subtle px-3 py-1.5">
           <span
             className="min-w-0 truncate font-mono text-[11px] text-muted"
-            title={`补丁 SHA-256: ${verification.localFixPatchSha256}`}
+            title={t("findings.proof.patchShaTitle", { sha: verification.localFixPatchSha256 })}
           >
-            补丁 SHA-256 · {verification.localFixPatchSha256.slice(0, 16)}…
+            {t("findings.proof.patchShaShort", { sha: verification.localFixPatchSha256.slice(0, 16) })}
           </span>
-          <CopyButton value={verification.localFixPatchSha256} label="复制哈希" size="xs" />
+          <CopyButton value={verification.localFixPatchSha256} label={t("findings.copyHash")} size="xs" />
         </div>
       ) : null}
 
-      <FileSection runId={runId} path={verification.pocPath} auditDir={auditDir} label="PoC 脚本" />
+      <FileSection runId={runId} path={verification.pocPath} auditDir={auditDir} label={t("findings.proof.pocScript")} />
       {isAfterLocalFixes && verification.localFixPatchPath ? (
         <FileSection
           runId={runId}
           path={verification.localFixPatchPath}
           auditDir={auditDir}
-          label="前置修复补丁"
+          label={t("findings.proof.localFixPatch")}
         />
       ) : null}
       <FileSection
         runId={runId}
         path={verification.replayLogPath}
         auditDir={auditDir}
-        label="独立复跑日志"
+        label={t("findings.proof.replayLog")}
       />
     </>
   );
 }
 
 function EnvBlockedProof({ verification }: { verification: VerificationRecord }) {
+  const { t } = useI18n();
   const dependencies = verification.missingDependencies ?? [];
   const selfCheck = verification.selfCheckCommands ?? [];
   const isMasked = verification.blockReason === "masked";
@@ -503,19 +516,21 @@ function EnvBlockedProof({ verification }: { verification: VerificationRecord })
         <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
         <div className="min-w-0">
           <p className="text-[13px] font-medium text-warn">
-            {isMasked ? "前置漏洞遮蔽" : "环境受限"}
+            {isMasked ? t("findings.envBlocked.maskedTitle") : t("tier.env_blocked")}
           </p>
           <p className="mt-1 text-[12px] leading-relaxed text-muted">
             {isMasked
-              ? `静态证据成立，但上游独立崩溃${verification.maskedByClaimId ? `（${verification.maskedByClaimId}）` : ""}先于目标代码中断了执行。确认前置漏洞后可基于受控局部修复重新验证。`
-              : "静态证据成立，但沙箱内无法完成验证。补齐下列依赖后可原样重跑。"}
+              ? verification.maskedByClaimId
+                ? t("findings.envBlocked.maskedDescWithId", { id: verification.maskedByClaimId })
+                : t("findings.envBlocked.maskedDesc")
+              : t("findings.envBlocked.infraDesc")}
           </p>
         </div>
       </div>
 
       {dependencies.length > 0 ? (
         <div className="border-t border-warn-line px-3 py-2.5">
-          <p className="text-[12px] text-muted">缺失依赖</p>
+          <p className="text-[12px] text-muted">{t("findings.envBlocked.missingDeps")}</p>
           <ul className="mt-1.5 space-y-1">
             {dependencies.map((dependency) => (
               <li key={dependency} className="font-mono text-[11.5px] break-all text-ink">
@@ -528,7 +543,7 @@ function EnvBlockedProof({ verification }: { verification: VerificationRecord })
 
       {selfCheck.length > 0 ? (
         <div className="border-t border-warn-line px-3 py-2.5">
-          <p className="mb-1.5 text-[12px] text-muted">自检命令</p>
+          <p className="mb-1.5 text-[12px] text-muted">{t("findings.envBlocked.selfCheck")}</p>
           <CodeBlock code={selfCheck.join("\n")} language="shell" maxHeightClass="max-h-40" />
         </div>
       ) : null}
@@ -538,6 +553,7 @@ function EnvBlockedProof({ verification }: { verification: VerificationRecord })
 
 function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail }) {
   const { actions } = useApp();
+  const { t } = useI18n();
   const [verifying, setVerifying] = useState(false);
   const [question, setQuestion] = useState("");
   const [askRole, setAskRole] = useState<"adversary" | "verifier">("adversary");
@@ -568,11 +584,11 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
       const result = await api.verifyClaim(runId, claim.id);
       actions.notify(
         result.verdict === "CONFIRMED" ? "ok" : result.verdict === "REFUTED" ? "danger" : "warn",
-        `动态验证：${VERIFICATION_LABELS[result.verdict]}`,
+        t("findings.notify.verifyResult", { verdict: VERIFICATION_LABELS[result.verdict] }),
       );
       actions.refreshDetail();
     } catch (cause) {
-      actions.notify("danger", "触发验证失败", errorMessage(cause));
+      actions.notify("danger", t("findings.notify.verifyFailed"), errorMessage(cause));
     } finally {
       setVerifying(false);
     }
@@ -585,10 +601,10 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
     try {
       await api.askClaim(runId, claim.id, { question: text, role: askRole });
       setQuestion("");
-      actions.notify("ok", "提问已回答", ROLE_LABELS[askRole]);
+      actions.notify("ok", t("findings.notify.askAnswered"), ROLE_LABELS[askRole]);
       actions.refreshDetail();
     } catch (cause) {
-      actions.notify("danger", "提问失败", errorMessage(cause));
+      actions.notify("danger", t("findings.notify.askFailed"), errorMessage(cause));
     } finally {
       setAsking(false);
     }
@@ -604,15 +620,15 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
       items: [
         {
           id: "adversary",
-          label: "独立复核",
-          description: "证伪优先，异构模型",
+          label: ROLE_LABELS.adversary,
+          description: t("findings.ask.adversaryDesc"),
           selected: askRole === "adversary",
           onSelect: () => setAskRole("adversary"),
         },
         {
           id: "verifier",
-          label: "漏洞验证",
-          description: "沙箱复现与 PoC",
+          label: ROLE_LABELS.verifier,
+          description: t("findings.ask.verifierDesc"),
           selected: askRole === "verifier",
           onSelect: () => setAskRole("verifier"),
         },
@@ -629,7 +645,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
       <div className="rounded-lg border border-line bg-subtle px-3 py-2.5">
         <VerificationPill verdict={verification.verdict} />
         <p className="mt-1.5 text-[12px] leading-relaxed text-muted">
-          复现未成立，静态证据被证伪。详见左侧验证叙述。
+          {t("findings.evidence.refuted")}
         </p>
       </div>
     )
@@ -637,8 +653,8 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
     <div className="rounded-lg border border-line bg-subtle px-3 py-2.5">
       <p className="text-[12.5px] leading-relaxed text-muted">
         {dynamicEnabled
-          ? "尚未执行动态验证，可点击顶部「动态验证」在断网容器内独立复现。"
-          : "本轮为静态审计模式；仍可点击顶部「动态验证」单独拉起断网容器复现此漏洞。"}
+          ? t("findings.evidence.notVerifiedDynamic")
+          : t("findings.evidence.notVerifiedStatic")}
       </p>
     </div>
   );
@@ -659,7 +675,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                   icon={<MessageSquare className="size-3.5" />}
                   onClick={digInChat}
                 >
-                  侧边追问
+                  {t("findings.sideChat")}
                 </Button>
                 <Button
                   size="sm"
@@ -669,12 +685,12 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                   disabled={claim.status === "verifying" || runLive}
                   title={
                     runLive
-                      ? "当前运行尚未结束，请等待完成或中止后再执行按需验证"
-                      : "在断网容器内独立复现并生成可重跑 PoC"
+                      ? t("findings.verifyDisabledLive")
+                      : t("findings.verifyTooltip")
                   }
                   onClick={() => void verify()}
                 >
-                  {verification ? "重新验证" : "动态验证"}
+                  {verification ? t("findings.reverify") : t("findings.verify")}
                 </Button>
               </div>
             </div>
@@ -682,8 +698,8 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <SeverityPill severity={claim.severity} />
               {claim.originalSeverity && claim.originalSeverity !== claim.severity ? (
-                <Pill tone="neutral" title="独立复核官依据现实外部攻击面已校准严重度">
-                  原申报 {SEVERITY_LABELS[claim.originalSeverity]}
+                <Pill tone="neutral" title={t("findings.originalSeverityHint")}>
+                  {t("findings.originalSeverity", { severity: SEVERITY_LABELS[claim.originalSeverity] })}
                 </Pill>
               ) : null}
               <TierStatusPill claim={claim} runLive={runLive} />
@@ -694,12 +710,14 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
               ) : null}
               {claim.defaultConfig === false ? (
                 <Pill tone="warn" title={claim.configPrecondition}>
-                  非默认配置
+                  {t("findings.nonDefaultConfig")}
                 </Pill>
               ) : null}
               {verification?.sourceBasis === "after_local_fixes" ? (
                 <Pill tone="info">
-                  修复前置 {verification.maskedByClaimId ?? "上游"} 后复现
+                  {t("findings.verifiedAfterFix", {
+                    id: verification.maskedByClaimId ?? t("findings.upstreamShort"),
+                  })}
                 </Pill>
               ) : null}
               <span className="font-mono text-[11.5px] text-faint">
@@ -708,42 +726,53 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
             </div>
             {claim.configPrecondition ? (
               <p className="mt-2 text-[12px] text-muted">
-                触发前提：{compactHostPaths(claim.configPrecondition)}
+                {t("findings.precondition", { text: compactHostPaths(claim.configPrecondition) })}
               </p>
             ) : null}
 
             {claim.status === "duplicate" && claim.duplicateOf ? (
               <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-line bg-subtle px-3 py-2 text-[12px] text-muted">
                 <span>
-                  已并入 <span className="font-mono text-ink">{claim.duplicateOf}</span>
-                  {claim.duplicateReason ? `：${claim.duplicateReason}` : ""}
+                  {t("findings.mergedIntoPrefix")}
+                  <span className="font-mono text-ink">{claim.duplicateOf}</span>
+                  {claim.duplicateReason
+                    ? t("findings.reasonSuffix", { reason: claim.duplicateReason })
+                    : ""}
                 </span>
                 <button
                   type="button"
                   onClick={() => actions.setInbox({ tab: "high", claimId: claim.duplicateOf ?? null })}
                   className="flint-focus ml-auto shrink-0 font-mono text-[12px] text-ink underline-offset-2 hover:underline"
                 >
-                  查看 {claim.duplicateOf}
+                  {t("findings.viewDuplicate", { id: claim.duplicateOf })}
                 </button>
               </div>
             ) : null}
           </header>
 
-          <Section title="漏洞描述">
+          <Section title={t("findings.section.description")}>
             {claim.content ? (
               <MarkdownView content={compactHostPaths(stripLeadingDuplicateHeading(claim.content, claim.title))} />
             ) : (
-              <FileSection runId={runId} path={claim.relPath} auditDir={auditDir} label="漏洞原文" defaultOpen />
+              <FileSection
+                runId={runId}
+                path={claim.relPath}
+                auditDir={auditDir}
+                label={t("findings.rawClaim")}
+                defaultOpen
+              />
             )}
           </Section>
 
-          <Section title="独立复核">
+          <Section title={t("findings.section.adversary")}>
             {adversary ? (
               <>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <AdversaryVerdictPill verdict={adversary.verdict} />
                   <Pill tone={adversary.heterogeneous ? "ok" : "warn"} mono>
-                    {adversary.heterogeneous ? "异构模型" : "同源模型"}
+                    {adversary.heterogeneous
+                      ? t("findings.heterogeneousModel")
+                      : t("findings.sameFamilyModel")}
                   </Pill>
                   <span className="font-mono text-[11.5px] text-faint">
                     {adversary.model} · {adversary.family}
@@ -755,7 +784,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                 {adversary.sameFamilyWarning ? (
                   <p className="flex items-start gap-1.5 text-[12px] leading-relaxed text-warn">
                     <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-                    独立复核与代码分析同源；可在「Agent 角色」改为异构模型后重新扫描。
+                    {t("findings.sameFamilyWarning")}
                   </p>
                 ) : null}
                 <p className="whitespace-pre-wrap break-words text-[14px] leading-[1.6] text-ink">
@@ -768,30 +797,34 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                   runId={runId}
                   path={adversary.reportPath}
                   auditDir={auditDir}
-                  label="复核报告全文"
+                  label={t("findings.adversaryReport")}
                 />
               </>
             ) : (
-              <p className="text-[13px] leading-relaxed text-muted">暂无独立复核结论。</p>
+              <p className="text-[13px] leading-relaxed text-muted">{t("findings.noAdversaryYet")}</p>
             )}
           </Section>
 
-          <Section title="动态验证">
+          <Section title={t("findings.section.verification")}>
             {verification ? (
               <>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <VerificationPill verdict={verification.verdict} />
                   {verification.verdict === "ENV_BLOCKED" && verification.blockReason === "infra" ? (
-                    <Pill tone="warn">基础设施受阻</Pill>
+                    <Pill tone="warn">{t("findings.blockReason.infra")}</Pill>
                   ) : null}
                   {verification.verdict === "ENV_BLOCKED" && verification.blockReason === "masked" ? (
                     <Pill tone="warn">
-                      前置漏洞遮蔽{verification.maskedByClaimId ? ` · ${verification.maskedByClaimId}` : ""}
+                      {verification.maskedByClaimId
+                        ? t("findings.blockReason.maskedWithId", { id: verification.maskedByClaimId })
+                        : t("findings.blockReason.masked")}
                     </Pill>
                   ) : null}
                   {verification.sourceBasis === "after_local_fixes" ? (
                     <Pill tone="info">
-                      修复前置 {verification.maskedByClaimId ?? "上游"} 后复现
+                      {t("findings.verifiedAfterFix", {
+                        id: verification.maskedByClaimId ?? t("findings.upstreamShort"),
+                      })}
                     </Pill>
                   ) : null}
                   {verification.proofMode ? (
@@ -812,15 +845,15 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                   runId={runId}
                   path={verification.reportPath}
                   auditDir={auditDir}
-                  label="验证报告全文"
+                  label={t("findings.verificationReport")}
                 />
               </>
             ) : (
-              <p className="text-[13px] leading-relaxed text-muted">尚未动态验证。</p>
+              <p className="text-[13px] leading-relaxed text-muted">{t("findings.noVerificationYet")}</p>
             )}
           </Section>
 
-          <Section title="漏洞问答记录">
+          <Section title={t("findings.section.qa")}>
             {claim.askHistory.length > 0 ? (
               <ol className="space-y-4">
                 {claim.askHistory.map((entry) => (
@@ -833,27 +866,27 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                       </span>
                     </div>
                     <p className="mt-1.5 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-muted">
-                      问：{compactHostPaths(entry.question)}
+                      {t("findings.qa.questionPrefix", { text: compactHostPaths(entry.question) })}
                     </p>
                     <p className="mt-1 whitespace-pre-wrap break-words text-[14px] leading-[1.6] text-ink">
-                      答：{compactHostPaths(entry.answer)}
+                      {t("findings.qa.answerPrefix", { text: compactHostPaths(entry.answer) })}
                     </p>
                   </li>
                 ))}
               </ol>
             ) : !askComposerOpen ? (
-              <p className="text-[12.5px] text-faint">暂无保存的单次问答记录。</p>
+              <p className="text-[12.5px] text-faint">{t("findings.qa.empty")}</p>
             ) : null}
 
             {askComposerOpen ? (
               <div className="rounded-2xl border border-line-control bg-elevated shadow-card transition-colors duration-150 focus-within:border-line-hover">
                 <textarea
                   ref={askRef}
-                  aria-label="提问内容"
+                  aria-label={t("findings.qa.inputAria")}
                   rows={1}
                   value={question}
                   autoFocus
-                  placeholder="单次提问，答复将保存在此记录中…"
+                  placeholder={t("findings.qa.placeholder")}
                   onChange={(event) => setQuestion(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -864,13 +897,13 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                 />
 
                 <div className="flex items-center gap-1 px-2 pb-2">
-                  <PopoverMenu label="选择提问对象" groups={roleGroups} side="top" align="start" width={240}>
+                  <PopoverMenu label={t("findings.qa.selectRole")} groups={roleGroups} side="top" align="start" width={240}>
                     {({ ref, open, toggle }) => (
                       <PopoverPill
                         triggerRef={ref}
                         open={open}
                         onToggle={toggle}
-                        label="选择提问对象"
+                        label={t("findings.qa.selectRole")}
                         icon={
                           askRole === "adversary" ? (
                             <Scale className="size-3.5" />
@@ -895,12 +928,12 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                       setAskComposerOpen(false);
                     }}
                   >
-                    收起
+                    {t("findings.collapse")}
                   </Button>
 
                   <button
                     type="button"
-                    aria-label="发送提问"
+                    aria-label={t("findings.qa.sendAria")}
                     disabled={question.trim().length === 0 || asking}
                     onClick={() => void ask()}
                     className={cx(
@@ -916,7 +949,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
             ) : (
               <div>
                 <Button size="xs" variant="ghost" onClick={() => setAskComposerOpen(true)}>
-                  {claim.askHistory.length > 0 ? "继续单次提问" : "添加单次问答"}
+                  {claim.askHistory.length > 0 ? t("findings.qa.askMore") : t("findings.qa.addNew")}
                 </Button>
               </div>
             )}
@@ -925,28 +958,28 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
       </div>
 
       <aside className="border-t border-line px-6 py-5 xl:min-h-0 xl:overflow-y-auto xl:border-t-0 xl:border-l xl:px-5">
-        <RailSection title="验证证据">{evidence}</RailSection>
+        <RailSection title={t("findings.rail.evidence")}>{evidence}</RailSection>
 
-        <RailSection title="属性摘要">
+        <RailSection title={t("findings.rail.metadata")}>
           <dl className="space-y-2 text-[12.5px]">
             <div className="flex items-baseline justify-between gap-3">
-              <dt className="shrink-0 text-faint">严重度</dt>
+              <dt className="shrink-0 text-faint">{t("findings.meta.severity")}</dt>
               <dd className="min-w-0 truncate text-muted">{SEVERITY_LABELS[claim.severity]}</dd>
             </div>
             <div className="flex items-baseline justify-between gap-3">
-              <dt className="shrink-0 text-faint">证据等级</dt>
+              <dt className="shrink-0 text-faint">{t("findings.meta.tier")}</dt>
               <dd className="min-w-0 truncate text-muted">{claimStatusLabel(claim, runLive)}</dd>
             </div>
             <div className="flex items-baseline justify-between gap-3">
-              <dt className="shrink-0 text-faint">作者角色</dt>
+              <dt className="shrink-0 text-faint">{t("findings.meta.authorRole")}</dt>
               <dd className="min-w-0 truncate text-muted">{author ? ROLE_LABELS[author.role] : "—"}</dd>
             </div>
             <div className="flex items-baseline justify-between gap-3">
-              <dt className="shrink-0 text-faint">模型家族</dt>
+              <dt className="shrink-0 text-faint">{t("findings.meta.modelFamily")}</dt>
               <dd className="min-w-0 truncate font-mono text-muted">{claim.authorModelFamily ?? "—"}</dd>
             </div>
             <div className="flex items-baseline justify-between gap-3">
-              <dt className="shrink-0 text-faint">更新时间</dt>
+              <dt className="shrink-0 text-faint">{t("findings.meta.updatedAt")}</dt>
               <dd className="min-w-0 truncate font-mono tabular-nums text-muted">
                 {formatDateTime(claim.updatedAt)}
               </dd>
@@ -954,7 +987,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
           </dl>
         </RailSection>
 
-        <RailSection title="代码锚点">
+        <RailSection title={t("findings.rail.anchors")}>
           <AnchorRail anchors={claim.anchors} />
         </RailSection>
       </aside>
@@ -975,6 +1008,7 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
 
 export function FindingsView() {
   const { state, actions } = useApp();
+  const { t } = useI18n();
   const wide = useMediaQuery("(min-width: 1100px)");
   const detail = state.detail;
 
@@ -1034,7 +1068,7 @@ export function FindingsView() {
       items: [
         {
           id: "all",
-          label: "全部严重度",
+          label: t("severity.all"),
           selected: state.inbox.severity === "all",
           onSelect: () => actions.setInbox({ severity: "all", claimId: null }),
         },
@@ -1051,16 +1085,16 @@ export function FindingsView() {
   const list = (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2.5">
-        <PopoverMenu label="严重度筛选" groups={severityGroups} align="start" width={200}>
+        <PopoverMenu label={t("findings.filterSeverity")} groups={severityGroups} align="start" width={200}>
           {({ ref, open, toggle }) => (
             <PopoverPill
               triggerRef={ref}
               open={open}
               onToggle={toggle}
-              label="严重度筛选"
+              label={t("findings.filterSeverity")}
               icon={<Filter className="size-3.5" />}
             >
-              {state.inbox.severity === "all" ? "全部严重度" : SEVERITY_LABELS[state.inbox.severity]}
+              {state.inbox.severity === "all" ? t("severity.all") : SEVERITY_LABELS[state.inbox.severity]}
             </PopoverPill>
           )}
         </PopoverMenu>
@@ -1068,10 +1102,10 @@ export function FindingsView() {
         <div className="relative min-w-0 flex-1">
           <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-faint" />
           <Input
-            aria-label="搜索漏洞"
+            aria-label={t("findings.searchPlaceholder")}
             className="h-7 pl-7 text-[12px]"
             value={state.inbox.query}
-            placeholder="搜索漏洞"
+            placeholder={t("findings.searchPlaceholder")}
             onChange={(event) => actions.setInbox({ query: event.target.value, claimId: null }, { replace: true })}
           />
         </div>
@@ -1082,7 +1116,7 @@ export function FindingsView() {
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
         {filtered.length === 0 ? (
-          <EmptyState icon={<ShieldAlert className="size-6" />} title="没有匹配的漏洞" />
+          <EmptyState icon={<ShieldAlert className="size-6" />} title={t("findings.noMatch")} />
         ) : (
           <ul>
             {filtered.map((claim) => {
@@ -1115,7 +1149,9 @@ export function FindingsView() {
                           {ATTACKER_CLASS_LABELS[claim.attackerClass]}
                         </Pill>
                       ) : null}
-                      {claim.defaultConfig === false ? <Pill tone="warn">非默认</Pill> : null}
+                      {claim.defaultConfig === false ? (
+                        <Pill tone="warn">{t("findings.nonDefaultShort")}</Pill>
+                      ) : null}
                       <span className="font-mono text-[11px] text-faint">
                         {claim.id} · v{claim.version}
                       </span>
@@ -1144,23 +1180,28 @@ export function FindingsView() {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader
-        title="漏洞"
+        title={t("nav.findings")}
         controls={
           runs.length > 0 ? (
             <>
-              <PopoverMenu label="选择审计运行" groups={runGroups} width={360} searchPlaceholder="搜索运行…">
+              <PopoverMenu
+                label={t("findings.selectRun")}
+                groups={runGroups}
+                width={360}
+                searchPlaceholder={t("findings.searchRunPlaceholder")}
+              >
                 {({ ref, open, toggle }) => (
                   <PopoverPill
                     triggerRef={ref}
                     open={open}
                     onToggle={toggle}
-                    label="选择审计运行"
+                    label={t("findings.selectRun")}
                     icon={<FolderGit className="size-3.5" />}
                     mono
                   >
                     {detail
                       ? `${runProjectName(detail.summary, state.projects)} · ${shortId(detail.summary.runId, 8)}`
-                      : "选择运行"}
+                      : t("findings.selectRunShort")}
                   </PopoverPill>
                 )}
               </PopoverMenu>
@@ -1176,7 +1217,7 @@ export function FindingsView() {
             loading={state.detailLoading || state.runsLoading}
             onClick={state.activeRunId ? actions.refreshDetail : () => void actions.refreshRuns()}
           >
-            刷新
+            {t("action.refresh")}
           </Button>
         }
       />
@@ -1210,10 +1251,10 @@ export function FindingsView() {
         ) : state.detailError ? null : (
           <EmptyState
             icon={<Scale className="size-6" />}
-            title="还没有漏洞"
+            title={t("findings.empty")}
             action={
               <Button variant="primary" onClick={() => actions.openNewAudit()}>
-                新建审计
+                {t("action.newAudit")}
               </Button>
             }
           />
@@ -1221,7 +1262,7 @@ export function FindingsView() {
       ) : wide ? (
         <div className="grid min-h-0 flex-1 grid-cols-[350px_minmax(0,1fr)] divide-x divide-line">
           <div className="min-h-0 overflow-hidden">{list}</div>
-          <div className="flex min-h-0 flex-col">{body ?? <EmptyState title="选择一条漏洞" />}</div>
+          <div className="flex min-h-0 flex-col">{body ?? <EmptyState title={t("findings.selectOne")} />}</div>
         </div>
       ) : (
         <>
@@ -1229,7 +1270,11 @@ export function FindingsView() {
           <Drawer
             open={Boolean(requested)}
             onClose={() => actions.setInbox({ claimId: null })}
-            title={selected ? `${selected.id} · 漏洞详情` : "漏洞详情"}
+            title={
+              selected
+                ? t("findings.drawerTitleWithId", { id: selected.id })
+                : t("findings.drawerTitle")
+            }
             widthClass="max-w-3xl"
           >
             {body}

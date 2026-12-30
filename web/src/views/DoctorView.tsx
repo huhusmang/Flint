@@ -22,6 +22,7 @@ import { api } from "../lib/api";
 import { ROLE_LABELS } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { formatDateTime } from "../lib/format";
+import { useI18n, type MessageKey } from "../lib/i18n";
 import { compactHostPaths } from "../lib/paths";
 import { useApp } from "../lib/store";
 import type { DoctorCheck, DoctorReport } from "../types/domain";
@@ -32,30 +33,24 @@ const CHECK_TONE: Record<DoctorCheck["status"], Tone> = {
   error: "danger",
 };
 
-const CHECK_LABEL: Record<DoctorCheck["status"], string> = {
-  ok: "通过",
-  warn: "警告",
-  error: "失败",
+const CHECK_LABEL_KEYS: Record<DoctorCheck["status"], MessageKey> = {
+  ok: "doctor.status.ok",
+  warn: "doctor.status.warn",
+  error: "doctor.status.error",
 };
 
-/** The backend keeps the English check names; the workbench reads them in Chinese. */
-const CHECK_TITLES: Record<string, string> = {
-  "Static Sandbox (bwrap)": "静态隔离沙箱 (bwrap)",
-  "Dynamic Verification Sandbox (Docker)": "动态验证容器 (Docker)",
-  "Search & VCS Utilities (rg / fd / git)": "源码检索工具 (rg / fd / git)",
-  "Heterogeneous Adversary Routing": "异构模型复核",
-  "Model API Credentials": "模型接口密钥",
+/** Maps backend check identifiers to localized labels for the active workbench locale. */
+const CHECK_TITLE_KEYS: Record<string, MessageKey> = {
+  "Static Sandbox (bwrap)": "doctor.check.bwrap",
+  "Dynamic Verification Sandbox (Docker)": "doctor.check.docker",
+  "Search & VCS Utilities (rg / fd / git)": "doctor.check.utils",
+  "Heterogeneous Adversary Routing": "doctor.check.heterogeneous",
+  "Model API Credentials": "doctor.check.credentials",
 };
 
-const CHECK_JUMPS: Record<string, { label: string; view: "providers" | "roles" }> = {
-  "Model API Credentials": { label: "前往模型配置", view: "providers" },
-  "Heterogeneous Adversary Routing": { label: "前往 Agent 角色", view: "roles" },
-};
-
-const SANDBOX_BACKEND_LABELS: Record<DoctorReport["staticSandboxBackend"], string> = {
-  bwrap: "bwrap",
-  docker: "Docker",
-  none: "无",
+const CHECK_JUMPS: Record<string, { labelKey: MessageKey; view: "providers" | "roles" }> = {
+  "Model API Credentials": { labelKey: "doctor.jump.providers", view: "providers" },
+  "Heterogeneous Adversary Routing": { labelKey: "doctor.jump.roles", view: "roles" },
 };
 
 interface LocalizedCheck {
@@ -64,70 +59,84 @@ interface LocalizedCheck {
   remediation?: string;
 }
 
+type TranslateFn = (key: MessageKey, params?: Record<string, string | number>) => string;
+
 /**
- * The backend ships English prose for every check; the workbench re-derives it
- * from the structured report fields so no raw internal sentence reaches the UI.
+ * Re-derives localized check copy from structured report fields so both English
+ * and Chinese UIs stay crisp and never leak raw host paths.
  */
-function localizeCheck(check: DoctorCheck, report: DoctorReport): LocalizedCheck {
-  const title = CHECK_TITLES[check.name] ?? check.name;
+function localizeCheck(check: DoctorCheck, report: DoctorReport, t: TranslateFn): LocalizedCheck {
+  const titleKey = CHECK_TITLE_KEYS[check.name];
+  const title = titleKey ? t(titleKey) : check.name;
 
   switch (check.name) {
     case "Static Sandbox (bwrap)": {
       if (report.bwrapAvailable) {
-        return { title, detail: "bwrap 可用，用户命名空间、断网与清空环境变量探测均通过" };
+        return { title, detail: t("doctor.bwrap.ok") };
       }
       return {
         title,
-        detail: report.dockerAvailable
-          ? "bwrap 不可用，静态审计将回退到 Docker 沙箱"
-          : "bwrap 与 Docker 均不可用，静态审计无法在隔离沙箱内执行",
-        remediation: "安装 bubblewrap（sudo apt install bubblewrap），或确保 Docker 守护进程可用。",
+        detail: report.dockerAvailable ? t("doctor.bwrap.fallbackDocker") : t("doctor.bwrap.none"),
+        remediation: t("doctor.bwrap.remediation"),
       };
     }
 
     case "Dynamic Verification Sandbox (Docker)": {
       if (report.dockerAvailable) {
-        return { title, detail: "Docker 守护进程可用，漏洞验证可在断网容器内执行 PoC" };
+        return { title, detail: t("doctor.docker.ok") };
       }
       return {
         title,
-        detail: "Docker 守护进程不可用，漏洞验证无法执行动态 PoC",
-        remediation: "启动 Docker 守护进程，并确认 docker info 可以正常返回。",
+        detail: t("doctor.docker.unavailable"),
+        remediation: t("doctor.docker.remediation"),
       };
     }
 
     case "Search & VCS Utilities (rg / fd / git)": {
       const missing: string[] = [];
-      if (!report.rgAvailable) missing.push("ripgrep（rg）");
+      if (!report.rgAvailable) missing.push(t("doctor.utils.ripgrep"));
       if (!report.fdAvailable) missing.push("fd");
       if (!report.gitAvailable) missing.push("git");
+      const avail = t("doctor.chip.available");
+      const miss = t("doctor.chip.missing");
       return {
         title,
         detail: [
-          `rg ${report.rgAvailable ? "可用" : "缺失"}`,
-          `fd ${report.fdAvailable ? "可用" : "缺失"}`,
-          `git ${report.gitAvailable ? "可用" : "缺失"}`,
+          `rg ${report.rgAvailable ? avail : miss}`,
+          `fd ${report.fdAvailable ? avail : miss}`,
+          `git ${report.gitAvailable ? avail : miss}`,
         ].join(" · "),
         remediation:
-          missing.length > 0 ? `安装 ${missing.join("、")}，以获得完整的源码检索与版本控制能力。` : undefined,
+          missing.length > 0
+            ? t("doctor.utils.remediation", { tools: missing.join(t("doctor.listSep")) })
+            : undefined,
       };
     }
 
     case "Heterogeneous Adversary Routing": {
       const investigator = report.configuredProviders.find((entry) => entry.role === "investigator");
       const adversary = report.configuredProviders.find((entry) => entry.role === "adversary");
-      const investigatorFamily = investigator?.family || "未知家族";
-      const adversaryFamily = adversary?.family || "未知家族";
+      const investigatorFamily = investigator?.family || t("doctor.family.unknown");
+      const adversaryFamily = adversary?.family || t("doctor.family.unknown");
       if (report.heterogeneousReady) {
         return {
           title,
-          detail: `${ROLE_LABELS.investigator}（${investigatorFamily}）与${ROLE_LABELS.adversary}（${adversaryFamily}）分属不同模型家族，异构证伪已启用`,
+          detail: t("doctor.heterogeneous.ok", {
+            investigator: ROLE_LABELS.investigator,
+            investigatorFamily,
+            adversary: ROLE_LABELS.adversary,
+            adversaryFamily,
+          }),
         };
       }
       return {
         title,
-        detail: `${ROLE_LABELS.investigator} 与${ROLE_LABELS.adversary} 同属 ${investigatorFamily} 家族，证伪会共享盲区，审计将输出同源告警`,
-        remediation: `在 Agent 角色中为${ROLE_LABELS.adversary}配置不同家族的模型，消除共享盲区。`,
+        detail: t("doctor.heterogeneous.sameFamily", {
+          investigator: ROLE_LABELS.investigator,
+          adversary: ROLE_LABELS.adversary,
+          family: investigatorFamily,
+        }),
+        remediation: t("doctor.heterogeneous.remediation", { adversary: ROLE_LABELS.adversary }),
       };
     }
 
@@ -137,22 +146,34 @@ function localizeCheck(check: DoctorCheck, report: DoctorReport): LocalizedCheck
         title,
         detail:
           report.configuredProviders.length === 0
-            ? "尚未配置角色模型"
+            ? t("doctor.credentials.empty")
             : report.configuredProviders
-                .map(
-                  (entry) =>
-                    `${ROLE_LABELS[entry.role]} · ${entry.provider}/${entry.model}（${entry.hasApiKey ? "密钥已配置" : "缺少密钥"}）`,
+                .map((entry) =>
+                  t("doctor.credentials.row", {
+                    role: ROLE_LABELS[entry.role],
+                    provider: entry.provider,
+                    model: entry.model,
+                    status: entry.hasApiKey
+                      ? t("doctor.credentials.configured")
+                      : t("doctor.credentials.missing"),
+                  }),
                 )
                 .join("\n"),
         remediation:
           missing.length > 0
-            ? `为 ${missing.map((entry) => ROLE_LABELS[entry.role]).join("、")} 配置 API Key：导出对应环境变量（ANTHROPIC_API_KEY、OPENAI_API_KEY、DEEPSEEK_API_KEY 等），或在模型配置中填写。`
+            ? t("doctor.credentials.remediation", {
+                roles: missing.map((entry) => ROLE_LABELS[entry.role]).join(t("doctor.listSep")),
+              })
             : undefined,
       };
     }
 
     default:
-      return { title: compactHostPaths(title), detail: compactHostPaths(check.detail), remediation: check.remediation && compactHostPaths(check.remediation) };
+      return {
+        title: compactHostPaths(title),
+        detail: compactHostPaths(check.detail),
+        remediation: check.remediation && compactHostPaths(check.remediation),
+      };
   }
 }
 
@@ -160,22 +181,26 @@ function AvailabilityChip({
   label,
   available,
   mono = true,
-  unavailableLabel = "缺失",
+  availableLabel,
+  unavailableLabel,
 }: {
   label: string;
   available: boolean;
   mono?: boolean;
+  availableLabel?: string;
   unavailableLabel?: string;
 }) {
+  const { t } = useI18n();
   return (
     <Pill tone={available ? "ok" : "warn"} mono={mono}>
-      {label} {available ? "可用" : unavailableLabel}
+      {label} {available ? (availableLabel ?? t("doctor.chip.available")) : (unavailableLabel ?? t("doctor.chip.missing"))}
     </Pill>
   );
 }
 
 export function DoctorView() {
   const { actions } = useApp();
+  const { t } = useI18n();
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -207,17 +232,28 @@ export function DoctorView() {
   const health = failures.length > 0 ? "error" : warnings.length > 0 ? "warn" : "ok";
   const HealthIcon =
     health === "error" ? XCircle : health === "warn" ? AlertTriangle : CheckCircle2;
+  const failText =
+    failures.length === 1 ? t("doctor.headline.failOne") : t("doctor.headline.failMany", { count: failures.length });
+  const warnText =
+    warnings.length === 1 ? t("doctor.headline.warnOne") : t("doctor.headline.warnMany", { count: warnings.length });
   const headline =
     failures.length > 0
-      ? `${failures.length} 项失败 · ${warnings.length} 项警告`
+      ? `${failText} · ${warnText}`
       : warnings.length > 0
-        ? `${warnings.length} 项警告`
-        : "全部通过";
+        ? warnText
+        : t("doctor.headline.allPassed");
+
+  const sandboxLabel =
+    report?.staticSandboxBackend === "bwrap"
+      ? "bwrap"
+      : report?.staticSandboxBackend === "docker"
+        ? "Docker"
+        : t("doctor.sandbox.none");
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader
-        title="环境检查"
+        title={t("nav.doctor")}
         actions={
           <Button
             size="sm"
@@ -226,7 +262,7 @@ export function DoctorView() {
             loading={loading}
             onClick={recheck}
           >
-            重新检查
+            {t("doctor.recheck")}
           </Button>
         }
       />
@@ -245,7 +281,7 @@ export function DoctorView() {
             <Skeleton className="h-32 w-full" />
           </div>
         ) : !report ? (
-          error ? null : <EmptyState icon={<Stethoscope className="size-6" />} title="没有检查结果" />
+          error ? null : <EmptyState icon={<Stethoscope className="size-6" />} title={t("doctor.emptyReport")} />
         ) : (
           <>
             <div className="flex flex-wrap items-start gap-3 border-b border-line px-6 py-4">
@@ -270,7 +306,7 @@ export function DoctorView() {
 
                 <dl className="mt-1.5 flex flex-wrap items-center gap-x-5 gap-y-1 text-[12px] text-faint">
                   <div className="flex items-baseline gap-1.5">
-                    <dt>检查时间</dt>
+                    <dt>{t("doctor.meta.checkedAt")}</dt>
                     <dd className="font-mono tabular-nums text-muted">{formatDateTime(report.timestamp)}</dd>
                   </div>
                   <div className="flex items-baseline gap-1.5">
@@ -278,10 +314,8 @@ export function DoctorView() {
                     <dd className="font-mono text-muted">{report.nodeVersion}</dd>
                   </div>
                   <div className="flex items-baseline gap-1.5">
-                    <dt>静态沙箱后端</dt>
-                    <dd className="font-mono text-muted">
-                      {SANDBOX_BACKEND_LABELS[report.staticSandboxBackend]}
-                    </dd>
+                    <dt>{t("roles.defaults.staticSandbox")}</dt>
+                    <dd className="font-mono text-muted">{sandboxLabel}</dd>
                   </div>
                 </dl>
 
@@ -292,10 +326,11 @@ export function DoctorView() {
                   <AvailabilityChip label="fd" available={report.fdAvailable} />
                   <AvailabilityChip label="git" available={report.gitAvailable} />
                   <AvailabilityChip
-                    label="异构模型"
+                    label={t("doctor.chip.heterogeneous")}
                     available={report.heterogeneousReady}
                     mono={false}
-                    unavailableLabel="未就绪"
+                    availableLabel={t("doctor.chip.ready")}
+                    unavailableLabel={t("doctor.chip.notReady")}
                   />
                 </div>
               </div>
@@ -303,13 +338,13 @@ export function DoctorView() {
 
             <section>
               <h2 className="px-6 py-3 text-[13px] font-semibold text-ink">
-                检查项
+                {t("doctor.section.checks")}
                 <span className="ml-2 font-mono text-[12px] font-normal tabular-nums text-faint">
                   {report.checks.length}
                 </span>
               </h2>
               {report.checks.length === 0 ? (
-                <EmptyState title="没有检查项" />
+                <EmptyState title={t("doctor.emptyChecks")} />
               ) : (
                 <ul className="divide-y divide-line border-t border-line">
                   {report.checks.map((check) => {
@@ -320,7 +355,7 @@ export function DoctorView() {
                           ? AlertTriangle
                           : XCircle;
                     const jump = check.status === "ok" ? undefined : CHECK_JUMPS[check.name];
-                    const localized = localizeCheck(check, report);
+                    const localized = localizeCheck(check, report, t);
                     return (
                       <li key={check.name} className="px-6 py-3.5">
                         <div className="flex items-start gap-2.5">
@@ -337,7 +372,7 @@ export function DoctorView() {
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="text-[13.5px] font-medium text-ink">{localized.title}</span>
-                              <Pill tone={CHECK_TONE[check.status]}>{CHECK_LABEL[check.status]}</Pill>
+                              <Pill tone={CHECK_TONE[check.status]}>{t(CHECK_LABEL_KEYS[check.status])}</Pill>
                               {jump ? (
                                 <Button
                                   size="xs"
@@ -345,7 +380,7 @@ export function DoctorView() {
                                   trailing={<ArrowRight className="size-3" />}
                                   onClick={() => actions.navigate(jump.view)}
                                 >
-                                  {jump.label}
+                                  {t(jump.labelKey)}
                                 </Button>
                               ) : null}
                             </div>
@@ -357,7 +392,7 @@ export function DoctorView() {
                                 <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-ink">
                                   {localized.remediation}
                                 </p>
-                                <CopyButton value={localized.remediation} label="复制" />
+                                <CopyButton value={localized.remediation} label={t("action.copy")} />
                               </div>
                             ) : null}
                           </div>
@@ -371,26 +406,26 @@ export function DoctorView() {
 
             <section className="border-t border-line">
               <h2 className="px-6 py-3 text-[13px] font-semibold text-ink">
-                角色凭据
+                {t("doctor.section.credentials")}
                 <span className="ml-2 font-mono text-[12px] font-normal tabular-nums text-faint">
                   {report.configuredProviders.length}
                 </span>
               </h2>
               {report.configuredProviders.length === 0 ? (
                 <EmptyState
-                  title="没有配置角色模型"
-                  action={<Button onClick={() => actions.navigate("roles")}>前往 Agent 角色</Button>}
+                  title={t("doctor.emptyCredentials")}
+                  action={<Button onClick={() => actions.navigate("roles")}>{t("doctor.jump.roles")}</Button>}
                 />
               ) : (
                 <div className="overflow-x-auto">
                 <table className="w-full min-w-[620px] border-collapse border-t border-line text-left text-[13px]">
                   <thead>
                     <tr className="border-b border-line text-[12px] font-normal text-muted">
-                      <th className="px-6 py-2 font-normal">角色</th>
-                      <th className="px-3 py-2 font-normal">服务商</th>
-                      <th className="px-3 py-2 font-normal">模型</th>
-                      <th className="w-[150px] px-3 py-2 font-normal">家族</th>
-                      <th className="w-[130px] px-6 py-2 font-normal">密钥</th>
+                      <th className="px-6 py-2 font-normal">{t("doctor.table.role")}</th>
+                      <th className="px-3 py-2 font-normal">{t("doctor.table.provider")}</th>
+                      <th className="px-3 py-2 font-normal">{t("doctor.table.model")}</th>
+                      <th className="w-[150px] px-3 py-2 font-normal">{t("doctor.table.family")}</th>
+                      <th className="w-[130px] px-6 py-2 font-normal">{t("doctor.table.key")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -406,7 +441,7 @@ export function DoctorView() {
                         </td>
                         <td className="px-6 py-2.5">
                           <Pill tone={entry.hasApiKey ? "ok" : "danger"}>
-                            {entry.hasApiKey ? "已配置" : "缺失"}
+                            {entry.hasApiKey ? t("doctor.keyStatus.ok") : t("doctor.keyStatus.missing")}
                           </Pill>
                         </td>
                       </tr>

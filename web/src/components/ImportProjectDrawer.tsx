@@ -12,6 +12,7 @@ import {
 import { api } from "../lib/api";
 import { errorMessage } from "../lib/errors";
 import { formatBytes, shortId } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import { useApp } from "../lib/store";
 import {
   buildZipFromEntries,
@@ -51,6 +52,7 @@ export function ImportProjectDrawer({
   onImported: (project: ProjectRecord) => void;
   defaultTab?: ImportTab;
 }) {
+  const { t } = useI18n();
   const { actions } = useApp();
   const [tab, setTab] = useState<ImportTab>(defaultTab);
   const [projectName, setProjectName] = useState("");
@@ -109,11 +111,11 @@ export function ImportProjectDrawer({
   const acceptArchiveFile = (file: File | null) => {
     if (!file) return;
     if (!ARCHIVE_EXT_RE.test(file.name)) {
-      setError("仅支持 .zip、.tar.gz、.tgz 或 .tar 压缩包");
+      setError(t("drawer.import.errArchiveFormat"));
       return;
     }
     if (file.size > MAX_UPLOAD_BYTES) {
-      setError(`文件体积超过上限（最大 ${formatBytes(MAX_UPLOAD_BYTES)}）`);
+      setError(t("drawer.import.errFileTooLarge", { max: formatBytes(MAX_UPLOAD_BYTES) }));
       return;
     }
     setError(null);
@@ -136,11 +138,11 @@ export function ImportProjectDrawer({
     try {
       const picked = await collectFolderFromDataTransfer(event.dataTransfer);
       if (!picked || picked.entries.length === 0) {
-        setError("未在拖入内容中检测到有效源码文件");
+        setError(t("drawer.import.errDropNoFiles"));
         return;
       }
       if (picked.totalBytes > MAX_UPLOAD_BYTES) {
-        setError(`源码总大小超过上限（最大 ${formatBytes(MAX_UPLOAD_BYTES)}）`);
+        setError(t("drawer.import.errFolderTooLarge", { max: formatBytes(MAX_UPLOAD_BYTES) }));
         return;
       }
       setFolderSelection(picked);
@@ -163,16 +165,16 @@ export function ImportProjectDrawer({
     setUploadPercent(null);
     try {
       let project: ProjectRecord;
-      let toastTitle = "项目已导入";
+      let toastTitle = t("drawer.import.toastImported");
       let toastDetail: string | undefined;
       if (tab === "git") {
         const cleanUrl = repoUrl.trim();
         if (!cleanUrl) {
-          setError("请输入 Git 仓库地址");
+          setError(t("drawer.import.errMissingGitUrl"));
           setSubmitting(false);
           return;
         }
-        setStageLabel("正在拉取仓库…");
+        setStageLabel(t("drawer.import.stageCloning"));
         const result = await api.importGitProject({
           repoUrl: cleanUrl,
           branch: branch.trim() || undefined,
@@ -182,16 +184,16 @@ export function ImportProjectDrawer({
         project = result.project;
         if (result.alreadyExisted) {
           if (result.switched && result.branch) {
-            toastTitle = `项目已存在，已切换并同步分支 ${result.branch}`;
+            toastTitle = t("drawer.import.toastExistsSwitched", { branch: result.branch });
             toastDetail = result.currentCommit ? shortId(result.currentCommit, 8) : undefined;
           } else {
             toastTitle = result.updated
               ? project.gitBranch
-                ? `项目已存在，已同步分支 ${project.gitBranch}`
-                : "项目已存在，已同步至最新提交"
+                ? t("drawer.import.toastExistsSyncedBranch", { branch: project.gitBranch })
+                : t("drawer.import.toastExistsSyncedLatest")
               : project.gitBranch
-                ? `项目已存在，分支 ${project.gitBranch} 已是最新提交`
-                : "项目已存在，已是最新提交";
+                ? t("drawer.import.toastExistsUpToDateBranch", { branch: project.gitBranch })
+                : t("drawer.import.toastExistsUpToDate");
             if (result.updated && result.previousCommit && result.currentCommit) {
               toastDetail = `${shortId(result.previousCommit, 8)} → ${shortId(result.currentCommit, 8)}`;
             } else if (result.currentCommit) {
@@ -201,11 +203,11 @@ export function ImportProjectDrawer({
         }
       } else if (tab === "archive") {
         if (!archiveFile) {
-          setError("请选择要上传的源码压缩包");
+          setError(t("drawer.import.errSelectArchive"));
           setSubmitting(false);
           return;
         }
-        setStageLabel("正在上传并解压…");
+        setStageLabel(t("drawer.import.stageUploading"));
         setUploadPercent(0);
         project = await api.importArchiveProject({
           file: archiveFile,
@@ -216,19 +218,19 @@ export function ImportProjectDrawer({
         });
       } else {
         if (!folderSelection || folderSelection.entries.length === 0) {
-          setError("请选择要上传的源码文件夹");
+          setError(t("drawer.import.errSelectFolder"));
           setSubmitting(false);
           return;
         }
-        setStageLabel("正在打包源码文件…");
+        setStageLabel(t("drawer.import.stagePacking"));
         const zipBlob = await buildZipFromEntries(folderSelection.entries);
         if (zipBlob.size > MAX_UPLOAD_BYTES) {
-          setError(`打包后体积超过上限（最大 ${formatBytes(MAX_UPLOAD_BYTES)}）`);
+          setError(t("drawer.import.errPackedTooLarge", { max: formatBytes(MAX_UPLOAD_BYTES) }));
           setSubmitting(false);
           setStageLabel(null);
           return;
         }
-        setStageLabel("正在上传并解压…");
+        setStageLabel(t("drawer.import.stageUploading"));
         setUploadPercent(0);
         project = await api.importArchiveProject({
           file: zipBlob,
@@ -257,7 +259,7 @@ export function ImportProjectDrawer({
       open={open}
       busy={submitting}
       onClose={onClose}
-      title="导入项目"
+      title={t("action.importProject")}
       widthClass="max-w-lg"
       footer={
         <div className="flex items-center justify-between gap-3">
@@ -269,14 +271,14 @@ export function ImportProjectDrawer({
                   {uploadPercent !== null ? ` ${uploadPercent}%` : ""}
                 </p>
                 {uploadPercent !== null ? (
-                  <ProgressBar ratio={uploadPercent / 100} label="上传进度" />
+                  <ProgressBar ratio={uploadPercent / 100} label={t("drawer.import.uploadProgress")} />
                 ) : null}
               </div>
             ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <Button variant="ghost" onClick={onClose} disabled={submitting}>
-              取消
+              {t("action.cancel")}
             </Button>
             <Button
               variant="primary"
@@ -284,7 +286,7 @@ export function ImportProjectDrawer({
               disabled={!canSubmit}
               onClick={() => void submit()}
             >
-              {tab === "git" ? "克隆导入" : "上传导入"}
+              {tab === "git" ? t("drawer.import.submitGit") : t("drawer.import.submitUpload")}
             </Button>
           </div>
         </div>
@@ -292,22 +294,22 @@ export function ImportProjectDrawer({
     >
       <div className="space-y-4 px-5 py-4">
         <SegmentedControl
-          ariaLabel="项目导入方式"
+          ariaLabel={t("drawer.import.methodAria")}
           value={tab}
           onChange={switchTab}
           fullWidth
           options={[
-            { id: "git", label: "Git 仓库" },
-            { id: "archive", label: "上传压缩包" },
-            { id: "folder", label: "上传文件夹" },
+            { id: "git", label: t("projectSource.git") },
+            { id: "archive", label: t("drawer.import.tabArchive") },
+            { id: "folder", label: t("drawer.import.tabFolder") },
           ]}
         />
 
         {tab === "git" ? (
           <div className="space-y-4">
-            <Field label="仓库地址">
+            <Field label={t("drawer.import.repoUrlLabel")}>
               <Input
-                aria-label="Git 仓库地址"
+                aria-label={t("drawer.import.repoUrlAria")}
                 value={repoUrl}
                 disabled={submitting}
                 onChange={(event) => setRepoUrl(event.target.value)}
@@ -319,27 +321,27 @@ export function ImportProjectDrawer({
             </Field>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Field label="分支">
+              <Field label={t("drawer.import.branchLabel")}>
                 <div className="relative">
                   <GitBranch className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint" />
                   <Input
-                    aria-label="分支"
+                    aria-label={t("drawer.import.branchLabel")}
                     value={branch}
                     disabled={submitting}
                     onChange={(event) => setBranch(event.target.value)}
-                    placeholder="默认分支"
+                    placeholder={t("drawer.common.defaultBranch")}
                     className="pl-8 font-mono text-[12.5px]"
                     spellCheck={false}
                   />
                 </div>
               </Field>
-              <Field label="项目名称">
+              <Field label={t("drawer.import.projectNameLabel")}>
                 <Input
-                  aria-label="项目名称"
+                  aria-label={t("drawer.import.projectNameLabel")}
                   value={projectName}
                   disabled={submitting}
                   onChange={(event) => setProjectName(event.target.value)}
-                  placeholder="留空则使用仓库名"
+                  placeholder={t("drawer.import.projectNameGitPlaceholder")}
                 />
               </Field>
             </div>
@@ -353,17 +355,17 @@ export function ImportProjectDrawer({
               >
                 {showToken ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
                 <KeyRound className="size-3.5" />
-                私有仓库访问令牌
+                {t("drawer.import.tokenLabel")}
               </button>
               {showToken ? (
                 <div className="mt-2.5">
                   <Input
-                    aria-label="私有仓库访问令牌"
+                    aria-label={t("drawer.import.tokenLabel")}
                     type="password"
                     value={token}
                     disabled={submitting}
                     onChange={(event) => setToken(event.target.value)}
-                    placeholder="仅用于本次拉取，不会落盘保存"
+                    placeholder={t("drawer.import.tokenPlaceholder")}
                     className="font-mono text-[12.5px]"
                     autoComplete="off"
                   />
@@ -402,7 +404,7 @@ export function ImportProjectDrawer({
                   disabled={submitting}
                   onClick={() => setArchiveFile(null)}
                 >
-                  移除
+                  {t("drawer.import.remove")}
                 </Button>
               </div>
             ) : (
@@ -430,20 +432,24 @@ export function ImportProjectDrawer({
                 )}
               >
                 <Upload className="size-5 text-faint" />
-                <p className="mt-2.5 text-[13px] font-medium text-ink">拖入或点击选择压缩包</p>
+                <p className="mt-2.5 text-[13px] font-medium text-ink">{t("drawer.import.dropArchiveTitle")}</p>
                 <p className="mt-1 font-mono text-[11.5px] text-faint">
-                  .zip / .tar.gz / .tgz / .tar · 最大 200 MB
+                  {t("drawer.import.dropArchiveHint")}
                 </p>
               </div>
             )}
 
-            <Field label="项目名称">
+            <Field label={t("drawer.import.projectNameLabel")}>
               <Input
-                aria-label="项目名称"
+                aria-label={t("drawer.import.projectNameLabel")}
                 value={projectName}
                 disabled={submitting}
                 onChange={(event) => setProjectName(event.target.value)}
-                placeholder={archiveFile ? deriveArchiveProjectName(archiveFile.name) : "留空则使用文件名"}
+                placeholder={
+                  archiveFile
+                    ? deriveArchiveProjectName(archiveFile.name)
+                    : t("drawer.import.projectNameArchivePlaceholder")
+                }
               />
             </Field>
           </div>
@@ -461,11 +467,11 @@ export function ImportProjectDrawer({
                 const picked = collectFolderFromFileList(event.target.files);
                 event.target.value = "";
                 if (picked.entries.length === 0) {
-                  setError("所选目录中未检测到有效源码文件");
+                  setError(t("drawer.import.errSelectNoFiles"));
                   return;
                 }
                 if (picked.totalBytes > MAX_UPLOAD_BYTES) {
-                  setError(`源码总大小超过上限（最大 ${formatBytes(MAX_UPLOAD_BYTES)}）`);
+                  setError(t("drawer.import.errFolderTooLarge", { max: formatBytes(MAX_UPLOAD_BYTES) }));
                   return;
                 }
                 setError(null);
@@ -479,8 +485,10 @@ export function ImportProjectDrawer({
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-mono text-[12.5px] text-ink">{folderSelection.rootName}</p>
                   <p className="mt-0.5 font-mono text-[11.5px] tabular-nums text-faint">
-                    {folderSelection.entries.length} 个源码文件 · {formatBytes(folderSelection.totalBytes)}
-                    {folderSelection.skippedCount > 0 ? ` · 已跳过 ${folderSelection.skippedCount} 项系统/版本控制元数据` : ""}
+                    {t("projectSource.fileCount", { count: folderSelection.entries.length })} · {formatBytes(folderSelection.totalBytes)}
+                    {folderSelection.skippedCount > 0
+                      ? ` · ${t("drawer.import.skippedMeta", { count: folderSelection.skippedCount })}`
+                      : ""}
                   </p>
                 </div>
                 <Button
@@ -490,7 +498,7 @@ export function ImportProjectDrawer({
                   disabled={submitting}
                   onClick={() => setFolderSelection(null)}
                 >
-                  重选
+                  {t("drawer.import.reselect")}
                 </Button>
               </div>
             ) : (
@@ -518,20 +526,24 @@ export function ImportProjectDrawer({
                 )}
               >
                 <FolderUp className="size-5 text-faint" />
-                <p className="mt-2.5 text-[13px] font-medium text-ink">拖入或点击选择本地源码文件夹</p>
+                <p className="mt-2.5 text-[13px] font-medium text-ink">{t("drawer.import.dropFolderTitle")}</p>
                 <p className="mt-1 text-[11.5px] text-faint">
-                  仅自动忽略 .git 与系统隐藏元数据文件（.DS_Store / Thumbs.db），完整保留目录内容
+                  {t("drawer.import.dropFolderHint")}
                 </p>
               </div>
             )}
 
-            <Field label="项目名称">
+            <Field label={t("drawer.import.projectNameLabel")}>
               <Input
-                aria-label="项目名称"
+                aria-label={t("drawer.import.projectNameLabel")}
                 value={projectName}
                 disabled={submitting}
                 onChange={(event) => setProjectName(event.target.value)}
-                placeholder={folderSelection ? folderSelection.rootName : "留空则使用文件夹名"}
+                placeholder={
+                  folderSelection
+                    ? folderSelection.rootName
+                    : t("drawer.import.projectNameFolderPlaceholder")
+                }
               />
             </Field>
           </div>

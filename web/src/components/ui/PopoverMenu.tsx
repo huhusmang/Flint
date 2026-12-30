@@ -10,6 +10,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Search } from "lucide-react";
+import { useI18n } from "../../lib/i18n";
 import { LiveDot, cx } from "./primitives";
 
 export type PopoverDot = "ok" | "warn" | "danger" | "info" | "faint";
@@ -78,11 +79,14 @@ export function PopoverMenu({
   align = "start",
   side = "bottom",
   searchThreshold = 8,
-  searchPlaceholder = "搜索…",
-  emptyLabel = "无匹配项",
+  searchPlaceholder,
+  emptyLabel,
   footer,
   className,
 }: PopoverMenuProps) {
+  const { t } = useI18n();
+  const resolvedSearchPlaceholder = searchPlaceholder ?? t("ui.menu.searchPlaceholder");
+  const resolvedEmptyLabel = emptyLabel ?? t("ui.menu.empty");
   const [open, setOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
   const [entered, setEntered] = useState(false);
@@ -306,8 +310,8 @@ export function PopoverMenu({
                       setQuery(event.target.value);
                       setCursor(0);
                     }}
-                    placeholder={searchPlaceholder}
-                    aria-label={searchPlaceholder}
+                    placeholder={resolvedSearchPlaceholder}
+                    aria-label={resolvedSearchPlaceholder}
                     className="h-9 w-full bg-transparent text-[13px] text-ink outline-none placeholder:text-faint"
                   />
                 </div>
@@ -319,7 +323,7 @@ export function PopoverMenu({
                 className="flint-scrollbar-none min-h-0 flex-1 overflow-y-auto p-1"
               >
                 {filtered.length === 0 ? (
-                  <p className="px-2.5 py-6 text-center text-[12.5px] text-faint">{emptyLabel}</p>
+                  <p className="px-2.5 py-6 text-center text-[12.5px] text-faint">{resolvedEmptyLabel}</p>
                 ) : null}
 
                 {filtered.map((group) => (

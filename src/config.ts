@@ -90,10 +90,10 @@ const PROVIDER_LABELS: Record<string, string> = {
   google: "Google Gemini",
   openrouter: "OpenRouter",
   moonshot: "Moonshot (Kimi)",
-  zhipu: "智谱 GLM",
-  qwen: "通义千问",
+  zhipu: "Zhipu GLM",
+  qwen: "Qwen (DashScope)",
   minimax: "MiniMax",
-  "openai-compatible": "自定义兼容端点",
+  "openai-compatible": "Custom OpenAI-Compatible",
 };
 
 function getSecretsPath(configPath?: string): string {

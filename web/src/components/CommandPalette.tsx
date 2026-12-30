@@ -2,9 +2,11 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { createPortal } from "react-dom";
 import { Search } from "lucide-react";
 import { shortId } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import { runProjectName } from "../lib/projectDisplay";
 import { runStatusLabel } from "../lib/runMenu";
 import { useApp } from "../lib/store";
+import { useTheme } from "../lib/theme";
 import { NAV_SHORTCUTS } from "./NavRail";
 import { Kbd, cx } from "./ui/primitives";
 
@@ -20,6 +22,8 @@ interface CommandItem {
 
 export function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { state, actions } = useApp();
+  const { locale, toggleLocale, t } = useI18n();
+  const { toggle: toggleTheme } = useTheme();
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -27,23 +31,37 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
   const items = useMemo<CommandItem[]>(() => {
     const views: CommandItem[] = NAV_SHORTCUTS.map((view) => ({
       id: `view:${view.id}`,
-      label: view.label,
+      label: t(view.labelKey),
       hint: view.shortcut,
-      group: "视图",
+      group: t("cmd.group.views"),
       run: () => actions.navigate(view.id),
     }));
     const operations: CommandItem[] = [
       {
         id: "action:new-audit",
-        label: "新建审计",
-        group: "操作",
+        label: t("cmd.action.newAudit"),
+        group: t("cmd.group.actions"),
         run: () => actions.openNewAudit(),
       },
       {
         id: "action:refresh",
-        label: "刷新运行列表",
-        group: "操作",
+        label: t("cmd.action.refreshRuns"),
+        group: t("cmd.group.actions"),
         run: () => void actions.refreshRuns(),
+      },
+      {
+        id: "action:switch-lang",
+        label: t("cmd.action.switchLang"),
+        keywords: "language english chinese i18n locale",
+        group: t("cmd.group.actions"),
+        run: () => toggleLocale(),
+      },
+      {
+        id: "action:toggle-theme",
+        label: t("cmd.action.toggleTheme"),
+        keywords: "theme dark light",
+        group: t("cmd.group.actions"),
+        run: () => toggleTheme(),
       },
     ];
     const runs: CommandItem[] = state.runs.map((run) => ({
@@ -51,11 +69,11 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       label: runProjectName(run, state.projects),
       hint: `${runStatusLabel(run)} · ${shortId(run.runId, 8)}`,
       keywords: `${run.runId} ${runStatusLabel(run)}`,
-      group: "审计运行",
+      group: t("cmd.group.runs"),
       run: () => actions.openRun(run.runId, "live"),
     }));
     return [...views, ...operations, ...runs];
-  }, [state.runs, state.projects, actions]);
+  }, [state.runs, state.projects, actions, locale, t, toggleLocale, toggleTheme]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -116,7 +134,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="命令面板"
+        aria-label={t("cmd.dialogAria")}
         className="flint-command relative z-10 w-full max-w-lg overflow-hidden rounded-xl border border-line bg-canvas shadow-pop"
       >
         <div className="flex h-11 items-center gap-2 border-b border-line px-3.5">
@@ -124,16 +142,16 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
           <input
             ref={inputRef}
             value={query}
-            aria-label="搜索命令"
+            aria-label={t("cmd.searchAria")}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索视图、运行或操作"
+            placeholder={t("cmd.placeholder")}
             className="h-full w-full bg-transparent text-[13px] text-ink outline-none placeholder:text-faint"
           />
         </div>
 
         <div className="max-h-[52vh] overflow-y-auto py-1.5">
           {filtered.length === 0 ? (
-            <p className="px-4 py-8 text-center text-[12.5px] text-faint">没有匹配的命令</p>
+            <p className="px-4 py-8 text-center text-[12.5px] text-faint">{t("cmd.empty")}</p>
           ) : (
             filtered.map((item, itemIndex) => {
               const showGroup = item.group !== previousGroup;
@@ -171,15 +189,15 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
           <span className="flex items-center gap-1.5">
             <Kbd>↑</Kbd>
             <Kbd>↓</Kbd>
-            选择
+            {t("cmd.footer.select")}
             <span className="mx-1">·</span>
             <Kbd>Enter</Kbd>
-            执行
+            {t("cmd.footer.run")}
             <span className="mx-1">·</span>
             <Kbd>Esc</Kbd>
-            关闭
+            {t("cmd.footer.close")}
           </span>
-          <span className="font-mono tabular-nums">{filtered.length} 项</span>
+          <span className="font-mono tabular-nums">{t("cmd.footer.count", { count: filtered.length })}</span>
         </div>
       </div>
     </div>,

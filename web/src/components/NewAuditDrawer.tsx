@@ -17,6 +17,7 @@ import { ROLE_LABELS, ROLE_ORDER, resolveWebRoleConfig } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { inferModelFamily } from "../lib/family";
 import { formatRelative, formatUsd, shortId } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import { projectSourceLabel, projectSourceSummary } from "../lib/projectDisplay";
 import { useApp } from "../lib/store";
 import { clampThinkingLevel, resolveThinkingSupport, THINKING_LABELS } from "../lib/thinking";
@@ -27,9 +28,9 @@ import type { ProjectBranchesResponse, ProviderProfileWithStatus, StartRunReques
 
 type ScanMode = "static" | "dynamic";
 
-const MODES: Record<ScanMode, { label: string; dynamic: boolean }> = {
-  static: { label: "静态深度审计", dynamic: false },
-  dynamic: { label: "全流程动态验证（含容器 PoC）", dynamic: true },
+const MODE_DYNAMIC: Record<ScanMode, boolean> = {
+  static: false,
+  dynamic: true,
 };
 
 interface RoleOverride {
@@ -56,6 +57,7 @@ function commitsMatch(a: string | undefined, b: string | undefined): boolean {
 }
 
 export function NewAuditDrawer() {
+  const { t } = useI18n();
   const { state, actions } = useApp();
   const open = state.newAuditOpen;
   const prefill = state.newAuditPrefill;
@@ -172,7 +174,7 @@ export function NewAuditDrawer() {
     () => [
       {
         id: "projects",
-        label: "已导入项目",
+        label: t("drawer.newAudit.importedProjects"),
         items: projects.map((project) => ({
           id: project.id,
           label: project.name,
@@ -184,7 +186,7 @@ export function NewAuditDrawer() {
         })),
       },
     ],
-    [projects, selectedProjectId],
+    [projects, selectedProjectId, t],
   );
 
   const availableBranches = useMemo(() => {
@@ -228,19 +230,21 @@ export function NewAuditDrawer() {
     if (targetVersion.kind === "branch") {
       return selectedBranchCommit
         ? `${targetVersion.value} @ ${selectedBranchCommit}`
-        : `${targetVersion.value}（远端最新）`;
+        : t("drawer.newAudit.branchRemoteLatest", { branch: targetVersion.value });
     }
     return HEX_SHA_RE.test(targetVersion.value)
       ? shortId(targetVersion.value, 8)
       : targetVersion.value;
-  }, [selectedProject, targetVersion, selectedBranchCommit]);
+  }, [selectedProject, targetVersion, selectedBranchCommit, t]);
 
   const versionGroups = useMemo<PopoverGroup[]>(() => {
     if (!selectedProject || selectedProject.sourceType !== "git") return [];
     const groups: PopoverGroup[] = [
       {
         id: "branches",
-        label: branchInfo?.remoteReachable ? "分支（远端与本地）" : "分支",
+        label: branchInfo?.remoteReachable
+          ? t("drawer.newAudit.branchesRemoteLocal")
+          : t("drawer.newAudit.branches"),
         items: availableBranches.map((name) => {
           const sha = branchCommitFor(name);
           return {
@@ -248,7 +252,11 @@ export function NewAuditDrawer() {
             label: name,
             icon: <GitBranch className="size-3.5" />,
             mono: true,
-            hint: sha ? (name === selectedProject.gitBranch ? `当前 · ${sha}` : sha) : "远端最新",
+            hint: sha
+              ? name === selectedProject.gitBranch
+                ? t("drawer.newAudit.currentSha", { sha })
+                : sha
+              : t("drawer.newAudit.remoteLatest"),
             selected: targetVersion.kind === "branch" && targetVersion.value === name,
             onSelect: () => setTargetVersion({ kind: "branch", value: name }),
           };
@@ -259,20 +267,20 @@ export function NewAuditDrawer() {
     if (commits.length > 0) {
       groups.push({
         id: "commits",
-        label: "本地快照与历史提交",
+        label: t("drawer.newAudit.commitsGroup"),
         items: commits.map((item) => {
           const refVal = item.fullCommit ?? item.commit;
           const descParts = [
             item.branch,
-            item.lastRunAt ? `曾审 ${formatRelative(item.lastRunAt)}` : null,
+            item.lastRunAt ? t("drawer.newAudit.auditedAt", { time: formatRelative(item.lastRunAt) }) : null,
           ].filter(Boolean);
           return {
             id: `commit:${refVal}`,
             label: shortId(item.commit, 8),
-            description: descParts.join(" · ") || "本地快照",
+            description: descParts.join(" · ") || t("drawer.newAudit.localSnapshot"),
             icon: <GitCommitHorizontal className="size-3.5" />,
             mono: true,
-            hint: item.cached ? "已缓存" : "历史",
+            hint: item.cached ? t("drawer.newAudit.cached") : t("drawer.newAudit.history"),
             selected:
               targetVersion.kind === "ref" &&
               commitsMatch(refVal, targetVersion.value),
@@ -282,7 +290,7 @@ export function NewAuditDrawer() {
       });
     }
     return groups;
-  }, [selectedProject, availableBranches, branchInfo, targetVersion]);
+  }, [selectedProject, availableBranches, branchInfo, targetVersion, t]);
 
   const syncSelectedBranch = async () => {
     if (!selectedProject || targetVersion.kind !== "branch" || !targetVersion.value || syncingTarget) return;
@@ -296,11 +304,15 @@ export function NewAuditDrawer() {
         result.updated && result.previousCommit && result.currentCommit
           ? `${shortId(result.previousCommit, 8)} → ${shortId(result.currentCommit, 8)}`
           : shaText ?? targetVersion.value;
-      actions.notify("ok", result.updated ? "代码已同步至最新提交" : "已是最新提交", commitDetail);
+      actions.notify(
+        "ok",
+        result.updated ? t("drawer.newAudit.syncUpdated") : t("drawer.newAudit.syncUpToDate"),
+        commitDetail,
+      );
       setBranchRefreshToken((n) => n + 1);
       void actions.refreshProjects();
     } catch (cause) {
-      actions.notify("danger", "同步失败", errorMessage(cause));
+      actions.notify("danger", t("drawer.newAudit.syncFailed"), errorMessage(cause));
     } finally {
       setSyncingTarget(false);
     }
@@ -334,7 +346,7 @@ export function NewAuditDrawer() {
 
   const submit = async () => {
     if (!selectedProject) {
-      setError("请先选择或导入目标项目");
+      setError(t("drawer.newAudit.errNoProject"));
       return;
     }
     setSubmitting(true);
@@ -388,7 +400,7 @@ export function NewAuditDrawer() {
         budgetUsd: Number.isFinite(parsedBudgetUsd) ? parsedBudgetUsd : 0,
         wallClockMinutes: Number.isFinite(parsedWallClockMinutes) ? parsedWallClockMinutes : 0,
         maxConcurrentAgents: Number.isFinite(maxConcurrentAgents) ? Math.max(1, maxConcurrentAgents) : undefined,
-        enableDynamicVerification: MODES[mode].dynamic,
+        enableDynamicVerification: MODE_DYNAMIC[mode],
       };
       if (businessContextText.trim()) body.businessContextText = businessContextText;
       if (Object.keys(roles).length > 0) body.roles = roles;
@@ -396,7 +408,7 @@ export function NewAuditDrawer() {
       const result = await api.startRun(body);
       actions.notify(
         "ok",
-        "审计已启动",
+        t("drawer.newAudit.startedToast"),
         targetSummaryText ? `${selectedProject.name} · ${targetSummaryText}` : selectedProject.name,
       );
       actions.closeNewAudit();
@@ -416,13 +428,13 @@ export function NewAuditDrawer() {
         open={open}
         busy={submitting}
         onClose={() => actions.closeNewAudit()}
-        title="新建审计"
+        title={t("action.newAudit")}
         footer={
           <div className="flex items-center justify-between gap-4">
             <p className="min-w-0 truncate font-mono text-[12px] tabular-nums text-muted">
               {selectedProject
-                ? `${selectedProject.name}${targetSummaryText ? ` · ${targetSummaryText}` : ""} · ${parsedBudgetUsd > 0 ? formatUsd(parsedBudgetUsd) : "不限预算"} · ${parsedWallClockMinutes > 0 ? `${parsedWallClockMinutes} 分钟` : "不限时"} · 并发 ${maxConcurrentAgents}`
-                : "未选择目标项目"}
+                ? `${selectedProject.name}${targetSummaryText ? ` · ${targetSummaryText}` : ""} · ${parsedBudgetUsd > 0 ? formatUsd(parsedBudgetUsd) : t("drawer.newAudit.unlimitedBudget")} · ${parsedWallClockMinutes > 0 ? t("drawer.newAudit.minutesValue", { minutes: parsedWallClockMinutes }) : t("drawer.newAudit.unlimitedTime")} · ${t("drawer.newAudit.concurrencySummary", { count: maxConcurrentAgents })}`
+                : t("drawer.newAudit.noProjectSelected")}
             </p>
             <Button
               variant="primary"
@@ -431,21 +443,21 @@ export function NewAuditDrawer() {
               disabled={!selectedProject}
               onClick={() => void submit()}
             >
-              开始审计
+              {t("drawer.newAudit.start")}
             </Button>
           </div>
         }
       >
         <div className="divide-y divide-line">
           <section className="px-5 py-4">
-            <Field label="目标项目">
+            <Field label={t("drawer.newAudit.targetProject")}>
               <div className="flex items-center gap-2">
                 {projects.length > 0 ? (
                   <PopoverMenu
-                    label="选择目标项目"
+                    label={t("drawer.newAudit.selectProjectAria")}
                     groups={projectGroups}
                     width={340}
-                    searchPlaceholder="搜索项目…"
+                    searchPlaceholder={t("drawer.newAudit.searchProjects")}
                   >
                     {({ ref, open: menuOpen, toggle }) => (
                       <button
@@ -454,12 +466,14 @@ export function NewAuditDrawer() {
                         onClick={toggle}
                         aria-expanded={menuOpen}
                         aria-haspopup="menu"
-                        aria-label="选择目标项目"
+                        aria-label={t("drawer.newAudit.selectProjectAria")}
                         className="flint-focus flex h-8 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-line-control bg-canvas px-2.5 text-[13px] text-ink transition-colors duration-150 hover:border-line-hover"
                       >
                         <span className="flex min-w-0 items-center gap-2">
                           <Folder className="size-3.5 shrink-0 text-faint" />
-                          <span className="truncate">{selectedProject?.name ?? "选择项目"}</span>
+                          <span className="truncate">
+                            {selectedProject?.name ?? t("drawer.newAudit.selectProjectPlaceholder")}
+                          </span>
                         </span>
                         <ChevronDown className="size-3.5 shrink-0 text-faint" />
                       </button>
@@ -467,11 +481,11 @@ export function NewAuditDrawer() {
                   </PopoverMenu>
                 ) : (
                   <p className="flex h-8 min-w-0 flex-1 items-center rounded-lg border border-dashed border-line-control px-3 text-[12.5px] text-faint">
-                    还没有已导入项目
+                    {t("drawer.newAudit.noProjectsYet")}
                   </p>
                 )}
                 <Button icon={<Plus className="size-3.5" />} onClick={() => setImportOpen(true)}>
-                  导入项目
+                  {t("action.importProject")}
                 </Button>
               </div>
             </Field>
@@ -479,23 +493,28 @@ export function NewAuditDrawer() {
               <p className="mt-2 truncate font-mono text-[11.5px] text-faint">
                 {projectSourceLabel(selectedProject)} · {projectSourceSummary(selectedProject)}
                 {typeof selectedProject.fileCount === "number" &&
-                !projectSourceSummary(selectedProject).includes("个文件")
-                  ? ` · ${selectedProject.fileCount} 个文件`
+                projectSourceSummary(selectedProject) !==
+                  t("projectSource.fileCount", { count: selectedProject.fileCount })
+                  ? ` · ${t("drawer.newAudit.fileCount", { count: selectedProject.fileCount })}`
                   : ""}
               </p>
             ) : null}
 
             {selectedProject?.sourceType === "git" ? (
               <div className="mt-3">
-                <Field label="审计版本">
+                <Field label={t("drawer.newAudit.targetVersion")}>
                   <div className="flex items-center gap-2">
                     <PopoverMenu
-                      label="选择审计版本"
+                      label={t("drawer.newAudit.selectVersionAria")}
                       groups={versionGroups}
                       width={340}
                       searchThreshold={5}
-                      searchPlaceholder="搜索分支或提交…"
-                      emptyLabel={branchesLoading ? "正在读取版本信息…" : "没有匹配的版本"}
+                      searchPlaceholder={t("drawer.newAudit.searchVersion")}
+                      emptyLabel={
+                        branchesLoading
+                          ? t("drawer.newAudit.loadingVersions")
+                          : t("drawer.newAudit.noMatchingVersions")
+                      }
                       footer={(close) => (
                         <form
                           className="flex items-center gap-1.5 p-1"
@@ -512,15 +531,15 @@ export function NewAuditDrawer() {
                           }}
                         >
                           <input
-                            aria-label="输入分支、Tag 或 Commit SHA"
+                            aria-label={t("drawer.newAudit.customRefAria")}
                             value={customRef}
                             onChange={(event) => setCustomRef(event.target.value)}
-                            placeholder="输入分支、Tag 或 Commit SHA…"
+                            placeholder={t("drawer.newAudit.customRefPlaceholder")}
                             className="h-7 min-w-0 flex-1 rounded-md bg-transparent px-2 font-mono text-[12px] text-ink outline-none placeholder:text-faint"
                             spellCheck={false}
                           />
                           <Button size="xs" variant="ghost" disabled={!customRef.trim()} type="submit">
-                            使用
+                            {t("drawer.common.use")}
                           </Button>
                         </form>
                       )}
@@ -532,7 +551,7 @@ export function NewAuditDrawer() {
                           onClick={toggle}
                           aria-expanded={menuOpen}
                           aria-haspopup="menu"
-                          aria-label="选择审计版本"
+                          aria-label={t("drawer.newAudit.selectVersionAria")}
                           className="flint-focus flex h-8 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-line-control bg-canvas px-2.5 text-[13px] text-ink transition-colors duration-150 hover:border-line-hover"
                         >
                           <span className="flex min-w-0 items-center gap-2">
@@ -547,18 +566,20 @@ export function NewAuditDrawer() {
                                   ? shortId(targetVersion.value, 8)
                                   : targetVersion.value
                                 : branchesLoading
-                                  ? "加载版本…"
-                                  : "默认分支"}
+                                  ? t("drawer.newAudit.loadingVersionsShort")
+                                  : t("drawer.common.defaultBranch")}
                             </span>
                           </span>
                           <span className="flex shrink-0 items-center gap-1.5">
                             {targetVersion.kind === "branch" && targetVersion.value ? (
                               <span className="font-mono text-[11px] text-faint">
-                                {selectedBranchCommit ?? "远端最新"}
+                                {selectedBranchCommit ?? t("drawer.newAudit.remoteLatest")}
                               </span>
                             ) : targetVersion.kind === "ref" && targetVersion.value ? (
                               <span className="text-[11px] text-faint">
-                                {matchedCommitSnapshot?.cached ? "本地快照" : "指定版本"}
+                                {matchedCommitSnapshot?.cached
+                                  ? t("drawer.newAudit.localSnapshot")
+                                  : t("drawer.newAudit.customRefBadge")}
                               </span>
                             ) : null}
                             <ChevronDown className="size-3.5 shrink-0 text-faint" />
@@ -571,10 +592,10 @@ export function NewAuditDrawer() {
                         icon={<RefreshCw className="size-3.5" />}
                         loading={syncingTarget}
                         disabled={submitting}
-                        title={`拉取分支 ${targetVersion.value} 的远端最新提交`}
+                        title={t("drawer.newAudit.syncBranchTitle", { branch: targetVersion.value })}
                         onClick={() => void syncSelectedBranch()}
                       >
-                        同步最新
+                        {t("drawer.newAudit.syncLatest")}
                       </Button>
                     ) : null}
                   </div>
@@ -584,47 +605,47 @@ export function NewAuditDrawer() {
           </section>
 
           <section className="px-5 py-4">
-            <Field label="验证模式">
+            <Field label={t("drawer.newAudit.verificationMode")}>
               <SegmentedControl
-                ariaLabel="验证模式"
+                ariaLabel={t("drawer.newAudit.verificationMode")}
                 value={mode}
                 onChange={setMode}
                 options={[
-                  { id: "dynamic", label: MODES.dynamic.label },
-                  { id: "static", label: MODES.static.label },
+                  { id: "dynamic", label: t("drawer.newAudit.mode.dynamic") },
+                  { id: "static", label: t("drawer.newAudit.mode.static") },
                 ]}
                 fullWidth
               />
             </Field>
 
             <div className="mt-4 grid grid-cols-3 gap-3">
-              <Field label="预算上限 USD">
+              <Field label={t("drawer.newAudit.budgetCap")}>
                 <Input
-                  aria-label="预算上限 USD"
+                  aria-label={t("drawer.newAudit.budgetCap")}
                   type="number"
                   min={0}
                   step={1}
                   value={budgetText}
-                  placeholder="不限"
+                  placeholder={t("drawer.newAudit.unlimited")}
                   onChange={(event) => setBudgetText(event.target.value)}
                   className="font-mono tabular-nums"
                 />
               </Field>
-              <Field label="时长上限 分钟">
+              <Field label={t("drawer.newAudit.timeCap")}>
                 <Input
-                  aria-label="时长上限 分钟"
+                  aria-label={t("drawer.newAudit.timeCap")}
                   type="number"
                   min={0}
                   step={10}
                   value={wallClockText}
-                  placeholder="不限"
+                  placeholder={t("drawer.newAudit.unlimited")}
                   onChange={(event) => setWallClockText(event.target.value)}
                   className="font-mono tabular-nums"
                 />
               </Field>
-              <Field label="并发节点">
+              <Field label={t("drawer.newAudit.concurrency")}>
                 <Input
-                  aria-label="并发节点"
+                  aria-label={t("drawer.newAudit.concurrency")}
                   type="number"
                   min={1}
                   step={1}
@@ -644,11 +665,11 @@ export function NewAuditDrawer() {
               className="flint-focus flex w-full items-center gap-1.5 py-1 text-[13px] font-medium text-ink transition-colors duration-150 hover:text-muted"
             >
               {showContext ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
-              业务边界说明
+              {t("drawer.newAudit.businessContext")}
             </button>
             {showContext ? (
               <Textarea
-                aria-label="业务边界说明"
+                aria-label={t("drawer.newAudit.businessContext")}
                 rows={5}
                 value={businessContextText}
                 onChange={(event) => setBusinessContextText(event.target.value)}
@@ -665,7 +686,7 @@ export function NewAuditDrawer() {
               className="flint-focus flex w-full items-center gap-1.5 py-1 text-[13px] font-medium text-ink transition-colors duration-150 hover:text-muted"
             >
               {showRoles ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
-              指定角色模型覆盖
+              {t("drawer.newAudit.roleOverrides")}
             </button>
             {showRoles ? (
               <div className="mt-3 space-y-3">
@@ -689,9 +710,9 @@ export function NewAuditDrawer() {
                   const toProviderItem = (item: ProviderProfileWithStatus) => ({
                     id: item.id,
                     label: item.name,
-                    description: `${item.id} · ${item.models.length} 个模型`,
+                    description: `${item.id} · ${t("drawer.newAudit.modelCount", { count: item.models.length })}`,
                     dot: (item.hasApiKey ? "ok" : "warn") as "ok" | "warn",
-                    hint: item.hasApiKey ? undefined : "无密钥",
+                    hint: item.hasApiKey ? undefined : t("drawer.newAudit.noKeyShort"),
                     selected: override.provider === item.id,
                     onSelect: () => {
                       const nextModelId = item.models.includes(override.model)
@@ -717,7 +738,7 @@ export function NewAuditDrawer() {
                       items: [
                         {
                           id: "inherit",
-                          label: "沿用全局",
+                          label: t("drawer.newAudit.inheritGlobal"),
                           description: baseModel ? `${baseModel.provider} · ${baseModel.model}` : undefined,
                           selected: !override.provider,
                           onSelect: () => setOverride(role, { provider: "", model: "" }),
@@ -725,10 +746,22 @@ export function NewAuditDrawer() {
                       ],
                     },
                     ...(enabledProfiles.length > 0
-                      ? [{ id: "enabled", label: "已启用", items: enabledProfiles.map(toProviderItem) }]
+                      ? [
+                          {
+                            id: "enabled",
+                            label: t("drawer.newAudit.enabledProviders"),
+                            items: enabledProfiles.map(toProviderItem),
+                          },
+                        ]
                       : []),
                     ...(otherProfiles.length > 0
-                      ? [{ id: "others", label: "其他服务商", items: otherProfiles.map(toProviderItem) }]
+                      ? [
+                          {
+                            id: "others",
+                            label: t("drawer.newAudit.otherProviders"),
+                            items: otherProfiles.map(toProviderItem),
+                          },
+                        ]
                       : []),
                   ];
                   const modelGroups: PopoverGroup[] = [
@@ -737,7 +770,7 @@ export function NewAuditDrawer() {
                       items: [
                         {
                           id: "inherit",
-                          label: "沿用默认",
+                          label: t("drawer.newAudit.inheritDefault"),
                           description: baseModel?.model,
                           selected: !override.model,
                           onSelect: () => setOverride(role, { model: "" }),
@@ -748,7 +781,7 @@ export function NewAuditDrawer() {
                       ? [
                           {
                             id: "models",
-                            label: `${effectiveProfile.name} 模型`,
+                            label: t("drawer.newAudit.providerModels", { provider: effectiveProfile.name }),
                             items: effectiveProfile.models.map((item) => ({
                               id: item,
                               label: item,
@@ -777,16 +810,20 @@ export function NewAuditDrawer() {
                       : []),
                   ];
                   const customModelValue = customModels[role] ?? "";
+                  const roleName = ROLE_LABELS[role];
+                  const providerAria = t("drawer.newAudit.roleProviderAria", { role: roleName });
+                  const modelAria = t("drawer.newAudit.roleModelAria", { role: roleName });
+                  const thinkingAria = t("drawer.common.thinkingAria", { target: roleName });
                   return (
                     <div
                       key={role}
                       className="grid grid-cols-[96px_minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2"
                     >
-                      <p className="pb-2 text-[12.5px] text-ink">{ROLE_LABELS[role]}</p>
+                      <p className="pb-2 text-[12.5px] text-ink">{roleName}</p>
                       <PopoverMenu
-                        label={`${ROLE_LABELS[role]} 服务商`}
+                        label={providerAria}
                         width={280}
-                        searchPlaceholder="搜索服务商…"
+                        searchPlaceholder={t("drawer.newAudit.searchProviders")}
                         groups={providerGroups}
                       >
                         {({ ref, open: menuOpen, toggle }) => (
@@ -796,7 +833,7 @@ export function NewAuditDrawer() {
                             onClick={toggle}
                             aria-expanded={menuOpen}
                             aria-haspopup="menu"
-                            aria-label={`${ROLE_LABELS[role]} 服务商`}
+                            aria-label={providerAria}
                             className="flint-focus flex h-8 w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-line-control bg-canvas px-2.5 text-[13px] text-ink transition-colors duration-150 hover:border-line-hover"
                           >
                             <span
@@ -805,18 +842,18 @@ export function NewAuditDrawer() {
                                 !override.provider && "text-muted",
                               )}
                             >
-                              {selectedProfile?.name ?? (override.provider || "沿用全局")}
+                              {selectedProfile?.name ?? (override.provider || t("drawer.newAudit.inheritGlobal"))}
                             </span>
                             <ChevronDown className="size-3.5 shrink-0 text-faint" />
                           </button>
                         )}
                       </PopoverMenu>
                       <PopoverMenu
-                        label={`${ROLE_LABELS[role]} 模型`}
+                        label={modelAria}
                         width={300}
                         searchThreshold={6}
-                        searchPlaceholder="搜索模型…"
-                        emptyLabel="该服务商尚未添加模型"
+                        searchPlaceholder={t("drawer.newAudit.searchModels")}
+                        emptyLabel={t("drawer.newAudit.noModelsInProvider")}
                         groups={modelGroups}
                         footer={(close) => (
                           <form
@@ -831,12 +868,12 @@ export function NewAuditDrawer() {
                             }}
                           >
                             <input
-                              aria-label={`${ROLE_LABELS[role]} 自定义模型 ID`}
+                              aria-label={t("drawer.newAudit.customModelAria", { role: roleName })}
                               value={customModelValue}
                               onChange={(event) =>
                                 setCustomModels((current) => ({ ...current, [role]: event.target.value }))
                               }
-                              placeholder="输入自定义模型 ID"
+                              placeholder={t("drawer.newAudit.customModelPlaceholder")}
                               className="h-7 min-w-0 flex-1 rounded-md bg-transparent px-2 font-mono text-[12px] text-ink outline-none placeholder:text-faint"
                             />
                             <Button
@@ -846,7 +883,7 @@ export function NewAuditDrawer() {
                               disabled={!customModelValue.trim()}
                               type="submit"
                             >
-                              使用
+                              {t("drawer.common.use")}
                             </Button>
                           </form>
                         )}
@@ -858,7 +895,7 @@ export function NewAuditDrawer() {
                             onClick={toggle}
                             aria-expanded={menuOpen}
                             aria-haspopup="menu"
-                            aria-label={`${ROLE_LABELS[role]} 模型`}
+                            aria-label={modelAria}
                             className="flint-focus flex h-8 w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-line-control bg-canvas px-2.5 text-[13px] text-ink transition-colors duration-150 hover:border-line-hover"
                           >
                             <span
@@ -867,7 +904,7 @@ export function NewAuditDrawer() {
                                 !override.model && "text-muted",
                               )}
                             >
-                              {override.model || baseModel?.model || "沿用默认"}
+                              {override.model || baseModel?.model || t("drawer.newAudit.inheritDefault")}
                             </span>
                             <ChevronDown className="size-3.5 shrink-0 text-faint" />
                           </button>
@@ -877,15 +914,15 @@ export function NewAuditDrawer() {
                         <button
                           type="button"
                           disabled
-                          aria-label={`${ROLE_LABELS[role]} 思考强度`}
-                          title="当前模型不支持推理思考强度调节"
+                          aria-label={thinkingAria}
+                          title={t("drawer.common.thinkingUnsupportedTitle")}
                           className="inline-flex h-8 shrink-0 cursor-not-allowed items-center gap-1.5 rounded-lg border border-line bg-subtle px-2.5 text-[12.5px] text-faint"
                         >
-                          <span>思考 · 不支持</span>
+                          <span>{t("drawer.common.thinkingUnsupportedChip")}</span>
                         </button>
                       ) : (
                         <PopoverMenu
-                          label={`${ROLE_LABELS[role]} 思考强度`}
+                          label={thinkingAria}
                           align="end"
                           width={180}
                           groups={[
@@ -894,7 +931,7 @@ export function NewAuditDrawer() {
                               items: [
                                 {
                                   id: "inherit",
-                                  label: "沿用全局",
+                                  label: t("drawer.newAudit.inheritGlobal"),
                                   selected: !override.thinkingLevel,
                                   onSelect: () => setOverride(role, { thinkingLevel: undefined }),
                                 },
@@ -915,11 +952,15 @@ export function NewAuditDrawer() {
                               onClick={toggle}
                               aria-expanded={menuOpen}
                               aria-haspopup="menu"
-                              aria-label={`${ROLE_LABELS[role]} 思考强度`}
+                              aria-label={thinkingAria}
                               className="flint-focus inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line-control bg-canvas px-2.5 text-[13px] text-ink transition-colors duration-150 hover:border-line-hover"
                             >
                               <span>
-                                思考 · {effectiveOverrideThinking ? THINKING_LABELS[effectiveOverrideThinking] : "默认"}
+                                {t("drawer.common.thinkingChip", {
+                                  level: effectiveOverrideThinking
+                                    ? THINKING_LABELS[effectiveOverrideThinking]
+                                    : t("drawer.common.default"),
+                                })}
                               </span>
                               <ChevronDown className="size-3.5 shrink-0 text-faint" />
                             </button>

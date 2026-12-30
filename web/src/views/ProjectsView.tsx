@@ -33,6 +33,7 @@ import { api } from "../lib/api";
 import { isRunLive } from "../lib/derive";
 import { errorMessage, isAbortError, scrubHostPaths } from "../lib/errors";
 import { formatDuration, formatRelative, formatRunCost, shortId } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import { projectHasRun, projectSourceLabel, projectSourceSummary } from "../lib/projectDisplay";
 import { runStatusLabel, runStatusTone } from "../lib/runMenu";
 import { useApp } from "../lib/store";
@@ -56,6 +57,7 @@ function defaultsOf(project: ProjectRecord): DefaultsDraft {
 
 export function ProjectsView() {
   const { state, actions } = useApp();
+  const { t, locale } = useI18n();
   const { projects, loading, error, reload, setProjects } = useProjects();
   const [query, setQuery] = useState("");
   const selectedId = state.activeProjectId;
@@ -84,7 +86,7 @@ export function ProjectsView() {
         projectSourceSummary(project).toLowerCase().includes(needle) ||
         (project.repoUrl ?? "").toLowerCase().includes(needle),
     );
-  }, [projects, query]);
+  }, [projects, query, locale]);
 
   const selected = useMemo(
     () => projects.find((project) => project.id === selectedId) ?? projects[0] ?? null,
@@ -191,7 +193,7 @@ export function ProjectsView() {
       if (result.switched && result.branch) {
         actions.notify(
           "ok",
-          `已切换至分支 ${result.branch}`,
+          t("projects.notify.branchSwitched", { branch: result.branch }),
           shaText ? `${selected.name} · ${shaText}` : selected.name,
         );
       } else {
@@ -199,13 +201,21 @@ export function ProjectsView() {
           result.updated && result.previousCommit && result.currentCommit
             ? `${shortId(result.previousCommit, 8)} → ${shortId(result.currentCommit, 8)}`
             : shaText ?? selected.name;
-        actions.notify("ok", result.updated ? "代码已同步至最新提交" : "已是最新提交", commitDetail);
+        actions.notify(
+          "ok",
+          result.updated ? t("projects.notify.syncedLatest") : t("projects.notify.alreadyLatest"),
+          commitDetail,
+        );
       }
       setBranchRefreshToken((n) => n + 1);
       void actions.refreshProjects();
       reload();
     } catch (cause) {
-      actions.notify("danger", isSwitch ? "切换分支失败" : "同步失败", errorMessage(cause));
+      actions.notify(
+        "danger",
+        isSwitch ? t("projects.notify.branchSwitchFailed") : t("projects.notify.syncFailed"),
+        errorMessage(cause),
+      );
     } finally {
       setSyncingId((current) => (current === selected.id ? null : current));
       setSwitchingBranch(null);
@@ -225,7 +235,7 @@ export function ProjectsView() {
     const budget = Number(defaults.budget);
     const minutes = Number(defaults.minutes);
     if (![budget, minutes].every((value) => Number.isFinite(value) && value >= 0)) {
-      actions.notify("danger", "预算和时长必须为非负数或留空");
+      actions.notify("danger", t("projects.notify.invalidBudgetOrTime"));
       return;
     }
     setSaving(true);
@@ -237,10 +247,10 @@ export function ProjectsView() {
         defaultEnableDynamicVerification: defaults.dynamic !== storedDefaults.dynamic ? defaults.dynamic : undefined,
       });
       setProjects((current) => current.map((project) => project.id === updated.id ? updated : project));
-      actions.notify("ok", "项目配置已保存", selected.name);
+      actions.notify("ok", t("projects.notify.configSaved"), selected.name);
       void actions.refreshProjects();
     } catch (cause) {
-      actions.notify("danger", "保存失败", errorMessage(cause));
+      actions.notify("danger", t("projects.notify.saveFailed"), errorMessage(cause));
     } finally {
       setSaving(false);
     }
@@ -251,13 +261,13 @@ export function ProjectsView() {
     setRemoving(true);
     try {
       await api.deleteProject(selected.id);
-      actions.notify("ok", "项目已移除", selected.name);
+      actions.notify("ok", t("projects.notify.removed"), selected.name);
       actions.selectProject(null, { replace: true });
       setConfirmRemove(false);
       void actions.refreshProjects();
       reload();
     } catch (cause) {
-      actions.notify("danger", "移除失败", errorMessage(cause));
+      actions.notify("danger", t("projects.notify.removeFailed"), errorMessage(cause));
     } finally {
       setRemoving(false);
     }
@@ -265,7 +275,7 @@ export function ProjectsView() {
 
   return (
     <>
-      <PageHeader title="项目" />
+      <PageHeader title={t("nav.projects")} />
 
       <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[340px_minmax(0,1fr)]">
         <aside className="flex min-h-0 flex-col border-line lg:border-r">
@@ -273,15 +283,15 @@ export function ProjectsView() {
             <div className="relative min-w-0 flex-1">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint" />
               <Input
-                aria-label="搜索项目"
+                aria-label={t("projects.searchPlaceholder")}
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索项目"
+                placeholder={t("projects.searchPlaceholder")}
                 className="h-8 pl-8"
               />
             </div>
             <Button size="sm" icon={<Plus className="size-3.5" />} onClick={() => setImportOpen(true)}>
-              导入项目
+              {t("action.importProject")}
             </Button>
           </div>
 
@@ -296,7 +306,7 @@ export function ProjectsView() {
               </div>
             ) : filtered.length === 0 ? (
               <p className="px-4 py-8 text-center text-[12.5px] text-faint">
-                {query.trim() ? "没有匹配的项目" : "还没有项目"}
+                {query.trim() ? t("projects.noMatch") : t("projects.empty")}
               </p>
             ) : (
               <ul>
@@ -310,7 +320,7 @@ export function ProjectsView() {
                   const displayStatus = displayRun ? runStatusTone(displayRun) : null;
                   const displayLabel =
                     liveRuns.length > 1
-                      ? `${liveRuns.length} 运行中`
+                      ? t("projects.liveRunsCount", { count: liveRuns.length })
                       : displayRun
                         ? runStatusLabel(displayRun)
                         : null;
@@ -332,7 +342,7 @@ export function ProjectsView() {
                           </span>
                           {confirmedCount > 0 ? (
                             <Pill tone="ok" mono className="shrink-0">
-                              {confirmedCount} 已确认
+                              {t("projects.confirmedCount", { count: confirmedCount })}
                             </Pill>
                           ) : null}
                         </div>
@@ -344,7 +354,10 @@ export function ProjectsView() {
                             <span
                               title={
                                 (project.cachedBranches?.length ?? 0) > 1
-                                  ? `当前分支 ${project.gitBranch} · 已缓存：${project.cachedBranches?.join(", ")}`
+                                  ? t("projects.branchTooltip", {
+                                      branch: project.gitBranch,
+                                      cached: project.cachedBranches?.join(", ") ?? "",
+                                    })
                                   : project.gitBranch
                               }
                               className="inline-flex max-w-[55%] shrink-0 items-center gap-1 rounded-md bg-hover px-1.5 py-0.5 font-mono text-[11px] text-muted"
@@ -368,7 +381,9 @@ export function ProjectsView() {
                           </span>
                         ) : (
                           <span className="text-[11.5px] text-faint">
-                            {project.lastRunAt ? `最近运行 ${formatRelative(project.lastRunAt)}` : "尚未运行"}
+                            {project.lastRunAt
+                              ? t("projects.lastRun", { time: formatRelative(project.lastRunAt) })
+                              : t("projects.neverRun")}
                           </span>
                         )}
                       </button>
@@ -394,25 +409,27 @@ export function ProjectsView() {
                         {projectSourceSummary(selected)}
                       </span>
                       {selected.repoUrl ? (
-                        <CopyButton value={selected.repoUrl} label="复制仓库地址" size="sm" />
+                        <CopyButton value={selected.repoUrl} label={t("projects.copyRepoUrl")} size="sm" />
                       ) : null}
                     </div>
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <Pill>{projectSourceLabel(selected)}</Pill>
                       {typeof selected.fileCount === "number" ? (
-                        <Pill mono>{selected.fileCount} 个文件</Pill>
+                        <Pill mono>{t("projects.fileCount", { count: selected.fileCount })}</Pill>
                       ) : null}
                       {selected.sourceType === "git" && selected.gitBranch ? (
                         <PopoverMenu
-                          label="切换分支"
+                          label={t("projects.switchBranch")}
                           width={280}
                           searchThreshold={5}
-                          searchPlaceholder="搜索分支…"
-                          emptyLabel="没有匹配的分支"
+                          searchPlaceholder={t("projects.searchBranchPlaceholder")}
+                          emptyLabel={t("projects.noMatchingBranch")}
                           groups={[
                             {
                               id: "branches",
-                              label: branchInfo?.remoteReachable ? "远端与本地分支" : "已知分支",
+                              label: branchInfo?.remoteReachable
+                                ? t("projects.remoteAndLocalBranches")
+                                : t("projects.knownBranches"),
                               items: availableBranches.map((name) => {
                                 const sha =
                                   branchInfo?.branchCommits?.[name] ??
@@ -423,10 +440,10 @@ export function ProjectsView() {
                                   mono: true,
                                   hint: sha
                                     ? name === selected.gitBranch
-                                      ? `当前 · ${shortId(sha, 8)}`
+                                      ? t("projects.currentBranchSha", { sha: shortId(sha, 8) })
                                       : shortId(sha, 8)
                                     : cachedBranchSet.has(name)
-                                      ? "已缓存"
+                                      ? t("projects.cachedBranch")
                                       : undefined,
                                   selected: name === selected.gitBranch,
                                   disabled: syncingId === selected.id,
@@ -450,15 +467,15 @@ export function ProjectsView() {
                               }}
                             >
                               <input
-                                aria-label="输入分支名"
+                                aria-label={t("projects.inputBranchAria")}
                                 value={customBranch}
                                 onChange={(event) => setCustomBranch(event.target.value)}
-                                placeholder="输入其他分支名…"
+                                placeholder={t("projects.inputBranchPlaceholder")}
                                 className="h-7 min-w-0 flex-1 rounded-md bg-transparent px-2 font-mono text-[12px] text-ink outline-none placeholder:text-faint"
                                 spellCheck={false}
                               />
                               <Button size="xs" variant="ghost" disabled={!customBranch.trim()} type="submit">
-                                切换
+                                {t("projects.switchAction")}
                               </Button>
                             </form>
                           )}
@@ -468,12 +485,14 @@ export function ProjectsView() {
                               triggerRef={ref}
                               open={open}
                               onToggle={toggle}
-                              label="切换分支"
+                              label={t("projects.switchBranch")}
                               icon={<GitBranch className="size-3 shrink-0" />}
                               mono
                               className="h-6 rounded-md bg-hover px-2 text-[11.5px] text-ink"
                             >
-                              {switchingBranch ? `切换中 ${switchingBranch}…` : selected.gitBranch}
+                              {switchingBranch
+                                ? t("projects.switchingBranch", { branch: switchingBranch })
+                                : selected.gitBranch}
                             </PopoverPill>
                           )}
                         </PopoverMenu>
@@ -484,7 +503,9 @@ export function ProjectsView() {
                         </Pill>
                       ) : null}
                       {selected.gitCommit ? <Pill mono>{shortId(selected.gitCommit, 8)}</Pill> : null}
-                      {selected.runsCount ? <Pill mono>{selected.runsCount} 次审计</Pill> : null}
+                      {selected.runsCount ? (
+                        <Pill mono>{t("projects.runsCount", { count: selected.runsCount })}</Pill>
+                      ) : null}
                     </div>
                   </div>
 
@@ -503,31 +524,37 @@ export function ProjectsView() {
                         })
                       }
                     >
-                      开始审计
+                      {t("projects.startAudit")}
                     </Button>
                     <Button
                       icon={<MessageSquare className="size-3.5" />}
                       onClick={() => actions.openChat({ projectId: selected.id })}
                     >
-                      进入对话
+                      {t("projects.openChat")}
                     </Button>
                     {selected.sourceType === "git" ? (
                       <Button
                         icon={<RefreshCw className="size-3.5" />}
                         loading={syncingId === selected.id && !switchingBranch}
                         disabled={activeBranchLive || Boolean(switchingBranch)}
-                        title={activeBranchLive ? "当前分支正在审计运行中，结束后可同步代码" : "拉取当前分支最新提交"}
+                        title={
+                          activeBranchLive
+                            ? t("projects.syncDisabledHint")
+                            : t("projects.syncHint")
+                        }
                         onClick={() => void syncSelected()}
                       >
-                        同步代码
+                        {t("projects.syncCode")}
                       </Button>
                     ) : null}
                     {confirmRemove ? (
                       <>
                         <Button variant="danger" loading={removing} onClick={() => void remove()}>
-                          确认移除
+                          {t("projects.confirmRemove")}
                         </Button>
-                        <Button variant="ghost" disabled={removing} onClick={() => setConfirmRemove(false)}>取消</Button>
+                        <Button variant="ghost" disabled={removing} onClick={() => setConfirmRemove(false)}>
+                          {t("action.cancel")}
+                        </Button>
                       </>
                     ) : (
                       <Button
@@ -535,7 +562,7 @@ export function ProjectsView() {
                         icon={<Trash2 className="size-3.5" />}
                         onClick={() => setConfirmRemove(true)}
                       >
-                        移除
+                        {t("projects.remove")}
                       </Button>
                     )}
                   </div>
@@ -544,22 +571,30 @@ export function ProjectsView() {
 
               <section className="border-b border-line">
                 <div className="flex flex-wrap items-center justify-between gap-3 px-6 pt-5 pb-3">
-                  <h3 className="text-[13.5px] font-medium text-ink">最近审计记录</h3>
+                  <h3 className="text-[13.5px] font-medium text-ink">
+                    {t("projects.recentAudits")}
+                  </h3>
                   <div className="flex min-w-0 items-center gap-2">
                     {branches.length > 1 ? (
                       <PopoverMenu
-                        label="按分支筛选记录"
-                        searchPlaceholder="搜索分支"
+                        label={t("projects.filterByBranch")}
+                        searchPlaceholder={t("projects.searchBranch")}
                         groups={[{ id: "branches", items: ["", ...branches].map((name) => ({
                           id: name || "*",
-                          label: name || "全部分支",
+                          label: name || t("projects.allBranches"),
                           selected: branch === name,
                           onSelect: () => setHistoryBranch(name),
                         })) }]}
                       >
                         {({ ref, open, toggle }) => (
-                          <PopoverPill triggerRef={ref} open={open} onToggle={toggle} label="按分支筛选记录" icon={<GitBranch className="size-3.5" />}>
-                            {branch || "全部分支"}
+                          <PopoverPill
+                            triggerRef={ref}
+                            open={open}
+                            onToggle={toggle}
+                            label={t("projects.filterByBranch")}
+                            icon={<GitBranch className="size-3.5" />}
+                          >
+                            {branch || t("projects.allBranches")}
                           </PopoverPill>
                         )}
                       </PopoverMenu>
@@ -569,7 +604,7 @@ export function ProjectsView() {
                 </div>
 
                 {projectRuns.length === 0 ? (
-                  <p className="px-6 pb-5 text-[12.5px] text-faint">该项目还没有审计运行。</p>
+                  <p className="px-6 pb-5 text-[12.5px] text-faint">{t("projects.noRunsYet")}</p>
                 ) : (
                   <ul>
                     {visibleRuns.map((run) => (
@@ -584,7 +619,7 @@ export function ProjectsView() {
                             event.preventDefault();
                             actions.openRun(run.runId, "live");
                           }}
-                          aria-label={`打开运行 ${shortId(run.runId, 12)}`}
+                          aria-label={t("projects.openRunAria", { id: shortId(run.runId, 12) })}
                           className="flint-focus-inset cursor-pointer border-t border-line px-6 py-3 transition-colors duration-150 hover:bg-hover"
                         >
                           <div className="flex flex-wrap items-center gap-3">
@@ -598,8 +633,16 @@ export function ProjectsView() {
                               </Pill>
                             ) : null}
                             {run.repoGitHead ? <Pill mono>{shortId(run.repoGitHead, 8)}</Pill> : null}
-                            {run.confirmedCount > 0 ? <Pill tone="ok">{run.confirmedCount} 已确认</Pill> : null}
-                            {run.envBlockedCount > 0 ? <Pill tone="warn">{run.envBlockedCount} 环境受限</Pill> : null}
+                            {run.confirmedCount > 0 ? (
+                              <Pill tone="ok">
+                                {t("projects.confirmedCount", { count: run.confirmedCount })}
+                              </Pill>
+                            ) : null}
+                            {run.envBlockedCount > 0 ? (
+                              <Pill tone="warn">
+                                {t("projects.envBlockedCount", { count: run.envBlockedCount })}
+                              </Pill>
+                            ) : null}
                             <span className="font-mono text-[11.5px] tabular-nums text-muted">
                               {formatDuration(run.elapsedSec)} · {formatRunCost(run.totalCostUsd, run.hasUnpricedUsage).text}
                             </span>
@@ -612,7 +655,7 @@ export function ProjectsView() {
                                 actions.openRun(run.runId, "findings");
                               }}
                             >
-                              漏洞
+                              {t("nav.findings")}
                             </Button>
                             <Button
                               size="xs"
@@ -623,7 +666,7 @@ export function ProjectsView() {
                                 actions.setLiveTab("report");
                               }}
                             >
-                              报告
+                              {t("projects.reportAction")}
                             </Button>
                           </div>
                           {run.status === "failed" && run.error ? (
@@ -643,7 +686,9 @@ export function ProjectsView() {
 
               <section className="px-6 py-5">
                 <div className="flex min-h-7 items-center justify-between gap-3">
-                  <h3 className="text-[13.5px] font-medium text-ink">项目业务边界与默认配置</h3>
+                  <h3 className="text-[13.5px] font-medium text-ink">
+                    {t("projects.configHeading")}
+                  </h3>
                   <Button
                     size="sm"
                     icon={<Check className="size-3.5" />}
@@ -651,21 +696,21 @@ export function ProjectsView() {
                     loading={saving}
                     onClick={() => void saveSettings()}
                   >
-                    保存配置
+                    {t("projects.saveConfig")}
                   </Button>
                 </div>
 
                 <div className="mt-4">
                   <label htmlFor="project-boundary" className="text-[13px] text-ink">
-                    业务边界说明
+                    {t("projects.businessContextLabel")}
                   </label>
                   <Textarea
                     id="project-boundary"
-                    aria-label="业务边界说明"
+                    aria-label={t("projects.businessContextLabel")}
                     rows={8}
                     value={boundary}
                     onChange={(event) => setBoundary(event.target.value)}
-                    placeholder="用 Markdown 描述该项目的业务边界、可信输入面与不应触碰的路径…"
+                    placeholder={t("projects.businessContextPlaceholder")}
                     className="mt-2 font-mono text-[12.5px]"
                   />
                 </div>
@@ -678,14 +723,14 @@ export function ProjectsView() {
                     className="flint-focus flex w-full items-center gap-1.5 py-1 text-left text-[13px] font-medium text-ink transition-colors duration-150 hover:text-muted"
                   >
                     {defaultsOpen ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
-                    默认扫描参数
+                    {t("projects.defaultScanParams")}
                   </button>
 
                   {defaultsOpen ? (
                     <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-3">
-                      <Field label="预算上限 USD">
+                      <Field label={t("projects.budgetLimitUsd")}>
                         <Input
-                          aria-label="预算上限 USD"
+                          aria-label={t("projects.budgetLimitUsd")}
                           type="number"
                           min={0}
                           step={1}
@@ -693,13 +738,13 @@ export function ProjectsView() {
                           onChange={(event) => {
                             setDefaults((current) => ({ ...current, budget: event.target.value }));
                           }}
-                          placeholder="不限 / 沿用全局"
+                          placeholder={t("projects.unlimitedOrGlobal")}
                           className="font-mono tabular-nums"
                         />
                       </Field>
-                      <Field label="时长上限 分钟">
+                      <Field label={t("projects.wallClockLimitMin")}>
                         <Input
-                          aria-label="时长上限 分钟"
+                          aria-label={t("projects.wallClockLimitMin")}
                           type="number"
                           min={0}
                           step={10}
@@ -707,19 +752,21 @@ export function ProjectsView() {
                           onChange={(event) => {
                             setDefaults((current) => ({ ...current, minutes: event.target.value }));
                           }}
-                          placeholder="不限 / 沿用全局"
+                          placeholder={t("projects.unlimitedOrGlobal")}
                           className="font-mono tabular-nums"
                         />
                       </Field>
                       <div className="flex flex-col gap-1.5">
-                        <span className="text-[12.5px] font-medium text-muted">动态验证</span>
+                        <span className="text-[12.5px] font-medium text-muted">
+                          {t("projects.dynamicVerification")}
+                        </span>
                         <div className="flex h-8 items-center">
                           <SwitchControl
                             checked={defaults.dynamic}
                             onChange={() => {
                               setDefaults((current) => ({ ...current, dynamic: !current.dynamic }));
                             }}
-                            label="动态验证"
+                            label={t("projects.dynamicVerification")}
                           />
                         </div>
                       </div>
@@ -729,7 +776,7 @@ export function ProjectsView() {
               </section>
             </>
           ) : !loading && !error ? (
-            <EmptyState title="还没有项目" description="可从左侧导入 Git 仓库、压缩包或文件夹。" />
+            <EmptyState title={t("projects.empty")} description={t("projects.emptyDesc")} />
           ) : null}
         </section>
       </div>

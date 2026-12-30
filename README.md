@@ -52,7 +52,7 @@ Strike flint against steel and only real sparks survive. Static leads are easy t
 ## Flint in Action
 
 <div align="center">
-  <img src="docs/assets/flint-workbench-demo.gif" alt="Flint Workbench Demo — Overview, Multi-Agent Topology, Three-Zone Blackboard, Findings Dossier, and Heterogeneous Role Routing" width="96%" />
+  <img src="docs/assets/flint-workbench-demo-en.gif" alt="Flint Workbench Demo — Overview, Multi-Agent Topology, Three-Zone Blackboard, Findings Dossier, and Heterogeneous Role Routing" width="96%" />
 </div>
 
 <br />
@@ -62,18 +62,18 @@ Strike flint against steel and only real sparks survive. Static leads are easy t
     <td width="50%" align="center">
       <strong>Security Posture &amp; Coverage Overview</strong><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-overview-dark.png" />
-        <source media="(prefers-color-scheme: light)" srcset="docs/assets/ui-overview-light.png" />
-        <img src="docs/assets/ui-overview-light.png" alt="Flint Overview Dashboard" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-overview-dark-en.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/ui-overview-light-en.png" />
+        <img src="docs/assets/ui-overview-light-en.png" alt="Flint Overview Dashboard" width="100%" />
       </picture><br />
       <sub>Real-service vs. local proof breakdown, severity distribution, lossless token &amp; cache telemetry</sub>
     </td>
     <td width="50%" align="center">
       <strong>Reactive Multi-Agent Execution Topology</strong><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-live-map-dark.png" />
-        <source media="(prefers-color-scheme: light)" srcset="docs/assets/ui-live-map-light.png" />
-        <img src="docs/assets/ui-live-map-light.png" alt="Flint Live Multi-Agent Execution Map" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-live-map-dark-en.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/ui-live-map-light-en.png" />
+        <img src="docs/assets/ui-live-map-light-en.png" alt="Flint Live Multi-Agent Execution Map" width="100%" />
       </picture><br />
       <sub>Lead → Investigators → Adversary → Verifier live graph with mid-run steer, queue, and interrupt</sub>
     </td>
@@ -82,15 +82,15 @@ Strike flint against steel and only real sparks survive. Static leads are easy t
     <td width="50%" align="center">
       <strong>Findings Dossier &amp; Clean-Room Replay Proof</strong><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-findings-dark.png" />
-        <source media="(prefers-color-scheme: light)" srcset="docs/assets/ui-findings-light.png" />
-        <img src="docs/assets/ui-findings-light.png" alt="Flint Findings Dossier with Shadowed-Bug Proof and SHA-256 Replay Log" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-findings-dark-en.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/ui-findings-light-en.png" />
+        <img src="docs/assets/ui-findings-light-en.png" alt="Flint Findings Dossier with Shadowed-Bug Proof and SHA-256 Replay Log" width="100%" />
       </picture><br />
       <sub>Observed impact, negative control, PoC &amp; patch SHA-256, independent Adversary diff review</sub>
     </td>
     <td width="50%" align="center">
       <strong>Three-Zone Blackboard Explorer</strong><br /><br />
-      <img src="docs/assets/ui-live-board-dark.png" alt="Flint Live Three-Zone Blackboard" width="100%" /><br />
+      <img src="docs/assets/ui-live-board-dark-en.png" alt="Flint Live Three-Zone Blackboard" width="100%" /><br />
       <sub>Inspect immutable <code>claims/</code>, append-only <code>facts/</code>, private <code>notes/</code>, and <code>verified/</code> artifacts</sub>
     </td>
   </tr>
@@ -100,7 +100,7 @@ Strike flint against steel and only real sparks survive. Static leads are easy t
 <summary><strong>Preview: 5-Role Heterogeneous Model Routing Panel</strong></summary>
 <br />
 <div align="center">
-  <img src="docs/assets/ui-roles-dark.png" alt="Flint Heterogeneous Multi-Role Routing" width="92%" />
+  <img src="docs/assets/ui-roles-dark-en.png" alt="Flint Heterogeneous Multi-Role Routing" width="92%" />
 </div>
 </details>
 
@@ -281,7 +281,7 @@ See [SECURITY.md](SECURITY.md) for full details and private vulnerability report
   - 5-role reactive multi-agent scheduler (`Lead`, `Investigator`, `Adversary`, `Provisioner`, `Verifier`) with live steering
   - Physical 3-zone blackboard, `bwrap` + offline Docker sandboxes, Host Docker Admission Scheduler, clean-room replay with SHA-256 receipts
   - 4-gate shadowed-bug verification with independent Adversary diff review
-  - 9-page React Web Workbench (`Overview`, `Projects`, `Chat`, `Live`, `Findings`, `Providers`, `Roles`, `Skills`, `Doctor`)
+  - Bilingual (English / 中文) 9-page React Web Workbench (`Overview`, `Projects`, `Chat`, `Live`, `Findings`, `Providers`, `Roles`, `Skills`, `Doctor`) with Light & Dark themes
 - **V2 (Planned Evolution — see [docs/architecture-v2.md](docs/architecture-v2.md))**
   - **MCP Server & Multi-Harness Federation**: Mix Pi, Claude Code, Codex, and ACP agents behind a unified session interface and shared blackboard invariants
   - **Automated Multi-Round Coverage & Patcher**: Automated `--fresh-round` multi-pass auditing for large files, isolated Git-worktree minimal `Patcher` with regression checks, and SARIF 2.1.0 / PR-diff CI gates

@@ -27,6 +27,7 @@ import { api } from "../lib/api";
 import { ROLE_LABELS } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
 import { formatRelative, formatUsd, shortId } from "../lib/format";
+import { useI18n, type MessageKey } from "../lib/i18n";
 import { compactHostPaths } from "../lib/paths";
 import { findProjectForRun, projectHasRun, projectSourceSummary, runProjectName } from "../lib/projectDisplay";
 import { buildRunPopoverGroups } from "../lib/runMenu";
@@ -53,19 +54,21 @@ const AGENT_PILL_CLASS =
 const OVERRIDE_PILL_CLASS =
   "flint-focus inline-flex h-7 max-w-[148px] items-center gap-1.5 rounded-lg px-2 text-[12.5px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink";
 
-interface AgentProfile {
-  label: string;
-  capability: string;
-  icon: LucideIcon;
-}
-
 /** The user's primary subject in Chat: an Agent Profile, not a raw model. */
-const AGENT_PROFILES: Record<RoleName, AgentProfile> = {
-  investigator: { label: ROLE_LABELS.investigator, capability: "只读源码沙箱 · 深度追踪", icon: FileSearch },
-  lead: { label: ROLE_LABELS.lead, capability: "全局视角 · 架构与覆盖分析", icon: Network },
-  adversary: { label: ROLE_LABELS.adversary, capability: "反方证伪 · 零偏见屏蔽笔记", icon: Scale },
-  provisioner: { label: ROLE_LABELS.provisioner, capability: "镜像构建 · 离线冷启环境", icon: Box },
-  verifier: { label: ROLE_LABELS.verifier, capability: "离线 Docker · PoC 动态验证", icon: FlaskConical },
+const AGENT_ICONS: Record<RoleName, LucideIcon> = {
+  investigator: FileSearch,
+  lead: Network,
+  adversary: Scale,
+  provisioner: Box,
+  verifier: FlaskConical,
+};
+
+const AGENT_CAP_KEYS: Record<RoleName, MessageKey> = {
+  investigator: "chat.agentCap.investigator",
+  lead: "chat.agentCap.lead",
+  adversary: "chat.agentCap.adversary",
+  provisioner: "chat.agentCap.provisioner",
+  verifier: "chat.agentCap.verifier",
 };
 
 const AGENT_ORDER: RoleName[] = ["investigator", "lead", "adversary", "provisioner", "verifier"];
@@ -81,76 +84,78 @@ function starterPrompts(
   role: RoleName,
   project: ProjectRecord | undefined,
   run: RunSummary | undefined,
+  t: (key: MessageKey, params?: Record<string, string | number>) => string,
 ): string[] {
   const name = project?.name;
   switch (role) {
     case "lead":
       return run
         ? [
-            "总结这次审计的高危漏洞与修复方案",
-            "哪些结论环境受限，原因是什么",
-            "这次审计的覆盖盲区在哪里",
-            "下一步应该优先补哪些方向",
+            t("chat.prompt.lead.run1"),
+            t("chat.prompt.lead.envBlocked"),
+            t("chat.prompt.lead.blindSpots"),
+            t("chat.prompt.lead.nextSteps"),
           ]
         : [
-            name ? `总结 ${name} 的整体风险面与优先修复顺序` : "总结最近一次审计的高危漏洞与修复方案",
-            "这次审计的覆盖盲区在哪里",
-            "哪些结论环境受限，原因是什么",
-            "下一步应该优先补哪些方向",
+            name ? t("chat.prompt.lead.project", { name }) : t("chat.prompt.lead.latest"),
+            t("chat.prompt.lead.blindSpots"),
+            t("chat.prompt.lead.envBlocked"),
+            t("chat.prompt.lead.nextSteps"),
           ];
     case "adversary":
       return run
         ? [
-            "质疑这次审计中最薄弱的结论",
-            "哪些结论缺少可验证的证据链",
-            "给出反例证明这条路径不可利用",
-            "哪些结论可能是误报",
+            t("chat.prompt.adversary.runWeakest"),
+            t("chat.prompt.adversary.missingChain"),
+            t("chat.prompt.adversary.counterexample"),
+            t("chat.prompt.adversary.falsePositives"),
           ]
         : [
-            name ? `质疑 ${name} 现有结论中最薄弱的一条` : "质疑现有结论中最薄弱的一条",
-            "哪些结论缺少可验证的证据链",
-            "给出反例证明这条路径不可利用",
-            "哪些结论可能是误报",
+            name ? t("chat.prompt.adversary.projectWeakest", { name }) : t("chat.prompt.adversary.weakest"),
+            t("chat.prompt.adversary.missingChain"),
+            t("chat.prompt.adversary.counterexample"),
+            t("chat.prompt.adversary.falsePositives"),
           ];
     case "provisioner":
       return [
-        name ? `分析 ${name} 的 Dockerfile 与本地离线冷启方案` : "分析目标项目的 Dockerfile 与本地离线冷启方案",
-        "服务启动需要哪些外部依赖或环境变量",
-        "如何以非 root 方式把运行时数据定向到 /work",
-        "编写健康检查命令确认服务监听就绪",
+        name ? t("chat.prompt.provisioner.project", { name }) : t("chat.prompt.provisioner.default"),
+        t("chat.prompt.provisioner.deps"),
+        t("chat.prompt.provisioner.nonRoot"),
+        t("chat.prompt.provisioner.healthcheck"),
       ];
     case "verifier":
       return run
         ? [
-            "为已确认漏洞写出可复现的 PoC",
-            "列出已确认漏洞的复现步骤",
-            "这条结论在断网容器内能否复现",
-            "复现受阻需要补哪些依赖",
+            t("chat.prompt.verifier.runPoc"),
+            t("chat.prompt.verifier.steps"),
+            t("chat.prompt.verifier.offline"),
+            t("chat.prompt.verifier.deps"),
           ]
         : [
-            name ? `为 ${name} 的高危结论编写 PoC` : "为高危结论编写可复现的 PoC",
-            "列出已确认漏洞的复现步骤",
-            "这条结论在断网容器内能否复现",
-            "复现受阻需要补哪些依赖",
+            name ? t("chat.prompt.verifier.projectPoc", { name }) : t("chat.prompt.verifier.defaultPoc"),
+            t("chat.prompt.verifier.steps"),
+            t("chat.prompt.verifier.offline"),
+            t("chat.prompt.verifier.deps"),
           ];
     default:
       return run
         ? [
-            "梳理这次审计中已确认漏洞的触发路径",
-            "找出可能存在的越权与注入点",
-            "还有哪些目录没有被覆盖",
-            "这条结论的最小修复方案是什么",
+            t("chat.prompt.investigator.runPaths"),
+            t("chat.prompt.investigator.authz"),
+            t("chat.prompt.investigator.uncovered"),
+            t("chat.prompt.investigator.minFix"),
           ]
         : [
-            name ? `梳理 ${name} 的核心鉴权与输入边界` : "梳理项目核心鉴权与输入边界",
-            "找出可能存在的越权与注入点",
-            "还有哪些目录没有被覆盖",
-            "总结最近一次审计的结论",
+            name ? t("chat.prompt.investigator.projectAuth", { name }) : t("chat.prompt.investigator.defaultAuth"),
+            t("chat.prompt.investigator.authz"),
+            t("chat.prompt.investigator.uncovered"),
+            t("chat.prompt.investigator.latestSummary"),
           ];
   }
 }
 
 function ToolTraces({ traces }: { traces: NonNullable<ChatMessageRecord["toolTraces"]> }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   return (
     <div className="mt-2">
@@ -161,7 +166,7 @@ function ToolTraces({ traces }: { traces: NonNullable<ChatMessageRecord["toolTra
         className="flint-focus flex items-center gap-1 text-[12px] text-muted transition-colors duration-150 hover:text-ink"
       >
         {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-        工具调用
+        {t("chat.toolCalls")}
         <span className="font-mono text-[11px] tabular-nums text-faint">({traces.length})</span>
       </button>
       {open ? (
@@ -189,6 +194,7 @@ function ToolTraces({ traces }: { traces: NonNullable<ChatMessageRecord["toolTra
 
 export function ChatView() {
   const { state, actions } = useApp();
+  const { t, locale } = useI18n();
   const { config } = useConfig();
   const wide = useMediaQuery("(min-width: 1280px)");
 
@@ -355,10 +361,10 @@ export function ChatView() {
         actions.selectChat(created.id);
         setSession(created);
       } catch (cause) {
-        actions.notify("danger", "无法创建对话", errorMessage(cause));
+        actions.notify("danger", t("chat.notify.createFailed"), errorMessage(cause));
       }
     })();
-  }, [state.chatIntent, sessions, listReady, actions, agentRole, activeId, thinkingForRole, setDraft]);
+  }, [state.chatIntent, sessions, listReady, actions, agentRole, activeId, thinkingForRole, setDraft, t]);
 
   useEffect(() => {
     const node = scrollRef.current;
@@ -407,8 +413,8 @@ export function ChatView() {
     thinkingSupport.levels,
     thinkingOverride ?? thinkingForRole(agentRole),
   );
-  const profile = AGENT_PROFILES[agentRole];
-  const AgentIcon = profile.icon;
+  const AgentIcon = AGENT_ICONS[agentRole];
+  const agentLabel = ROLE_LABELS[agentRole];
 
   const selectAgent = (role: RoleName) => {
     setAgentRole(role);
@@ -420,11 +426,11 @@ export function ChatView() {
     () => [
       {
         id: "projects",
-        label: "绑定项目",
+        label: t("chat.bindProject"),
         items: [
           {
             id: "none",
-            label: "不绑定项目",
+            label: t("chat.noProject"),
             selected: !projectId,
             onSelect: () => { setProjectId(""); setRunId(""); },
           },
@@ -442,7 +448,7 @@ export function ChatView() {
         ],
       },
     ],
-    [projects, projectId],
+    [projects, projectId, t, locale],
   );
 
   const runGroups = useMemo<PopoverGroup[]>(
@@ -451,9 +457,11 @@ export function ChatView() {
         runs: availableRuns,
         projects,
         selectedRunId: runId,
-        flatGroupLabel: boundProject ? `${boundProject.name} 的运行` : "全部运行",
+        flatGroupLabel: boundProject
+          ? t("chat.runsForProject", { name: boundProject.name })
+          : t("chat.allRuns"),
         includeNone: {
-          label: "不绑定运行",
+          label: t("chat.noRun"),
           selected: !runId,
           onSelect: () => setRunId(""),
         },
@@ -462,22 +470,21 @@ export function ChatView() {
           setProjectId(findProjectForRun(run, projects)?.id ?? "");
         },
       }),
-    [availableRuns, boundProject, projects, runId],
+    [availableRuns, boundProject, projects, runId, t, locale],
   );
 
   const agentGroups = useMemo<PopoverGroup[]>(
     () => [
       {
         id: "agents",
-        label: "Agent 角色",
+        label: t("chat.agentRole"),
         items: AGENT_ORDER.map((role) => {
-          const item = AGENT_PROFILES[role];
-          const Icon = item.icon;
+          const Icon = AGENT_ICONS[role];
           const defaultModel = roleModel(role)?.model;
           return {
             id: role,
-            label: item.label,
-            description: item.capability,
+            label: ROLE_LABELS[role],
+            description: t(AGENT_CAP_KEYS[role]),
             hint: defaultModel,
             icon: <Icon className="size-3.5" />,
             selected: role === agentRole,
@@ -486,7 +493,7 @@ export function ChatView() {
         }),
       },
     ],
-    [agentRole, roleModel],
+    [agentRole, roleModel, t, locale],
   );
 
   const modelGroups = useMemo<PopoverGroup[]>(
@@ -496,7 +503,9 @@ export function ChatView() {
         items: [
           {
             id: "agent-default",
-            label: `跟随 Agent 默认（${agentDefaultModel || "未配置"}）`,
+            label: t("chat.followAgentDefault", {
+              model: agentDefaultModel || t("chat.unconfigured"),
+            }),
             selected: !modelKey,
             onSelect: () => setModelKey(""),
           },
@@ -510,20 +519,20 @@ export function ChatView() {
           label: model,
           mono: true,
           dot: provider.hasApiKey ? ("ok" as const) : ("warn" as const),
-          hint: provider.hasApiKey ? undefined : "未配置密钥",
+          hint: provider.hasApiKey ? undefined : t("chat.apiKeyMissing"),
           selected: modelKey === `${provider.id}::${model}`,
           onSelect: () => setModelKey(`${provider.id}::${model}`),
         })),
       })),
     ],
-    [providers, modelKey, agentDefaultModel],
+    [providers, modelKey, agentDefaultModel, t],
   );
 
   const thinkingGroups = useMemo<PopoverGroup[]>(
     () => [
       {
         id: "thinking",
-        label: "思考强度",
+        label: t("chat.thinkingLevel"),
         items: thinkingSupport.levels.map((level) => ({
           id: level,
           label: THINKING_LABELS[level],
@@ -532,16 +541,16 @@ export function ChatView() {
         })),
       },
     ],
-    [thinkingSupport.levels, effectiveThinking],
+    [thinkingSupport.levels, effectiveThinking, t],
   );
 
-  const activeModelLabel = selectedModel?.model || agentDefaultModel || "未配置";
+  const activeModelLabel = selectedModel?.model || agentDefaultModel || t("chat.unconfigured");
 
   const executionMode = !boundProject && !boundRun
-    ? "纯问答模式（未绑定项目）"
+    ? t("chat.mode.qaOnly")
     : agentRole === "verifier"
-      ? "离线 Docker 沙箱"
-      : "只读源码沙箱";
+      ? t("chat.mode.offlineDocker")
+      : t("chat.mode.readOnlySandbox");
 
   const groupedSessions = useMemo(() => {
     const needle = sidebarQuery.trim().toLowerCase();
@@ -591,7 +600,7 @@ export function ChatView() {
       setProjectId(created.projectId ?? "");
       setRunId(created.runId ?? "");
     } catch (cause) {
-      actions.notify("danger", "无法创建对话", errorMessage(cause));
+      actions.notify("danger", t("chat.notify.createFailed"), errorMessage(cause));
     }
   };
 
@@ -602,9 +611,9 @@ export function ChatView() {
       setDraft("", id);
       setSessions((current) => current.filter((item) => item.id !== id));
       if (activeIdRef.current === id) actions.selectChat(sessions.find((item) => item.id !== id)?.id ?? null, { replace: true });
-      actions.notify("ok", "对话已删除");
+      actions.notify("ok", t("chat.notify.deleted"));
     } catch (cause) {
-      actions.notify("danger", "删除失败", errorMessage(cause));
+      actions.notify("danger", t("chat.notify.deleteFailed"), errorMessage(cause));
     } finally {
       setDeleting(false);
       setConfirmDelete(null);
@@ -649,7 +658,7 @@ export function ChatView() {
         return [response.session, ...rest];
       });
     } catch (cause) {
-      actions.notify("danger", "发送失败", errorMessage(cause));
+      actions.notify("danger", t("chat.notify.sendFailed"), errorMessage(cause));
       setDrafts((current) => new Map(current).set(targetId, [text, current.get(targetId)].filter(Boolean).join("\n")));
     } finally {
       setPending(null);
@@ -662,7 +671,7 @@ export function ChatView() {
   };
 
   const messages = session?.id === activeId ? session.messages : [];
-  const prompts = starterPrompts(agentRole, boundProject, boundRun);
+  const prompts = starterPrompts(agentRole, boundProject, boundRun, t);
   const showInspector = inspectorOpen && wide;
 
   const composer = (
@@ -670,7 +679,7 @@ export function ChatView() {
       <div className="@container rounded-2xl border border-line-control bg-elevated shadow-card transition-colors duration-150 focus-within:border-line-hover">
         <textarea
           ref={textareaRef}
-          aria-label="输入消息"
+          aria-label={t("chat.inputAria")}
           rows={1}
           value={draft}
           onChange={(event) => setDraft(event.target.value, activeId)}
@@ -679,47 +688,47 @@ export function ChatView() {
             event.preventDefault();
             void send(draft);
           }}
-          placeholder="问点什么，支持针对项目源码与审计报告分析…"
+          placeholder={t("chat.inputPlaceholder")}
           className="flint-scrollbar-none block max-h-[200px] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-ink outline-none placeholder:text-faint"
         />
 
         <div className="flex flex-wrap items-center gap-1 px-2 pb-2 @min-[600px]:flex-nowrap">
           <div className="flex min-w-0 items-center gap-1 @min-[600px]:flex-1">
-            <PopoverMenu label="绑定项目" groups={projectGroups} align="start" side="top" width={280}>
+            <PopoverMenu label={t("chat.bindProject")} groups={projectGroups} align="start" side="top" width={280}>
               {({ ref, open, toggle }) => (
                 <button
                   ref={ref}
                   type="button"
                   onClick={toggle}
                   aria-expanded={open}
-                  aria-label="绑定项目"
+                  aria-label={t("chat.bindProject")}
                   className={PILL_CLASS}
                 >
                   <Folder className="size-3.5 shrink-0 text-faint" />
-                  <span className="truncate">{boundProject ? boundProject.name : "绑定项目"}</span>
+                  <span className="truncate">{boundProject ? boundProject.name : t("chat.bindProject")}</span>
                 </button>
               )}
             </PopoverMenu>
 
-            <PopoverMenu label="绑定运行" groups={runGroups} align="start" side="top" width={360}>
+            <PopoverMenu label={t("chat.bindRun")} groups={runGroups} align="start" side="top" width={360}>
               {({ ref, open, toggle }) => (
                 <button
                   ref={ref}
                   type="button"
                   onClick={toggle}
                   aria-expanded={open}
-                  aria-label="绑定运行"
+                  aria-label={t("chat.bindRun")}
                   className={PILL_CLASS}
                 >
                   <Zap className="size-3.5 shrink-0 text-faint" />
-                  <span className="truncate">{boundRun ? runLabel(boundRun, projects) : "绑定运行"}</span>
+                  <span className="truncate">{boundRun ? runLabel(boundRun, projects) : t("chat.bindRun")}</span>
                 </button>
               )}
             </PopoverMenu>
           </div>
 
           <div className="ml-auto flex shrink-0 items-center gap-1">
-            <PopoverMenu label="Agent 角色" groups={agentGroups} align="end" side="top" width={360}>
+            <PopoverMenu label={t("chat.agentRole")} groups={agentGroups} align="end" side="top" width={360}>
               {({ ref, open, toggle }) => (
                 <button
                   ref={ref}
@@ -727,17 +736,17 @@ export function ChatView() {
                   onClick={toggle}
                   aria-expanded={open}
                   aria-haspopup="menu"
-                  aria-label="Agent 角色"
+                  aria-label={t("chat.agentRole")}
                   className={AGENT_PILL_CLASS}
                 >
                   <AgentIcon className="size-3.5 shrink-0 text-faint" />
-                  <span className="truncate">{profile.label}</span>
+                  <span className="truncate">{agentLabel}</span>
                   <ChevronDown className="size-3.5 shrink-0 text-faint" />
                 </button>
               )}
             </PopoverMenu>
 
-            <PopoverMenu label="选择模型" groups={modelGroups} align="end" side="top" width={300}>
+            <PopoverMenu label={t("chat.selectModel")} groups={modelGroups} align="end" side="top" width={300}>
               {({ ref, open, toggle }) => (
                 <button
                   ref={ref}
@@ -745,7 +754,7 @@ export function ChatView() {
                   onClick={toggle}
                   aria-expanded={open}
                   aria-haspopup="menu"
-                  aria-label="选择模型"
+                  aria-label={t("chat.selectModel")}
                   className={OVERRIDE_PILL_CLASS}
                 >
                   <span className={cx("truncate", !selectedModel && "font-mono text-[12px]")}>
@@ -760,15 +769,15 @@ export function ChatView() {
               <button
                 type="button"
                 disabled
-                aria-label="思考强度"
-                title="当前模型不支持推理思考强度调节"
+                aria-label={t("chat.thinkingLevel")}
+                title={t("chat.thinkingUnsupportedHint")}
                 className={cx(OVERRIDE_PILL_CLASS, "cursor-not-allowed opacity-50 hover:bg-transparent hover:text-muted")}
               >
                 <Brain className="size-3.5 shrink-0 text-faint" />
-                <span className="truncate">不支持</span>
+                <span className="truncate">{t("chat.unsupported")}</span>
               </button>
             ) : (
-              <PopoverMenu label="思考强度" groups={thinkingGroups} align="end" side="top" width={180}>
+              <PopoverMenu label={t("chat.thinkingLevel")} groups={thinkingGroups} align="end" side="top" width={180}>
                 {({ ref, open, toggle }) => (
                   <button
                     ref={ref}
@@ -776,7 +785,7 @@ export function ChatView() {
                     onClick={toggle}
                     aria-expanded={open}
                     aria-haspopup="menu"
-                    aria-label="思考强度"
+                    aria-label={t("chat.thinkingLevel")}
                     className={OVERRIDE_PILL_CLASS}
                   >
                     <Brain className="size-3.5 shrink-0 text-faint" />
@@ -789,7 +798,7 @@ export function ChatView() {
 
             <button
               type="button"
-              aria-label="发送"
+              aria-label={t("chat.sendAria")}
               disabled={!draft.trim() || !canSend}
               onClick={() => void send(draft)}
               className={cx(
@@ -820,7 +829,7 @@ export function ChatView() {
               </>
             ) : null}
             <span className="min-w-0 truncate font-medium text-ink">
-              {session?.title ?? (activeId ? "对话" : "新对话")}
+              {session?.title ?? (activeId ? t("nav.chat") : t("api.newChatDefault"))}
             </span>
           </div>
         }
@@ -833,20 +842,20 @@ export function ChatView() {
                   onClick={() => actions.openRun(boundRun.runId, "live")}
                   className="flint-focus inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12.5px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
                 >
-                  查看运行
+                  {t("chat.viewRun")}
                 </button>
                 <button
                   type="button"
                   onClick={() => actions.openRun(boundRun.runId, "findings")}
                   className="flint-focus inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12.5px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
                 >
-                  查看漏洞
+                  {t("chat.viewFindings")}
                 </button>
               </>
             ) : null}
             {wide ? (
               <IconButton
-                label={showInspector ? "收起上下文" : "展开上下文"}
+                label={showInspector ? t("chat.hideContext") : t("chat.showContext")}
                 size="sm"
                 aria-pressed={showInspector}
                 onClick={() => setInspectorOpen((current) => !current)}
@@ -867,12 +876,12 @@ export function ChatView() {
               <input
                 value={sidebarQuery}
                 onChange={(event) => setSidebarQuery(event.target.value)}
-                placeholder="搜索对话…"
-                aria-label="搜索对话"
+                placeholder={t("chat.searchPlaceholder")}
+                aria-label={t("chat.searchAria")}
                 className="flint-focus h-7 w-full rounded-lg border border-line-control bg-canvas pr-2 pl-7 text-[12.5px] text-ink transition-colors duration-150 placeholder:text-faint hover:border-line-hover"
               />
             </div>
-            <IconButton label="新建对话" size="sm" onClick={() => void createSession()}>
+            <IconButton label={t("chat.newChat")} size="sm" onClick={() => void createSession()}>
               <Plus className="size-4" />
             </IconButton>
           </div>
@@ -886,7 +895,7 @@ export function ChatView() {
               </div>
             ) : groupedSessions.length === 0 ? (
               <p className="px-4 py-10 text-center text-[12.5px] text-faint">
-                {sidebarQuery ? "没有匹配的对话" : "还没有对话"}
+                {sidebarQuery ? t("chat.noMatch") : t("chat.empty")}
               </p>
             ) : (
               <div className="p-2">
@@ -895,13 +904,13 @@ export function ChatView() {
                     <div className="group flex h-7 items-center gap-1.5 px-2">
                       <Folder className="size-3.5 shrink-0 text-faint" />
                       <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-faint">
-                        {group.project?.name ?? "未绑定项目"}
+                        {group.project?.name ?? t("chat.unboundProject")}
                       </span>
                       {group.project ? (
                         <button
                           type="button"
-                          aria-label={`在 ${group.project.name} 下新建对话`}
-                          title={`在 ${group.project.name} 下新建对话`}
+                          aria-label={t("chat.newChatInProject", { name: group.project.name })}
+                          title={t("chat.newChatInProject", { name: group.project.name })}
                           onClick={() => void createSession(group.project?.id)}
                           className="flint-focus hidden size-6 items-center justify-center rounded-md text-faint transition-colors duration-150 hover:bg-hover hover:text-ink group-hover:flex focus-visible:flex"
                         >
@@ -926,21 +935,33 @@ export function ChatView() {
                               <span className="truncate pr-6 text-[13px] text-ink">{item.title}</span>
                               <span className="truncate text-[11.5px] text-faint">
                                 {item.focusClaimId || item.focusAgentId
-                                  ? `侧边追问 · ${item.focusClaimId ?? item.focusAgentId}`
-                                  : AGENT_PROFILES[item.agentRole ?? "investigator"].label} ·{" "}
+                                  ? t("chat.sideChatPrefix", {
+                                      target: item.focusClaimId ?? item.focusAgentId ?? "",
+                                    })
+                                  : ROLE_LABELS[item.agentRole ?? "investigator"]} ·{" "}
                                 {formatRelative(item.updatedAt)}
                               </span>
                             </button>
                             {confirmDelete === item.id ? (
                               <div className="flex items-center gap-1 px-2 pb-1">
-                                <Button size="xs" variant="danger" loading={deleting} disabled={pending?.id === item.id} onClick={() => void removeSession(item.id)}>确认删除</Button>
-                                <Button size="xs" variant="ghost" disabled={deleting} onClick={() => setConfirmDelete(null)}>取消</Button>
+                                <Button
+                                  size="xs"
+                                  variant="danger"
+                                  loading={deleting}
+                                  disabled={pending?.id === item.id}
+                                  onClick={() => void removeSession(item.id)}
+                                >
+                                  {t("chat.confirmDelete")}
+                                </Button>
+                                <Button size="xs" variant="ghost" disabled={deleting} onClick={() => setConfirmDelete(null)}>
+                                  {t("action.cancel")}
+                                </Button>
                               </div>
                             ) : (
                               <button
                                 type="button"
-                                aria-label={`删除 ${item.title}`}
-                                title="删除对话"
+                                aria-label={t("chat.deleteChatAria", { title: item.title })}
+                                title={t("chat.deleteChatTitle")}
                                 disabled={deleting || pending?.id === item.id}
                                 onClick={() => setConfirmDelete(item.id)}
                                 className="flint-focus absolute top-1.5 right-1.5 flex size-6 items-center justify-center rounded-md text-faint opacity-0 transition-colors duration-150 group-hover/row:opacity-100 hover:bg-hover hover:text-danger focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
@@ -971,7 +992,9 @@ export function ChatView() {
           {messages.length === 0 && !pendingUser ? (
             <div className="flex min-h-0 flex-1 flex-col justify-center">
               <div className="mx-auto w-full max-w-[780px] px-6 pb-3">
-                <h2 className="text-[22px] font-semibold tracking-[-0.02em] text-ink">你想排查什么？</h2>
+                <h2 className="text-[22px] font-semibold tracking-[-0.02em] text-ink">
+                  {t("chat.welcomeHeading")}
+                </h2>
                 <div className="mt-4 flex flex-wrap gap-2">
                   {prompts.map((prompt) => (
                     <button
@@ -1011,9 +1034,11 @@ export function ChatView() {
                         ) : null}
                         <p className="mt-2 font-mono text-[11px] text-faint">
                           {[
-                            AGENT_PROFILES[message.agentRole ?? agentRole].label,
+                            ROLE_LABELS[message.agentRole ?? agentRole],
                             message.model,
-                            message.thinkingLevel ? `思考: ${THINKING_LABELS[message.thinkingLevel]}` : null,
+                            message.thinkingLevel
+                              ? t("chat.metaThinking", { level: THINKING_LABELS[message.thinkingLevel] })
+                              : null,
                             message.costUsd ? formatUsd(message.costUsd) : null,
                           ]
                             .filter(Boolean)
@@ -1034,7 +1059,7 @@ export function ChatView() {
                   {sending ? (
                     <div className="flex items-center gap-2 text-[12.5px] text-muted">
                       <Spinner className="size-3.5" />
-                      正在思考
+                      {t("chat.thinking")}
                     </div>
                   ) : null}
                 </div>
@@ -1047,28 +1072,28 @@ export function ChatView() {
         {showInspector ? (
           <aside className="flex w-[268px] shrink-0 flex-col overflow-y-auto border-l border-line">
             <div className="border-b border-line px-4 py-4">
-              <p className="text-[11.5px] font-medium text-faint">当前 Agent 角色</p>
+              <p className="text-[11.5px] font-medium text-faint">{t("chat.inspector.currentRole")}</p>
               <div className="mt-2 flex items-center gap-2">
                 <AgentIcon className="size-4 shrink-0 text-faint" />
-                <p className="text-[13px] font-medium text-ink">{profile.label}</p>
+                <p className="text-[13px] font-medium text-ink">{agentLabel}</p>
               </div>
               <dl className="mt-3 space-y-2">
                 <div className="flex items-baseline justify-between gap-3">
-                  <dt className="shrink-0 text-[11.5px] text-faint">执行模式</dt>
+                  <dt className="shrink-0 text-[11.5px] text-faint">{t("chat.inspector.executionMode")}</dt>
                   <dd className="min-w-0 truncate text-[12px] text-muted" title={executionMode}>
                     {executionMode}
                   </dd>
                 </div>
                 <div className="flex items-baseline justify-between gap-3">
-                  <dt className="shrink-0 text-[11.5px] text-faint">模型</dt>
+                  <dt className="shrink-0 text-[11.5px] text-faint">{t("chat.inspector.model")}</dt>
                   <dd className="min-w-0 truncate font-mono text-[11.5px] text-muted" title={activeModelLabel}>
                     {activeModelLabel}
                   </dd>
                 </div>
                 <div className="flex items-baseline justify-between gap-3">
-                  <dt className="shrink-0 text-[11.5px] text-faint">思考强度</dt>
+                  <dt className="shrink-0 text-[11.5px] text-faint">{t("chat.thinkingLevel")}</dt>
                   <dd className="text-[12px] text-muted">
-                    {thinkingSupport.unsupported ? "不支持" : THINKING_LABELS[effectiveThinking]}
+                    {thinkingSupport.unsupported ? t("chat.unsupported") : THINKING_LABELS[effectiveThinking]}
                   </dd>
                 </div>
               </dl>
@@ -1077,12 +1102,12 @@ export function ChatView() {
                 onClick={() => actions.navigate("roles")}
                 className="flint-focus mt-3 rounded-md px-1.5 py-1 text-[12px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
               >
-                前往 Agent 角色
+                {t("chat.inspector.manageRoles")}
               </button>
             </div>
 
             <div className="border-b border-line px-4 py-4">
-              <p className="text-[11.5px] font-medium text-faint">绑定项目</p>
+              <p className="text-[11.5px] font-medium text-faint">{t("chat.bindProject")}</p>
               {boundProject ? (
                 <div className="mt-2">
                   <p className="text-[13px] font-medium text-ink">{boundProject.name}</p>
@@ -1096,16 +1121,16 @@ export function ChatView() {
                     ) : null}
                   </div>
                   <p className="mt-3 line-clamp-4 text-[12px] leading-relaxed text-muted">
-                    {boundProject.businessContextText?.trim() || "未填写业务边界说明"}
+                    {boundProject.businessContextText?.trim() || t("chat.inspector.noBoundary")}
                   </p>
                 </div>
               ) : (
-                <p className="mt-2 text-[12.5px] text-faint">未绑定</p>
+                <p className="mt-2 text-[12.5px] text-faint">{t("chat.inspector.unbound")}</p>
               )}
             </div>
 
             <div className="border-b border-line px-4 py-4">
-              <p className="text-[11.5px] font-medium text-faint">绑定运行</p>
+              <p className="text-[11.5px] font-medium text-faint">{t("chat.bindRun")}</p>
               {boundRun ? (
                 <div className="mt-2">
                   <div className="flex items-center gap-2">
@@ -1114,13 +1139,13 @@ export function ChatView() {
                   </div>
                   <dl className="mt-3 grid grid-cols-2 gap-3">
                     <div>
-                      <dt className="text-[11.5px] text-faint">已确认</dt>
+                      <dt className="text-[11.5px] text-faint">{t("tier.confirmed")}</dt>
                       <dd className="mt-0.5 font-mono text-[15px] tabular-nums text-ink">
                         {boundRun.confirmedCount}
                       </dd>
                     </div>
                     <div>
-                      <dt className="text-[11.5px] text-faint">环境受限</dt>
+                      <dt className="text-[11.5px] text-faint">{t("tier.env_blocked")}</dt>
                       <dd className="mt-0.5 font-mono text-[15px] tabular-nums text-ink">
                         {boundRun.envBlockedCount}
                       </dd>
@@ -1132,24 +1157,24 @@ export function ChatView() {
                       onClick={() => actions.openRun(boundRun.runId, "findings")}
                       className="flint-focus rounded-lg border border-line-control bg-canvas px-2 py-1 text-[12px] text-muted transition-colors duration-150 hover:border-line-hover hover:bg-hover hover:text-ink"
                     >
-                      查看漏洞
+                      {t("chat.viewFindings")}
                     </button>
                     <button
                       type="button"
                       onClick={() => actions.openRun(boundRun.runId, "live")}
                       className="flint-focus rounded-lg border border-line-control bg-canvas px-2 py-1 text-[12px] text-muted transition-colors duration-150 hover:border-line-hover hover:bg-hover hover:text-ink"
                     >
-                      查看运行
+                      {t("chat.viewRun")}
                     </button>
                   </div>
                 </div>
               ) : (
-                <p className="mt-2 text-[12.5px] text-faint">未绑定</p>
+                <p className="mt-2 text-[12.5px] text-faint">{t("chat.inspector.unbound")}</p>
               )}
             </div>
 
             <div className="px-4 py-4">
-              <p className="text-[11.5px] font-medium text-faint">一键带入</p>
+              <p className="text-[11.5px] font-medium text-faint">{t("chat.inspector.quickPrompts")}</p>
               <div className="mt-2 flex flex-col items-start gap-1">
                 {prompts.slice(0, 3).map((prompt) => (
                   <button

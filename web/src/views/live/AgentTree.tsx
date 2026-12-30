@@ -32,6 +32,7 @@ import {
   isAgentActive,
 } from "../../lib/format";
 import { compactHostPaths } from "../../lib/paths";
+import { useI18n } from "../../lib/i18n";
 import { useApp } from "../../lib/store";
 import { useNow } from "../../lib/useNow";
 import type { AgentTaskRecord, RoleName } from "../../types/domain";
@@ -62,6 +63,7 @@ function AgentRow({
   onCancel: () => void;
   cancelling: boolean;
 }) {
+  const { t } = useI18n();
   const Icon = ROLE_ICON[agent.role];
   const cancellable =
     agent.role !== "lead" && (agent.status === "running" || agent.status === "queued");
@@ -69,7 +71,11 @@ function AgentRow({
   const runtime = formatAgentRuntime(agent, now);
   const metaParts: string[] = [];
   if (runtime !== "—") metaParts.push(runtime);
-  if (agent.turns > 0) metaParts.push(`${agent.turns} 轮`);
+  if (agent.turns > 0) {
+    metaParts.push(
+      t(agent.turns === 1 ? "live.turnSingular" : "live.turnPlural", { count: agent.turns }),
+    );
+  }
   if (agent.costUsd > 0) metaParts.push(formatUsd(agent.costUsd));
   else if (tokens > 0) metaParts.push(`${formatTokens(tokens)} tok`);
   const metaLine = metaParts.join(" · ");
@@ -101,7 +107,7 @@ function AgentRow({
 
         <div className="mt-0.5 flex items-center gap-2 pl-[22px] font-mono text-[11px] tabular-nums text-faint">
           <span className="min-w-0 flex-1 truncate" title={agent.model}>
-            {metaLine || (agent.status === "cancelled" ? "主控已取消" : agent.model || "—")}
+            {metaLine || (agent.status === "cancelled" ? t("live.cancelledByLead") : agent.model || "—")}
           </span>
         </div>
 
@@ -124,7 +130,7 @@ function AgentRow({
             loading={cancelling}
             onClick={onCancel}
           >
-            取消
+            {t("action.cancel")}
           </Button>
         </div>
       ) : null}
@@ -146,6 +152,7 @@ export function AgentTree({
   onSelect: (agentId: string | null) => void;
 }) {
   const { actions } = useApp();
+  const { t } = useI18n();
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
 
@@ -158,22 +165,26 @@ export function AgentTree({
   const cancel = async (agent: AgentTaskRecord) => {
     setCancellingId(agent.agentId);
     try {
-      await api.cancelAgent(detail.summary.runId, agent.agentId, "工作台人工取消");
-      actions.notify("warn", "已取消节点", agentDisplayTitle(agent));
+      await api.cancelAgent(detail.summary.runId, agent.agentId, t("live.tree.cancelReason"));
+      actions.notify("warn", t("live.tree.cancelledNotice"), agentDisplayTitle(agent));
     } catch (cause) {
-      actions.notify("danger", "取消失败", errorMessage(cause));
+      actions.notify("danger", t("live.tree.cancelFailed"), errorMessage(cause));
     } finally {
       setCancellingId(null);
     }
   };
 
+  const totalNodes = children.length + 1;
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PanelHeader
-        title="执行节点"
+        title={t("live.tree.title")}
         meta={
           <Pill tone="neutral" mono>
-            {children.length + 1} 个节点
+            {t(totalNodes === 1 ? "live.tree.nodeCountOne" : "live.tree.nodeCount", {
+              count: totalNodes,
+            })}
           </Pill>
         }
       />
@@ -189,7 +200,9 @@ export function AgentTree({
           )}
         >
           <Activity className={cx("size-3.5 shrink-0", timelineActive ? "text-ink" : "text-faint")} />
-          <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">全局事件流</span>
+          <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">
+            {t("live.tab.timeline")}
+          </span>
           <Pill tone="neutral" mono className="shrink-0">
             {eventCount}
           </Pill>
@@ -207,7 +220,7 @@ export function AgentTree({
         </div>
 
         {children.length === 0 ? (
-          <EmptyState title="暂无子节点" />
+          <EmptyState title={t("live.tree.noChildren")} />
         ) : (
           GROUP_ORDER.map((role) => {
             const group = children.filter((agent) => agent.role === role);
@@ -237,11 +250,13 @@ export function AgentTree({
                   {isCollapsed && running > 0 ? (
                     <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted">
                       <LiveDot tone="info" />
-                      运行中 {running}
+                      {t("live.tree.runningCount", { count: running })}
                     </span>
                   ) : null}
                   {isCollapsed && running === 0 && failed > 0 ? (
-                    <span className="shrink-0 text-[11px] text-danger">失败 {failed}</span>
+                    <span className="shrink-0 text-[11px] text-danger">
+                      {t("live.tree.failedCount", { count: failed })}
+                    </span>
                   ) : null}
                 </button>
 

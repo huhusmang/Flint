@@ -1,5 +1,6 @@
 import { isRunLive, LEAD_STATE_LABELS } from "./derive";
 import { formatRelative, shortId } from "./format";
+import { t } from "./i18n";
 import { runProjectName } from "./projectDisplay";
 import type { PopoverDot, PopoverGroup, PopoverItem } from "../components/ui/PopoverMenu";
 import type { Tone } from "../components/ui/primitives";
@@ -10,7 +11,7 @@ export function isStaleInterruptedRun(run: RunSummary): boolean {
 }
 
 export function runStatusLabel(run: RunSummary): string {
-  if (isStaleInterruptedRun(run)) return "已中断";
+  if (isStaleInterruptedRun(run)) return t("runState.interrupted");
   return LEAD_STATE_LABELS[run.status];
 }
 
@@ -59,7 +60,7 @@ export function buildRunPopoverGroups(opts: {
       id: run.runId,
       label: `${runProjectName(run, opts.projects)} · ${shortId(run.runId, 8)}`,
       description: `${runStatusLabel(run)} · ${formatRelative(run.startedAt)}`,
-      hint: run.confirmedCount > 0 ? `${run.confirmedCount} 已确认` : undefined,
+      hint: run.confirmedCount > 0 ? t("runMenu.confirmedCount", { count: run.confirmedCount }) : undefined,
       dot,
       dotPulse,
       mono: true,
@@ -87,18 +88,21 @@ export function buildRunPopoverGroups(opts: {
   if (liveRuns.length > 0 && historyRuns.length > 0) {
     groups.push({
       id: "runs-live",
-      label: `进行中 (${liveRuns.length})`,
+      label: t("runMenu.liveGroup", { count: liveRuns.length }),
       items: liveRuns.map(toItem),
     });
     groups.push({
       id: "runs-history",
-      label: "历史运行",
+      label: t("runMenu.historyGroup"),
       items: historyRuns.map(toItem),
     });
   } else if (sorted.length > 0) {
     groups.push({
       id: "runs",
-      label: liveRuns.length > 0 && !opts.flatGroupLabel ? `进行中 (${liveRuns.length})` : opts.flatGroupLabel,
+      label:
+        liveRuns.length > 0 && !opts.flatGroupLabel
+          ? t("runMenu.liveGroup", { count: liveRuns.length })
+          : opts.flatGroupLabel,
       items: sorted.map(toItem),
     });
   }

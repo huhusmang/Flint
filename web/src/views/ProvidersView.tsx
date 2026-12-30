@@ -27,6 +27,7 @@ import {
 import { api } from "../lib/api";
 import { errorMessage, isAbortError, upstreamDetail } from "../lib/errors";
 import { formatDateTime } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import { useApp } from "../lib/store";
 import type {
   PricingCatalogStatus,
@@ -61,13 +62,14 @@ function settingsSignature(item: ProviderProfileWithStatus): string {
   return JSON.stringify([item.name, item.api ?? "openai-completions", item.baseUrl ?? "", item.apiKeyEnv]);
 }
 
-interface TestState {
-  ok: boolean;
-  text: string;
-}
+type TestState =
+  | { ok: true; latencyMs: number }
+  | { ok: false; kind: "upstream"; detail?: string }
+  | { ok: false; kind: "error"; cause: unknown };
 
 export function ProvidersView() {
   const { state, actions } = useApp();
+  const { t } = useI18n();
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [catalog, setCatalog] = useState<ProviderCatalogItem[]>([]);
   const activeId = state.activeProviderId;
@@ -149,11 +151,14 @@ export function ProvidersView() {
       setPricing(status);
       actions.notify(
         "ok",
-        "价格表已同步",
-        `${status.providerCount} 个服务商 · ${status.modelCount} 个模型`,
+        t("providers.toast.pricingSynced"),
+        t("providers.toast.pricingSyncedDetail", {
+          providers: status.providerCount,
+          models: status.modelCount,
+        }),
       );
     } catch (cause) {
-      actions.notify("danger", "同步价格表失败", errorMessage(cause));
+      actions.notify("danger", t("providers.toast.pricingSyncFailed"), errorMessage(cause));
     } finally {
       setSyncingPricing(false);
     }
@@ -194,13 +199,13 @@ export function ProvidersView() {
         return true;
       } catch (cause) {
         setDrafts(previous);
-        actions.notify("danger", "保存失败", errorMessage(cause));
+        actions.notify("danger", t("providers.toast.saveFailed"), errorMessage(cause));
         return false;
       } finally {
         setSaving(false);
       }
     },
-    [actions, applyResponse],
+    [actions, applyResponse, t],
   );
 
   const patch = useCallback((id: string, next: Partial<Draft>) => {
@@ -209,7 +214,7 @@ export function ProvidersView() {
 
   const saveKey = async () => {
     if (!active) return;
-    const ok = await persist(drafts, drafts, "密钥已保存");
+    const ok = await persist(drafts, drafts, t("providers.toast.keySaved"));
     if (ok) setShowKey(false);
   };
 
@@ -219,18 +224,18 @@ export function ProvidersView() {
       item.id === active.id ? { ...item, apiKey: undefined, clearStoredApiKey: true } : item,
     );
     setDrafts(next);
-    await persist(drafts, next, "本地密钥已清除");
+    await persist(drafts, next, t("providers.toast.keyCleared"));
   };
 
   const saveSettings = async () => {
-    await persist(drafts, drafts, "连接设置已保存");
+    await persist(drafts, drafts, t("providers.toast.settingsSaved"));
   };
 
   const toggleEnabled = async (item: Draft) => {
     const next = drafts.map((draft) => (draft.id === item.id ? { ...draft, enabled: !draft.enabled } : draft));
     setDrafts(next);
     const enabled = next.find((draft) => draft.id === item.id)?.enabled ?? false;
-    await persist(drafts, next, enabled ? "服务商已启用" : "服务商已停用");
+    await persist(drafts, next, enabled ? t("providers.toast.enabled") : t("providers.toast.disabled"));
   };
 
   const addModel = async (model: string) => {
@@ -241,7 +246,7 @@ export function ProvidersView() {
       item.id === active.id ? { ...item, models: [...item.models, value] } : item,
     );
     setDrafts(next);
-    await persist(drafts, next, `已添加模型 ${value}`);
+    await persist(drafts, next, t("providers.toast.modelAdded", { model: value }));
   };
 
   const removeModel = async (model: string) => {
@@ -255,7 +260,7 @@ export function ProvidersView() {
       delete rest[model];
       return rest;
     });
-    await persist(drafts, next, `已移除模型 ${model}`);
+    await persist(drafts, next, t("providers.toast.modelRemoved", { model }));
   };
 
   const addCustomProvider = async () => {
@@ -263,7 +268,7 @@ export function ProvidersView() {
     const id = `${provider}-${Date.now().toString(36)}`;
     const next: Draft = {
       id,
-      name: "自定义服务商",
+      name: t("providers.customDefaultName"),
       provider,
       api: "openai-completions",
       baseUrl: "",
@@ -275,7 +280,7 @@ export function ProvidersView() {
     };
     const list = [...drafts, next];
     setDrafts(list);
-    const ok = await persist(drafts, list, "已添加自定义服务商");
+    const ok = await persist(drafts, list, t("providers.toast.customAdded"));
     if (ok) {
       setProviderQuery("");
       select(id);
@@ -289,7 +294,17 @@ export function ProvidersView() {
     setDrafts(next);
     actions.selectProvider(next[0]?.id ?? null, { replace: true });
     setConfirmDelete(false);
-    await persist(drafts, next, `已删除 ${active.name}`);
+    await persist(drafts, next, t("providers.toast.removed", { name: active.name }));
+  };
+
+  const formatTestState = (res: TestState): string => {
+    if (res.ok) return t("providers.test.ok", { ms: res.latencyMs });
+    if (res.kind === "upstream") {
+      return t("providers.test.fail", {
+        detail: upstreamDetail(res.detail, t("providers.test.failFallback")),
+      });
+    }
+    return errorMessage(res.cause);
   };
 
   const test = async (model: string, scope: "connection" | "model") => {
@@ -311,14 +326,13 @@ export function ProvidersView() {
         apiKeyEnv: active.apiKeyEnv,
         apiKey: active.apiKey,
       });
-      write({
-        ok: result.ok,
-        text: result.ok
-          ? `连接正常 · ${result.latencyMs}ms`
-          : `连接失败 · ${upstreamDetail(result.detail, "请检查密钥与接口地址")}`,
-      });
+      write(
+        result.ok
+          ? { ok: true, latencyMs: result.latencyMs }
+          : { ok: false, kind: "upstream", detail: result.detail },
+      );
     } catch (cause) {
-      write({ ok: false, text: errorMessage(cause) });
+      write({ ok: false, kind: "error", cause });
     } finally {
       setTesting(false);
       setTestingModel(null);
@@ -340,7 +354,7 @@ export function ProvidersView() {
       });
       if (activeIdRef.current !== active.id) return;
       if (result.ok) setUpstream(result.models);
-      else setFetchError(upstreamDetail(result.detail, "拉取失败，请检查密钥与接口地址"));
+      else setFetchError(upstreamDetail(result.detail, t("providers.fetch.failFallback")));
     } catch (cause) {
       if (activeIdRef.current === active.id) setFetchError(errorMessage(cause));
     } finally {
@@ -382,20 +396,20 @@ export function ProvidersView() {
         items: [
           {
             id: "openai-completions",
-            label: "OpenAI 兼容",
+            label: t("providers.protocol.openai"),
             selected: (active?.api ?? "openai-completions") === "openai-completions",
             onSelect: () => active && patch(active.id, { api: "openai-completions" }),
           },
           {
             id: "anthropic-messages",
-            label: "Anthropic 协议",
+            label: t("providers.protocol.anthropic"),
             selected: active?.api === "anthropic-messages",
             onSelect: () => active && patch(active.id, { api: "anthropic-messages" }),
           },
         ],
       },
     ],
-    [active, patch],
+    [active, patch, t],
   );
 
   const keyDirty = active !== null && (Boolean(active.apiKey?.trim()) || Boolean(active.clearStoredApiKey));
@@ -428,7 +442,9 @@ export function ProvidersView() {
           <span className="min-w-0 flex-1">
             <span className={cx("block truncate text-[13px]", selected && "font-medium")}>{item.name}</span>
             <span className="block truncate font-mono text-[11px] tabular-nums text-faint">
-              {item.models.length} 个模型
+              {item.models.length === 1
+                ? t("providers.modelCountOne")
+                : t("providers.modelCount", { count: item.models.length })}
             </span>
           </span>
         </button>
@@ -436,7 +452,7 @@ export function ProvidersView() {
           disabled={saving}
           checked={item.enabled}
           onChange={() => void toggleEnabled(item)}
-          label={`启用 ${item.name}`}
+          label={t("providers.enableAria", { name: item.name })}
           size="sm"
         />
       </li>
@@ -446,7 +462,7 @@ export function ProvidersView() {
   return (
     <>
       <PageHeader
-        title="模型配置"
+        title={t("nav.providers")}
         actions={
           <>
             {pricing ? (
@@ -454,15 +470,18 @@ export function ProvidersView() {
                 tone={pricing.stale ? "warn" : "neutral"}
                 title={
                   pricing.cached
-                    ? `同步于 ${formatDateTime(pricing.syncedAt)} · 来源 ${pricing.sourceUrl}`
-                    : "尚未同步价格表，未覆盖的模型将显示为未定价"
+                    ? t("providers.pricing.syncedTitle", {
+                        time: formatDateTime(pricing.syncedAt),
+                        url: pricing.sourceUrl,
+                      })
+                    : t("providers.pricing.unsyncedTitle")
                 }
               >
                 {pricing.cached
                   ? pricing.stale
-                    ? "价格表已过期"
-                    : `${pricing.modelCount} 个模型已定价`
-                  : "价格表未同步"}
+                    ? t("providers.pricing.stale")
+                    : t("providers.pricing.pricedCount", { count: pricing.modelCount })
+                  : t("providers.pricing.unsynced")}
               </Pill>
             ) : null}
             <Button
@@ -472,7 +491,7 @@ export function ProvidersView() {
               loading={syncingPricing}
               onClick={() => void syncPricing()}
             >
-              同步价格表
+              {t("providers.pricing.sync")}
             </Button>
           </>
         }
@@ -484,10 +503,10 @@ export function ProvidersView() {
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint" />
               <Input
-                aria-label="搜索服务商"
+                aria-label={t("providers.searchAria")}
                 value={providerQuery}
                 onChange={(event) => setProviderQuery(event.target.value)}
-                placeholder="搜索服务商…"
+                placeholder={t("providers.searchPlaceholder")}
                 className="h-8 pl-8"
               />
             </div>
@@ -501,20 +520,20 @@ export function ProvidersView() {
                 ))}
               </div>
             ) : drafts.length === 0 ? (
-              <p className="px-3 py-8 text-center text-[12.5px] text-faint">还没有服务商</p>
+              <p className="px-3 py-8 text-center text-[12.5px] text-faint">{t("providers.empty")}</p>
             ) : providerGroups.enabled.length === 0 && providerGroups.others.length === 0 ? (
-              <p className="px-3 py-8 text-center text-[12.5px] text-faint">没有匹配的服务商</p>
+              <p className="px-3 py-8 text-center text-[12.5px] text-faint">{t("providers.noMatches")}</p>
             ) : (
               <>
                 {providerGroups.enabled.length > 0 ? (
                   <div className="mb-3">
-                    <p className="px-2.5 pb-1 text-[11.5px] font-medium text-faint">已启用</p>
+                    <p className="px-2.5 pb-1 text-[11.5px] font-medium text-faint">{t("providers.group.enabled")}</p>
                     <ul className="space-y-0.5">{providerGroups.enabled.map(renderRailItem)}</ul>
                   </div>
                 ) : null}
                 {providerGroups.others.length > 0 ? (
                   <div>
-                    <p className="px-2.5 pb-1 text-[11.5px] font-medium text-faint">其他服务商</p>
+                    <p className="px-2.5 pb-1 text-[11.5px] font-medium text-faint">{t("providers.group.others")}</p>
                     <ul className="space-y-0.5">{providerGroups.others.map(renderRailItem)}</ul>
                   </div>
                 ) : null}
@@ -530,7 +549,7 @@ export function ProvidersView() {
               disabled={saving || loading || Boolean(error)}
               onClick={() => void addCustomProvider()}
             >
-              添加自定义服务商
+              {t("providers.addCustom")}
             </Button>
           </div>
         </aside>
@@ -547,14 +566,16 @@ export function ProvidersView() {
                   <h2 className="truncate text-[15px] font-semibold tracking-[-0.01em] text-ink">{active.name}</h2>
                   {active.apiKeySource === "vault" ? (
                     <Pill tone="ok" mono>
-                      本地密钥库 {active.apiKeyMasked ?? "已保存"}
+                      {t("providers.keySource.vault", {
+                        masked: active.apiKeyMasked ?? t("providers.keySource.saved"),
+                      })}
                     </Pill>
                   ) : active.apiKeySource === "env" ? (
                     <Pill tone="ok" mono>
-                      环境变量已注入
+                      {t("providers.keySource.env")}
                     </Pill>
                   ) : (
-                    <Pill>未配置密钥</Pill>
+                    <Pill>{t("providers.keySource.none")}</Pill>
                   )}
                   {testResult ? (
                     <span
@@ -564,7 +585,7 @@ export function ProvidersView() {
                       )}
                     >
                       {testResult.ok ? <Check className="size-3.5" /> : null}
-                      {testResult.text}
+                      {formatTestState(testResult)}
                     </span>
                   ) : null}
                 </div>
@@ -578,15 +599,17 @@ export function ProvidersView() {
                     icon={<RefreshCw className="size-3.5" />}
                     onClick={() => void test(active.models[0] ?? "", "connection")}
                   >
-                    测试连接
+                    {t("providers.testConnection")}
                   </Button>
                   {isCustom(active) ? (
                     confirmDelete ? (
                       <>
                         <Button size="sm" variant="danger" loading={saving} onClick={() => void removeProvider()}>
-                          确认删除
+                          {t("providers.confirmDelete")}
                         </Button>
-                        <Button size="sm" variant="ghost" disabled={saving} onClick={() => setConfirmDelete(false)}>取消</Button>
+                        <Button size="sm" variant="ghost" disabled={saving} onClick={() => setConfirmDelete(false)}>
+                          {t("action.cancel")}
+                        </Button>
                       </>
                     ) : (
                       <Button
@@ -595,7 +618,7 @@ export function ProvidersView() {
                         icon={<Trash2 className="size-3.5" />}
                         onClick={() => setConfirmDelete(true)}
                       >
-                        删除
+                        {t("action.delete")}
                       </Button>
                     )
                   ) : null}
@@ -613,13 +636,15 @@ export function ProvidersView() {
                       onChange={(event) =>
                         patch(active.id, { apiKey: event.target.value, clearStoredApiKey: false })
                       }
-                      placeholder={active.apiKeySource === "vault" ? "已保存，输入可覆盖" : "sk-..."}
+                      placeholder={
+                        active.apiKeySource === "vault" ? t("providers.apiKey.overwritePlaceholder") : "sk-..."
+                      }
                       className="pr-9 font-mono text-[12.5px]"
                       autoComplete="off"
                       spellCheck={false}
                     />
                     <IconButton
-                      label={showKey ? "隐藏密钥" : "显示密钥"}
+                      label={showKey ? t("providers.apiKey.hide") : t("providers.apiKey.show")}
                       size="sm"
                       onClick={() => setShowKey((current) => !current)}
                       className="absolute top-1/2 right-1 -translate-y-1/2"
@@ -628,11 +653,11 @@ export function ProvidersView() {
                     </IconButton>
                   </div>
                   <Button variant="primary" disabled={!keyDirty} loading={saving} onClick={() => void saveKey()}>
-                    保存密钥
+                    {t("providers.apiKey.save")}
                   </Button>
                   {active.apiKeySource === "vault" ? (
                     <Button variant="ghost" loading={saving} onClick={() => void clearKey()}>
-                      清除
+                      {t("action.clear")}
                     </Button>
                   ) : null}
                 </div>
@@ -646,40 +671,42 @@ export function ProvidersView() {
                   className="flint-focus flex w-full items-center gap-1.5 py-1 text-left text-[13px] font-medium text-ink transition-colors duration-150 hover:text-muted"
                 >
                   {advancedOpen ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
-                  连接高级设置
+                  {t("providers.advanced.toggle")}
                 </button>
 
                 {advancedOpen ? (
                   <div className="mt-3">
                     <div className="grid max-w-[720px] grid-cols-1 gap-4 sm:grid-cols-2">
-                      <Field label="服务商名称">
+                      <Field label={t("providers.field.name")}>
                         <Input
-                          aria-label="服务商名称"
+                          aria-label={t("providers.field.name")}
                           value={active.name}
                           onChange={(event) => patch(active.id, { name: event.target.value })}
                         />
                       </Field>
 
                       <div className="flex flex-col gap-1.5">
-                        <span className="text-[12.5px] font-medium text-muted">API 协议</span>
-                        <PopoverMenu label="API 协议" groups={protocolGroups} width={220}>
+                        <span className="text-[12.5px] font-medium text-muted">{t("providers.field.protocol")}</span>
+                        <PopoverMenu label={t("providers.field.protocol")} groups={protocolGroups} width={220}>
                           {({ ref, open, toggle }) => (
                             <PopoverPill
                               triggerRef={ref}
                               open={open}
                               onToggle={toggle}
-                              label="选择 API 协议"
+                              label={t("providers.field.protocolSelectAria")}
                               className="h-8 w-full max-w-none justify-between rounded-lg border border-line-control bg-canvas px-2.5 hover:border-line-hover hover:bg-canvas"
                             >
-                              {active.api === "anthropic-messages" ? "Anthropic 协议" : "OpenAI 兼容"}
+                              {active.api === "anthropic-messages"
+                                ? t("providers.protocol.anthropic")
+                                : t("providers.protocol.openai")}
                             </PopoverPill>
                           )}
                         </PopoverMenu>
                       </div>
 
-                      <Field label="API 地址">
+                      <Field label={t("providers.field.baseUrl")}>
                         <Input
-                          aria-label="API 地址"
+                          aria-label={t("providers.field.baseUrl")}
                           value={active.baseUrl ?? ""}
                           onChange={(event) => patch(active.id, { baseUrl: event.target.value })}
                           placeholder="https://api.example.com/v1"
@@ -688,9 +715,9 @@ export function ProvidersView() {
                         />
                       </Field>
 
-                      <Field label="环境变量名">
+                      <Field label={t("providers.field.apiKeyEnv")}>
                         <Input
-                          aria-label="环境变量名"
+                          aria-label={t("providers.field.apiKeyEnv")}
                           value={active.apiKeyEnv}
                           onChange={(event) => patch(active.id, { apiKeyEnv: event.target.value })}
                           placeholder="OPENAI_API_KEY"
@@ -707,7 +734,7 @@ export function ProvidersView() {
                         loading={saving}
                         onClick={() => void saveSettings()}
                       >
-                        保存设置
+                        {t("providers.advanced.save")}
                       </Button>
                     </div>
                   </div>
@@ -716,7 +743,7 @@ export function ProvidersView() {
 
               <section className="border-t border-line py-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h3 className="text-[13px] font-medium text-ink">模型</h3>
+                  <h3 className="text-[13px] font-medium text-ink">{t("providers.models.heading")}</h3>
                   <Button
                     size="sm"
                     variant="secondary"
@@ -724,7 +751,7 @@ export function ProvidersView() {
                     icon={<RefreshCw className="size-3.5" />}
                     onClick={() => void fetchModels()}
                   >
-                    拉取模型
+                    {t("providers.models.fetch")}
                   </Button>
                 </div>
 
@@ -732,7 +759,7 @@ export function ProvidersView() {
 
                 <div className="mt-3 flex max-w-[520px] items-center gap-2">
                   <Input
-                    aria-label="添加模型"
+                    aria-label={t("providers.models.addAria")}
                     value={modelDraft}
                     onChange={(event) => setModelDraft(event.target.value)}
                     onKeyDown={(event) => {
@@ -741,7 +768,7 @@ export function ProvidersView() {
                       void addModel(modelDraft);
                       setModelDraft("");
                     }}
-                    placeholder="输入模型 ID"
+                    placeholder={t("providers.models.addPlaceholder")}
                     className="font-mono text-[12.5px]"
                     spellCheck={false}
                   />
@@ -753,7 +780,7 @@ export function ProvidersView() {
                       setModelDraft("");
                     }}
                   >
-                    添加
+                    {t("providers.models.add")}
                   </Button>
                 </div>
 
@@ -761,19 +788,19 @@ export function ProvidersView() {
                   <div className="relative mt-3 max-w-[520px]">
                     <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint" />
                     <Input
-                      aria-label="筛选模型"
+                      aria-label={t("providers.models.filterAria")}
                       value={modelQuery}
                       onChange={(event) => setModelQuery(event.target.value)}
-                      placeholder="筛选模型…"
+                      placeholder={t("providers.models.filterPlaceholder")}
                       className="h-8 pl-8"
                     />
                   </div>
                 ) : null}
 
                 {active.models.length === 0 ? (
-                  <p className="mt-3 text-[12.5px] text-faint">尚未添加模型</p>
+                  <p className="mt-3 text-[12.5px] text-faint">{t("providers.models.empty")}</p>
                 ) : visibleModels.length === 0 ? (
-                  <p className="mt-3 text-[12.5px] text-faint">没有匹配的模型</p>
+                  <p className="mt-3 text-[12.5px] text-faint">{t("providers.models.noMatches")}</p>
                 ) : (
                   <ul className="mt-3 max-w-[520px] divide-y divide-line border-t border-line">
                     {visibleModels.map((model) => {
@@ -790,7 +817,7 @@ export function ProvidersView() {
                                 )}
                               >
                                 {result.ok ? <Check className="size-3" /> : null}
-                                {result.text}
+                                {formatTestState(result)}
                               </span>
                             ) : null}
                             <Button
@@ -799,9 +826,13 @@ export function ProvidersView() {
                               loading={testingModel === model}
                               onClick={() => void test(model, "model")}
                             >
-                              测试
+                              {t("providers.models.test")}
                             </Button>
-                            <IconButton label={`移除 ${model}`} size="sm" onClick={() => void removeModel(model)}>
+                            <IconButton
+                              label={t("providers.models.removeAria", { model })}
+                              size="sm"
+                              onClick={() => void removeModel(model)}
+                            >
                               <X className="size-3.5" />
                             </IconButton>
                           </div>
@@ -814,23 +845,23 @@ export function ProvidersView() {
                 {upstream.length > 0 ? (
                   <div className="mt-5 max-w-[520px]">
                     <div className="flex items-center justify-between gap-3">
-                      <h4 className="text-[12.5px] font-medium text-muted">上游模型列表</h4>
+                      <h4 className="text-[12.5px] font-medium text-muted">{t("providers.upstream.heading")}</h4>
                       <span className="font-mono text-[11px] tabular-nums text-faint">{upstream.length}</span>
                     </div>
 
                     <div className="relative mt-2">
                       <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint" />
                       <Input
-                        aria-label="搜索上游模型"
+                        aria-label={t("providers.upstream.searchAria")}
                         value={upstreamQuery}
                         onChange={(event) => setUpstreamQuery(event.target.value)}
-                        placeholder="搜索上游模型…"
+                        placeholder={t("providers.upstream.searchPlaceholder")}
                         className="h-8 pl-8"
                       />
                     </div>
 
                     {visibleUpstream.length === 0 ? (
-                      <p className="mt-2 text-[12.5px] text-faint">没有匹配的上游模型</p>
+                      <p className="mt-2 text-[12.5px] text-faint">{t("providers.upstream.noMatches")}</p>
                     ) : (
                       <ul className="mt-2 max-h-[320px] divide-y divide-line overflow-y-auto border-t border-line">
                         {visibleUpstream.map((model) => {
@@ -851,7 +882,7 @@ export function ProvidersView() {
                                 icon={added ? <Check className="size-3" /> : <Plus className="size-3" />}
                                 onClick={() => void (added ? removeModel(model) : addModel(model))}
                               >
-                                {added ? "已添加" : "添加"}
+                                {added ? t("providers.upstream.added") : t("providers.models.add")}
                               </Button>
                             </li>
                           );
@@ -863,7 +894,7 @@ export function ProvidersView() {
               </section>
             </div>
           ) : (
-            <p className="px-6 py-10 text-center text-[12.5px] text-faint">选择左侧服务商进行配置</p>
+            <p className="px-6 py-10 text-center text-[12.5px] text-faint">{t("providers.selectHint")}</p>
           )}
         </div>
       </div>

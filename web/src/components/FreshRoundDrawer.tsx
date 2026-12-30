@@ -3,6 +3,7 @@ import { ChevronDown } from "lucide-react";
 import { api } from "../lib/api";
 import { resolveWebRoleConfig } from "../lib/derive";
 import { errorMessage, isAbortError } from "../lib/errors";
+import { useI18n } from "../lib/i18n";
 import { useApp } from "../lib/store";
 import { clampThinkingLevel, resolveThinkingSupport, THINKING_LABELS } from "../lib/thinking";
 import { useConfig } from "../lib/useConfig";
@@ -12,10 +13,7 @@ import { Drawer } from "./ui/Drawer";
 import { PopoverMenu, type PopoverGroup } from "./ui/PopoverMenu";
 import { Button, ErrorNotice, Field, Spinner, cx } from "./ui/primitives";
 
-const ROLES: Array<{ role: RoleName; label: string }> = [
-  { role: "adversary", label: "独立复核模型" },
-  { role: "investigator", label: "代码分析模型" },
-];
+const FRESH_ROLES: readonly RoleName[] = ["adversary", "investigator"];
 
 interface RoleSelection {
   modelKey: string;
@@ -36,6 +34,7 @@ export function FreshRoundDrawer({
   open: boolean;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const { actions } = useApp();
   const { config, loading, error } = useConfig(open);
   const [profiles, setProfiles] = useState<ProviderProfileWithStatus[]>([]);
@@ -80,7 +79,7 @@ export function FreshRoundDrawer({
         items: [
           {
             id: "inherit",
-            label: "沿用当前配置",
+            label: t("drawer.freshRound.inheritCurrent"),
             description: current ? `${current.provider} · ${current.model}` : undefined,
             selected: !selection?.modelKey,
             onSelect: () => setSelection(role, { modelKey: "" }),
@@ -95,7 +94,7 @@ export function FreshRoundDrawer({
           label: model,
           mono: true,
           dot: profile.hasApiKey ? ("ok" as const) : ("warn" as const),
-          hint: profile.hasApiKey ? undefined : "未配置密钥",
+          hint: profile.hasApiKey ? undefined : t("drawer.common.noApiKey"),
           selected: selection?.modelKey === `${profile.id}::${model}`,
           onSelect: () => {
             const nextSupport = resolveThinkingSupport(profiles, profile.id, model);
@@ -140,7 +139,7 @@ export function FreshRoundDrawer({
         items: [
           {
             id: "inherit",
-            label: "沿用当前配置",
+            label: t("drawer.freshRound.inheritCurrent"),
             selected: !selection?.thinkingLevel,
             onSelect: () => setSelection(role, { thinkingLevel: undefined }),
           },
@@ -157,15 +156,20 @@ export function FreshRoundDrawer({
 
   const selectedModelLabel = (role: RoleName): string => {
     const key = selections[role]?.modelKey;
-    return key ? (key.split("::")[1] ?? "沿用当前配置") : "沿用当前配置";
+    return key ? (key.split("::")[1] ?? t("drawer.freshRound.inheritCurrent")) : t("drawer.freshRound.inheritCurrent");
   };
+
+  const roleLabel = (role: RoleName): string =>
+    role === "adversary"
+      ? t("drawer.freshRound.role.adversary")
+      : t("drawer.freshRound.role.investigator");
 
   const submit = async () => {
     setSubmitting(true);
     setSubmitError(null);
     try {
       const roles: Partial<Record<RoleName, Partial<RoleConfig>>> = {};
-      for (const { role } of ROLES) {
+      for (const role of FRESH_ROLES) {
         const selection = selections[role];
         if (!selection || (!selection.modelKey && !selection.thinkingLevel)) continue;
         const base = resolveWebRoleConfig(config?.config.roles, role)?.model;
@@ -188,7 +192,7 @@ export function FreshRoundDrawer({
       if (Object.keys(roles).length > 0) overrides.roles = roles;
 
       const result = await api.startFreshRound(runId, overrides);
-      actions.notify("ok", "已发起重新扫描");
+      actions.notify("ok", t("drawer.freshRound.startedToast"));
       await actions.refreshRuns();
       actions.openRun(result.runId, "live");
       actions.refreshDetail();
@@ -207,15 +211,15 @@ export function FreshRoundDrawer({
       open={open}
       busy={submitting}
       onClose={onClose}
-      title="重新扫描"
+      title={t("drawer.freshRound.title")}
       widthClass="max-w-md"
       footer={
         <div className="flex items-center justify-end gap-2">
           <Button variant="ghost" onClick={onClose} disabled={submitting}>
-            取消
+            {t("action.cancel")}
           </Button>
           <Button variant="primary" loading={submitting} disabled={busy} onClick={submit}>
-            开始扫描
+            {t("drawer.freshRound.start")}
           </Button>
         </div>
       }
@@ -234,16 +238,18 @@ export function FreshRoundDrawer({
         {busy ? (
           <div className="flex items-center gap-2 text-[12.5px] text-muted">
             <Spinner className="size-3.5" />
-            读取模型目录
+            {t("drawer.freshRound.loadingModels")}
           </div>
         ) : (
-          ROLES.map(({ role, label }) => {
+          FRESH_ROLES.map((role) => {
+            const label = roleLabel(role);
             const selection = selections[role];
             const support = thinkingSupportFor(role);
             const clampedLevel = selection?.thinkingLevel
               ? clampThinkingLevel(support.levels, selection.thinkingLevel)
               : undefined;
-            const thinkingLabel = clampedLevel ? THINKING_LABELS[clampedLevel] : "默认";
+            const thinkingLabel = clampedLevel ? THINKING_LABELS[clampedLevel] : t("drawer.common.default");
+            const thinkingAria = t("drawer.common.thinkingAria", { target: label });
             return (
               <Field key={role} label={label}>
                 <div className="flex items-center gap-2">
@@ -272,15 +278,15 @@ export function FreshRoundDrawer({
                     <button
                       type="button"
                       disabled
-                      aria-label={`${label} 思考强度`}
-                      title="当前模型不支持推理思考强度调节"
+                      aria-label={thinkingAria}
+                      title={t("drawer.common.thinkingUnsupportedTitle")}
                       className="flex h-8 shrink-0 cursor-not-allowed items-center rounded-lg border border-line bg-subtle px-2.5 text-[12.5px] text-faint"
                     >
-                      <span>思考 · 不支持</span>
+                      <span>{t("drawer.common.thinkingUnsupportedChip")}</span>
                     </button>
                   ) : (
                     <PopoverMenu
-                      label={`${label} 思考强度`}
+                      label={thinkingAria}
                       groups={thinkingGroupsFor(role)}
                       align="end"
                       width={180}
@@ -292,10 +298,10 @@ export function FreshRoundDrawer({
                           onClick={toggle}
                           aria-expanded={menuOpen}
                           aria-haspopup="menu"
-                          aria-label={`${label} 思考强度`}
+                          aria-label={thinkingAria}
                           className={cx(CONTROL_CLASS, "shrink-0")}
                         >
-                          <span>思考 · {thinkingLabel}</span>
+                          <span>{t("drawer.common.thinkingChip", { level: thinkingLabel })}</span>
                           <ChevronDown className="size-3.5 shrink-0 text-faint" />
                         </button>
                       )}

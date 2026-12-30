@@ -38,6 +38,7 @@ import {
   resolveWebRoleConfig,
   sortClaims,
 } from "../web/src/lib/derive.js";
+import { setLocale } from "../web/src/lib/i18n.js";
 import { HAS_BWRAP, HAS_DOCKER, pickLocalBaseImageSync } from "./helpers/docker-probe.js";
 
 const execFileAsync = promisify(execFile);
@@ -351,13 +352,18 @@ describe("Flint V1.11 Threat Calibration, Honest Proof Tiering & Provisioner Imm
     expect(report.indexOf("### C-001")).toBeLessThan(report.indexOf("### C-003"));
     expect(report.indexOf("### C-003")).toBeLessThan(report.indexOf("### C-002"));
 
-    // Verify frontend derive helpers match backend semantics verbatim
+    // Verify frontend derive helpers match backend semantics in both English and Chinese locales
     const webSorted = sortClaims(claims);
     expect(webSorted.map((c) => c.id)).toEqual(["C-001", "C-003", "C-002"]);
     expect(isRealServiceConfirmed(claims[2])).toBe(true);
     expect(isLocalReproduced(claims[0])).toBe(true);
+    setLocale("en");
+    expect(claimStatusLabel(claims[2], false)).toBe("Real-Service Proof");
+    expect(claimStatusLabel(claims[0], false)).toBe("Local Proof");
+    setLocale("zh");
     expect(claimStatusLabel(claims[2], false)).toBe("真实实例实锤");
     expect(claimStatusLabel(claims[0], false)).toBe("局部复现");
+    setLocale("en");
   });
 
   it("3. Provisioner physical isolation: sees /repo + /audit/facts + /audit/verified/_env, physically blocked from claims/, notes/, verified/C-*", async () => {

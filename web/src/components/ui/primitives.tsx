@@ -6,14 +6,8 @@ import {
   type TextareaHTMLAttributes,
 } from "react";
 import { Check, Copy, Loader2 } from "lucide-react";
+import { useI18n } from "../../lib/i18n";
 import { useCopy } from "../../lib/useCopy";
-import {
-  ADVERSARY_VERDICT_LABELS,
-  CHILD_STATUS_LABELS,
-  LEAD_STATE_LABELS,
-  SEVERITY_LABELS,
-  VERIFICATION_LABELS,
-} from "../../lib/derive";
 import type {
   AdversaryVerdict,
   ChildTaskStatus,
@@ -192,6 +186,7 @@ export function LiveDot({ tone = "info", pulse = true }: { tone?: Tone; pulse?: 
 }
 
 export function LeadStatePill({ state }: { state: LeadWorkState }) {
+  const { t } = useI18n();
   const tone: Tone =
     state === "working"
       ? "info"
@@ -206,18 +201,19 @@ export function LeadStatePill({ state }: { state: LeadWorkState }) {
   return (
     <Pill tone={tone}>
       {live ? <LiveDot tone={tone} /> : null}
-      {LEAD_STATE_LABELS[state]}
+      {t(`leadState.${state}`)}
     </Pill>
   );
 }
 
 export function AgentStatusPill({ status }: { status: ChildTaskStatus }) {
+  const { t } = useI18n();
   const tone: Tone =
     status === "running" ? "info" : status === "completed" ? "ok" : status === "failed" ? "danger" : "neutral";
   return (
     <Pill tone={tone}>
       {status === "running" ? <LiveDot tone="info" /> : null}
-      {CHILD_STATUS_LABELS[status]}
+      {t(`childStatus.${status}`)}
     </Pill>
   );
 }
@@ -229,18 +225,21 @@ export function SeverityDot({ severity }: { severity: Severity }) {
 }
 
 export function SeverityPill({ severity }: { severity: Severity }) {
+  const { t } = useI18n();
   const tone: Tone = severity === "critical" ? "danger" : severity === "high" ? "warn" : "neutral";
-  return <Pill tone={tone}>{SEVERITY_LABELS[severity]}</Pill>;
+  return <Pill tone={tone}>{t(`severity.${severity}`)}</Pill>;
 }
 
 export function AdversaryVerdictPill({ verdict }: { verdict: AdversaryVerdict }) {
+  const { t } = useI18n();
   const tone: Tone = verdict === "PASS" ? "ok" : verdict === "REJECT" ? "danger" : "warn";
-  return <Pill tone={tone}>{ADVERSARY_VERDICT_LABELS[verdict]}</Pill>;
+  return <Pill tone={tone}>{t(`adversaryVerdict.${verdict}`)}</Pill>;
 }
 
 export function VerificationPill({ verdict }: { verdict: VerificationVerdict }) {
+  const { t } = useI18n();
   const tone: Tone = verdict === "CONFIRMED" ? "ok" : verdict === "REFUTED" ? "danger" : "warn";
-  return <Pill tone={tone}>{VERIFICATION_LABELS[verdict]}</Pill>;
+  return <Pill tone={tone}>{t(`verification.${verdict}`)}</Pill>;
 }
 
 export function FamilyPill({
@@ -250,11 +249,16 @@ export function FamilyPill({
   family: string | undefined;
   warning?: boolean;
 }) {
+  const { t } = useI18n();
   if (!family) return null;
   return (
-    <Pill tone={warning ? "warn" : "neutral"} mono title={warning ? "同源模型家族" : "模型家族"}>
+    <Pill
+      tone={warning ? "warn" : "neutral"}
+      mono
+      title={warning ? t("ui.family.sameFamilyTitle") : t("ui.family.title")}
+    >
       {family}
-      {warning ? " · 同源" : ""}
+      {warning ? ` · ${t("ui.family.sameTag")}` : ""}
     </Pill>
   );
 }
@@ -482,13 +486,14 @@ export function EmptyState({
 
 export function CopyButton({
   value,
-  label = "复制",
+  label,
   size = "sm",
 }: {
   value: string;
   label?: string;
   size?: ButtonSize;
 }) {
+  const { t } = useI18n();
   const { copied, copy } = useCopy();
   return (
     <Button
@@ -497,7 +502,7 @@ export function CopyButton({
       onClick={() => copy(value)}
       icon={copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
     >
-      {copied ? "已复制" : label}
+      {copied ? t("action.copied") : (label ?? t("action.copy"))}
     </Button>
   );
 }
@@ -531,6 +536,7 @@ export function ErrorNotice({
   onRetry?: () => void;
   className?: string;
 }) {
+  const { t } = useI18n();
   return (
     <div
       className={cx(
@@ -541,7 +547,7 @@ export function ErrorNotice({
       <span className="min-w-0 break-words leading-relaxed">{message}</span>
       {onRetry ? (
         <Button size="sm" variant="danger" onClick={onRetry}>
-          重试
+          {t("action.retry")}
         </Button>
       ) : null}
     </div>
@@ -677,6 +683,7 @@ export function ProgressBar({
   label?: string;
   className?: string;
 }) {
+  const { t } = useI18n();
   const clamped = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
   const fill =
     tone === "ok" ? "bg-ok" : tone === "danger" ? "bg-danger" : tone === "warn" ? "bg-warn" : "bg-ink";
@@ -686,7 +693,7 @@ export function ProgressBar({
       aria-valuenow={Math.round(clamped * 100)}
       aria-valuemin={0}
       aria-valuemax={100}
-      aria-label={label ?? "进度"}
+      aria-label={label ?? t("ui.progress.defaultLabel")}
       className={cx("h-1 w-full overflow-hidden rounded-full bg-hover", className)}
     >
       <div className={cx("h-full transition-[width] duration-300", fill)} style={{ width: `${clamped * 100}%` }} />

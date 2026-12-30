@@ -48,6 +48,7 @@ import {
   formatUsd,
   shortId,
 } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import { latestProjectRuns, projectHasRun, projectSourceSummary, runProjectName } from "../lib/projectDisplay";
 import { buildRunPopoverGroups } from "../lib/runMenu";
 import { useApp } from "../lib/store";
@@ -171,6 +172,7 @@ function MetricCell({
 
 export function OverviewView() {
   const { state, actions } = useApp();
+  const { t, locale } = useI18n();
   const [selectedRunOverride, setSelectedRunOverride] = useState<string | null>(null);
   const [freshRoundRun, setFreshRoundRun] = useState<RunSummary | null>(null);
   const [recentChats, setRecentChats] = useState<ChatSessionSummary[]>([]);
@@ -312,7 +314,7 @@ export function OverviewView() {
         selectedRunId,
         onSelect: (run) => setSelectedRunOverride(run.runId),
       }),
-    [runs, selectedRunId, state.projects],
+    [runs, selectedRunId, state.projects, locale],
   );
 
   const selectedRunSummary = runs.find((run) => run.runId === selectedRunId) ?? null;
@@ -332,7 +334,7 @@ export function OverviewView() {
   return (
     <>
       <PageHeader
-        title="概览"
+        title={t("nav.overview")}
         actions={
           <>
             <Button
@@ -346,11 +348,11 @@ export function OverviewView() {
                 void actions.refreshProjects();
               }}
             >
-              刷新
+              {t("action.refresh")}
             </Button>
             {!completelyEmpty ? (
               <Button size="sm" variant="primary" onClick={() => actions.openNewAudit()}>
-                新建审计
+                {t("action.newAudit")}
               </Button>
             ) : null}
           </>
@@ -380,13 +382,13 @@ export function OverviewView() {
           </div>
         ) : completelyEmpty ? (
           <EmptyState
-            title="还没有审计项目"
+            title={t("overview.emptyTitle")}
             action={
               <div className="flex items-center justify-center gap-2">
                 <Button variant="primary" onClick={() => actions.navigate("projects")}>
-                  前往项目
+                  {t("overview.goToProjects")}
                 </Button>
-                <Button onClick={() => actions.navigate("doctor")}>环境检查</Button>
+                <Button onClick={() => actions.navigate("doctor")}>{t("nav.doctor")}</Button>
               </div>
             }
           />
@@ -407,14 +409,16 @@ export function OverviewView() {
                       </span>
                       <LeadStatePill state={run.status} />
                       <span className="font-mono text-[12px] text-muted tabular-nums">
-                        {run.activeAgents} 运行
-                        {run.queuedAgents > 0 ? ` · ${run.queuedAgents} 排队` : ""}
+                        {t("overview.liveActiveAgents", { count: run.activeAgents })}
+                        {run.queuedAgents > 0
+                          ? ` · ${t("overview.liveQueuedAgents", { count: run.queuedAgents })}`
+                          : ""}
                         {" · "}
                         {formatDuration(runElapsedSeconds(run, now))}
                       </span>
                       {run.confirmedCount > 0 ? (
                         <Pill tone="ok" mono>
-                          {run.confirmedCount} 已确认
+                          {t("overview.confirmedCount", { count: run.confirmedCount })}
                         </Pill>
                       ) : null}
                     </div>
@@ -423,7 +427,7 @@ export function OverviewView() {
                       onClick={() => actions.openRun(run.runId, "live")}
                       icon={<ArrowRight className="size-3.5" />}
                     >
-                      实时监控
+                      {t("overview.liveMonitor")}
                     </Button>
                   </div>
                 ))}
@@ -433,15 +437,19 @@ export function OverviewView() {
             {/* 核心态势指标条 */}
             <section className="grid grid-cols-2 lg:grid-cols-4">
               <MetricCell
-                label="已确认漏洞"
-                title="各项目最近一次已完成或进行中的运行"
+                label={t("overview.metric.confirmed")}
+                title={t("overview.metric.latestRunHint")}
                 value={totals.confirmed}
                 dot={totals.confirmed > 0 ? "ok" : undefined}
                 onClick={() => openFindingsTier("confirmed")}
               />
               <MetricCell
-                label={totals.envBlocked > 0 ? "待处理漏洞" : "待验证漏洞"}
-                title="各项目最近一次已完成或进行中的运行"
+                label={
+                  totals.envBlocked > 0
+                    ? t("overview.metric.pendingAction")
+                    : t("overview.metric.pendingVerification")
+                }
+                title={t("overview.metric.latestRunHint")}
                 value={pendingActionTotal}
                 dot={totals.envBlocked > 0 ? "warn" : undefined}
                 onClick={() =>
@@ -449,14 +457,18 @@ export function OverviewView() {
                 }
               />
               <MetricCell
-                label="审计运行"
+                label={t("overview.metric.runs")}
                 value={totals.runs}
-                meta={liveRuns.length > 0 ? `${liveRuns.length} 进行中` : undefined}
+                meta={
+                  liveRuns.length > 0
+                    ? t("overview.metric.liveCount", { count: liveRuns.length })
+                    : undefined
+                }
                 live={liveRuns.length > 0}
                 onClick={() => actions.navigate("live")}
               />
               <MetricCell
-                label="累计花费"
+                label={t("overview.metric.totalCost")}
                 value={costValue}
                 meta={costMeta}
               />
@@ -467,20 +479,22 @@ export function OverviewView() {
               <div className="px-6 py-5 max-xl:border-b max-xl:border-line xl:col-span-7 xl:border-r">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
-                    <h2 className="text-[13.5px] font-medium text-ink">重点漏洞</h2>
+                    <h2 className="text-[13.5px] font-medium text-ink">
+                      {t("overview.topFindings")}
+                    </h2>
                     {runs.length > 1 && selectedRunSummary ? (
                       <PopoverMenu
-                        label="切换运行"
+                        label={t("overview.switchRun")}
                         groups={runGroups}
                         width={360}
-                        searchPlaceholder="搜索运行…"
+                        searchPlaceholder={t("overview.searchRunPlaceholder")}
                       >
                         {({ ref, open, toggle }) => (
                           <PopoverPill
                             triggerRef={ref}
                             open={open}
                             onToggle={toggle}
-                            label="切换数据来源运行"
+                            label={t("overview.switchSourceRun")}
                             icon={<FolderGit className="size-3.5" />}
                             mono
                           >
@@ -497,7 +511,7 @@ export function OverviewView() {
                       variant="ghost"
                       onClick={() => openFindingsTier("high")}
                     >
-                      全部漏洞
+                      {t("overview.allFindings")}
                       <ChevronRight className="size-3.5 text-faint" />
                     </Button>
                   ) : null}
@@ -515,12 +529,14 @@ export function OverviewView() {
                     <Skeleton className="h-12 w-full" />
                   </div>
                 ) : runs.length === 0 ? (
-                  <p className="mt-4 border-t border-line pt-5 text-[13px] text-muted">还没有审计记录</p>
+                  <p className="mt-4 border-t border-line pt-5 text-[13px] text-muted">
+                    {t("overview.noAuditHistory")}
+                  </p>
                 ) : actionableClaims.length === 0 ? (
                   <div className="mt-4 flex items-center justify-between gap-3 border-t border-line pt-5">
                     <div className="flex items-center gap-2 text-[13px] text-muted">
                       <ShieldCheck className="size-4 text-ok" />
-                      <span>本次运行未检出高确定性漏洞</span>
+                      <span>{t("overview.noHighConfidenceFindings")}</span>
                     </div>
                     {selectedRunId ? (
                       <Button
@@ -531,7 +547,7 @@ export function OverviewView() {
                           actions.setLiveTab("report");
                         }}
                       >
-                        查看报告
+                        {t("overview.viewReport")}
                       </Button>
                     ) : null}
                   </div>
@@ -542,7 +558,7 @@ export function OverviewView() {
                       <div
                         className="flex h-1.5 w-full overflow-hidden rounded-full bg-hover"
                         role="img"
-                        aria-label="漏洞严重度比例"
+                        aria-label={t("overview.severityBreakdownAria")}
                       >
                         {SEVERITY_ORDER.map((severity) => {
                           const count = severityCounts[severity];
@@ -582,21 +598,41 @@ export function OverviewView() {
                           <div className="flex items-center gap-1.5 font-mono text-[11.5px] text-faint tabular-nums">
                             {[
                               detailConfirmedSplit.real > 0
-                                ? { key: "real", text: `${detailConfirmedSplit.real} 真实实锤`, cls: "text-ok" }
+                                ? {
+                                    key: "real",
+                                    text: t("overview.tierRealProof", { count: detailConfirmedSplit.real }),
+                                    cls: "text-ok",
+                                  }
                                 : null,
                               detailConfirmedSplit.local > 0
-                                ? { key: "local", text: `${detailConfirmedSplit.local} 局部复现`, cls: "text-info" }
+                                ? {
+                                    key: "local",
+                                    text: t("overview.tierLocalProof", { count: detailConfirmedSplit.local }),
+                                    cls: "text-info",
+                                  }
                                 : null,
                               detailTierTotals.confirmed > 0 &&
                               detailConfirmedSplit.real === 0 &&
                               detailConfirmedSplit.local === 0
-                                ? { key: "confirmed", text: `${detailTierTotals.confirmed} 已确认`, cls: "text-ok" }
+                                ? {
+                                    key: "confirmed",
+                                    text: t("overview.tierConfirmed", { count: detailTierTotals.confirmed }),
+                                    cls: "text-ok",
+                                  }
                                 : null,
                               detailTierTotals.env_blocked > 0
-                                ? { key: "env_blocked", text: `${detailTierTotals.env_blocked} 环境受限`, cls: "text-warn" }
+                                ? {
+                                    key: "env_blocked",
+                                    text: t("overview.tierEnvBlocked", { count: detailTierTotals.env_blocked }),
+                                    cls: "text-warn",
+                                  }
                                 : null,
                               detailTierTotals.static_pass > 0
-                                ? { key: "static_pass", text: `${detailTierTotals.static_pass} 待验证`, cls: "text-muted" }
+                                ? {
+                                    key: "static_pass",
+                                    text: t("overview.tierPendingVerify", { count: detailTierTotals.static_pass }),
+                                    cls: "text-muted",
+                                  }
                                 : null,
                             ]
                               .filter((item): item is { key: string; text: string; cls: string } => item !== null)
@@ -660,7 +696,9 @@ export function OverviewView() {
                           onClick={() => openFindingsTier("high")}
                           className="flint-focus inline-flex items-center gap-1 text-[12px] text-muted transition-colors hover:text-ink"
                         >
-                          <span>查看全部 {actionableClaims.length} 条漏洞</span>
+                          <span>
+                            {t("overview.viewAllFindings", { count: actionableClaims.length })}
+                          </span>
                           <ChevronRight className="size-3.5" />
                         </button>
                       </div>
@@ -674,7 +712,9 @@ export function OverviewView() {
                 <div className="px-6 py-5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <h2 className="text-[13.5px] font-medium text-ink">项目态势</h2>
+                      <h2 className="text-[13.5px] font-medium text-ink">
+                        {t("overview.projectsStatus")}
+                      </h2>
                       {totalProjectCount > 0 ? (
                         <span className="font-mono text-[12px] text-faint tabular-nums">
                           {totalProjectCount}
@@ -686,7 +726,7 @@ export function OverviewView() {
                       variant="ghost"
                       onClick={() => actions.navigate("projects")}
                     >
-                      全部项目
+                      {t("overview.allProjects")}
                       <ChevronRight className="size-3.5 text-faint" />
                     </Button>
                   </div>
@@ -698,9 +738,9 @@ export function OverviewView() {
                     </div>
                   ) : recentProjects.length === 0 ? (
                     <div className="mt-4 flex items-center justify-between gap-3 border-t border-line pt-5 text-[13px] text-muted">
-                      <span>尚未接入项目仓库</span>
+                      <span>{t("overview.noProjectsYet")}</span>
                       <Button size="xs" onClick={() => actions.navigate("projects")}>
-                        导入项目
+                        {t("action.importProject")}
                       </Button>
                     </div>
                   ) : (
@@ -731,23 +771,29 @@ export function OverviewView() {
                               <p className="mt-0.5 truncate font-mono text-[11.5px] text-faint">
                                 {source}
                                 {" · "}
-                                {project.lastRunAt ? formatRelative(project.lastRunAt) : "尚未审计"}
+                                {project.lastRunAt
+                                  ? formatRelative(project.lastRunAt)
+                                  : t("overview.neverAudited")}
                               </p>
                             </button>
 
                             <div className="flex shrink-0 items-center gap-2">
                               {confirmed > 0 ? (
                                 <Pill tone="ok" mono>
-                                  {confirmed} 已确认
+                                  {t("overview.confirmedCount", { count: confirmed })}
                                 </Pill>
                               ) : envBlocked > 0 ? (
                                 <Pill tone="warn" mono>
-                                  {envBlocked} 受限
+                                  {t("overview.envBlockedShort", { count: envBlocked })}
                                 </Pill>
                               ) : audited ? (
-                                <span className="font-mono text-[11.5px] text-faint">0 确认</span>
+                                <span className="font-mono text-[11.5px] text-faint">
+                                  {t("overview.zeroConfirmed")}
+                                </span>
                               ) : (
-                                <span className="text-[11.5px] text-faint">未审计</span>
+                                <span className="text-[11.5px] text-faint">
+                                  {t("overview.unaudited")}
+                                </span>
                               )}
                               <Button
                                 size="xs"
@@ -755,7 +801,7 @@ export function OverviewView() {
                                 icon={<Play className="size-3" />}
                                 onClick={() => startProjectAudit(project)}
                               >
-                                审计
+                                {t("overview.auditAction")}
                               </Button>
                             </div>
                           </div>
@@ -768,13 +814,15 @@ export function OverviewView() {
                 {recentChats.length > 0 ? (
                   <div className="border-t border-line px-6 py-5">
                     <div className="flex items-center justify-between gap-2">
-                      <h2 className="text-[13.5px] font-medium text-ink">最近对话</h2>
+                      <h2 className="text-[13.5px] font-medium text-ink">
+                        {t("overview.recentChats")}
+                      </h2>
                       <Button
                         size="xs"
                         variant="ghost"
                         onClick={() => actions.navigate("chat")}
                       >
-                        全部对话
+                        {t("overview.allChats")}
                         <ChevronRight className="size-3.5 text-faint" />
                       </Button>
                     </div>
@@ -792,7 +840,7 @@ export function OverviewView() {
                           <MessageSquare className="size-3.5 shrink-0 text-faint" />
                           <div className="min-w-0 flex-1">
                             <p className="truncate text-[13px] font-medium text-ink">
-                              {chat.title || "未命名对话"}
+                              {chat.title || t("overview.untitledChat")}
                             </p>
                             <p className="mt-0.5 truncate text-[11.5px] text-faint">
                               {ROLE_LABELS[chat.agentRole] ?? chat.agentRole}
@@ -813,7 +861,9 @@ export function OverviewView() {
             {runs.length > 0 ? (
               <section>
                 <div className="flex items-center justify-between px-6 py-4">
-                  <h2 className="text-[13.5px] font-medium text-ink">最近运行</h2>
+                  <h2 className="text-[13.5px] font-medium text-ink">
+                    {t("overview.recentRuns")}
+                  </h2>
                   <span className="font-mono text-[12px] text-faint tabular-nums">
                     {runs.length}
                   </span>

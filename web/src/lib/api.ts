@@ -4,6 +4,7 @@
  * at the boundary so a partial payload degrades instead of crashing the UI.
  */
 
+import { t } from "./i18n";
 import type {
   AskEntry,
   DoctorReport,
@@ -125,7 +126,7 @@ async function request(path: string, options: RequestOptions = {}): Promise<unkn
     response = await fetch(`${API_BASE}${path}`, init);
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw error;
-    throw new ApiError(0, path, "无法连接 Flint 服务", error);
+    throw new ApiError(0, path, t("api.cannotConnect"), error);
   }
 
   const text = await response.text();
@@ -150,7 +151,7 @@ async function request(path: string, options: RequestOptions = {}): Promise<unkn
 }
 
 function expectRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!isRecord(value)) throw new ApiError(200, path, "响应格式不符合 Flint 契约", value);
+  if (!isRecord(value)) throw new ApiError(200, path, t("api.invalidContract"), value);
   return value;
 }
 
@@ -178,7 +179,7 @@ export function normalizeRunDetail(raw: unknown, path: string): RunDetail {
   const record = expectRecord(raw, path);
   const summary = record.summary;
   if (!isRecord(summary) || typeof summary.runId !== "string") {
-    throw new ApiError(200, path, "运行详情缺少 summary", raw);
+    throw new ApiError(200, path, t("api.missingField", { field: "summary" }), raw);
   }
   return {
     summary: summary as unknown as RunSummary,
@@ -205,7 +206,7 @@ export function normalizeRuns(raw: unknown): RunSummary[] {
 function normalizeStartRun(raw: unknown, path: string): StartRunResponse {
   const record = expectRecord(raw, path);
   if (typeof record.runId !== "string" || !record.runId) {
-    throw new ApiError(200, path, "响应缺少 runId", raw);
+    throw new ApiError(200, path, t("api.missingField", { field: "runId" }), raw);
   }
   return {
     runId: record.runId,
@@ -223,7 +224,7 @@ function normalizeVerification(raw: unknown, path: string): VerificationRecord {
       ? record.result
       : record;
   if (typeof inner.verdict !== "string") {
-    throw new ApiError(200, path, "验证响应缺少 verdict", raw);
+    throw new ApiError(200, path, t("api.missingField", { field: "verdict" }), raw);
   }
   return inner as unknown as VerificationRecord;
 }
@@ -232,7 +233,7 @@ function normalizeAsk(raw: unknown, path: string, claimId: string): AskClaimResp
   const record = expectRecord(raw, path);
   const entry = (isRecord(record.entry) ? record.entry : record) as unknown as AskEntry;
   if (typeof entry.answer !== "string") {
-    throw new ApiError(200, path, "追问响应缺少 answer", raw);
+    throw new ApiError(200, path, t("api.missingField", { field: "answer" }), raw);
   }
   return {
     claimId: typeof record.claimId === "string" ? record.claimId : claimId,
@@ -249,7 +250,7 @@ function normalizeBlackboardFile(raw: unknown, relPath: string, path: string): B
       : typeof record.text === "string"
         ? record.text
         : null;
-  if (content === null) throw new ApiError(200, path, "审计文件响应缺少内容", raw);
+  if (content === null) throw new ApiError(200, path, t("api.missingField", { field: "content" }), raw);
   return {
     relPath: typeof record.relPath === "string" ? record.relPath : relPath,
     content,
@@ -260,12 +261,12 @@ function normalizeConfig(raw: unknown, path: string): ConfigResponse {
   const record = expectRecord(raw, path);
   const config = record.config;
   if (!isRecord(config) || !isRecord(config.roles)) {
-    throw new ApiError(200, path, "配置响应缺少 roles", raw);
+    throw new ApiError(200, path, t("api.missingField", { field: "roles" }), raw);
   }
   const roles = config.roles as Record<string, unknown>;
   for (const role of ["lead", "investigator", "adversary", "verifier"] satisfies RoleName[]) {
     if (!isRecord(roles[role])) {
-      throw new ApiError(200, path, `配置响应缺少角色 ${role}`, raw);
+      throw new ApiError(200, path, t("api.missingField", { field: `roles.${role}` }), raw);
     }
   }
   return {
@@ -305,10 +306,10 @@ function normalizeSkills(raw: unknown, path: string): SkillsResponse {
 
 function normalizeChatSession(raw: unknown, path: string): ChatSessionDetail {
   const record = expectRecord(raw, path);
-  if (typeof record.id !== "string") throw new ApiError(200, path, "会话响应缺少 id", raw);
+  if (typeof record.id !== "string") throw new ApiError(200, path, t("api.missingField", { field: "id" }), raw);
   return {
     ...(record as unknown as ChatSessionDetail),
-    title: typeof record.title === "string" ? record.title : "新对话",
+    title: typeof record.title === "string" ? record.title : t("api.newChatDefault"),
     createdAt: typeof record.createdAt === "string" ? record.createdAt : new Date().toISOString(),
     updatedAt: typeof record.updatedAt === "string" ? record.updatedAt : new Date().toISOString(),
     messageCount: typeof record.messageCount === "number" ? record.messageCount : 0,
@@ -434,7 +435,7 @@ export const api = {
     const path = `/runs/${encodeURIComponent(runId)}/steer`;
     const record = expectRecord(await request(path, { method: "POST", body }), path);
     if (typeof record.delivered !== "string") {
-      throw new ApiError(200, path, "指令响应缺少 delivered", record);
+      throw new ApiError(200, path, t("api.missingField", { field: "delivered" }), record);
     }
     return record as unknown as SteerResponse;
   },
@@ -475,7 +476,7 @@ export const api = {
   async importGitProject(body: ImportGitProjectRequest): Promise<ImportGitProjectResponse> {
     const path = "/projects/import-git";
     const record = expectRecord(await request(path, { method: "POST", body }), path);
-    if (!isRecord(record.project)) throw new ApiError(200, path, "项目响应缺少 project", record);
+    if (!isRecord(record.project)) throw new ApiError(200, path, t("api.missingField", { field: "project" }), record);
     return {
       project: record.project as unknown as ProjectRecord,
       alreadyExisted: record.alreadyExisted === true,
@@ -511,7 +512,7 @@ export const api = {
   async syncProject(id: string, body: SyncGitProjectRequest = {}): Promise<SyncGitProjectResponse> {
     const path = `/projects/${encodeURIComponent(id)}/sync`;
     const record = expectRecord(await request(path, { method: "POST", body }), path);
-    if (!isRecord(record.project)) throw new ApiError(200, path, "同步响应缺少 project", record);
+    if (!isRecord(record.project)) throw new ApiError(200, path, t("api.missingField", { field: "project" }), record);
     return {
       project: record.project as unknown as ProjectRecord,
       branch: typeof record.branch === "string" ? record.branch : undefined,
@@ -547,7 +548,7 @@ export const api = {
           input.onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
         }
       };
-      xhr.onerror = () => reject(new ApiError(0, route, "上传失败，请检查服务连接"));
+      xhr.onerror = () => reject(new ApiError(0, route, t("api.uploadFailed")));
       xhr.onabort = () => reject(new DOMException("Upload aborted", "AbortError"));
       xhr.onload = () => {
         let body: unknown;
@@ -569,14 +570,14 @@ export const api = {
     });
 
     const record = expectRecord(parsed, route);
-    if (!isRecord(record.project)) throw new ApiError(200, route, "项目响应缺少 project", record);
+    if (!isRecord(record.project)) throw new ApiError(200, route, t("api.missingField", { field: "project" }), record);
     return record.project as unknown as ProjectRecord;
   },
 
   async updateProject(id: string, body: UpdateProjectRequest): Promise<ProjectRecord> {
     const path = `/projects/${encodeURIComponent(id)}`;
     const record = expectRecord(await request(path, { method: "PUT", body }), path);
-    if (!isRecord(record.project)) throw new ApiError(200, path, "项目响应缺少 project", record);
+    if (!isRecord(record.project)) throw new ApiError(200, path, t("api.missingField", { field: "project" }), record);
     return record.project as unknown as ProjectRecord;
   },
 
@@ -647,7 +648,7 @@ export const api = {
     const query = `?path=${encodeURIComponent(filePath)}`;
     const record = expectRecord(await request(`${path}${query}`, { signal }), path);
     if (typeof record.content !== "string") {
-      throw new ApiError(200, path, "技能文件响应缺少内容", record);
+      throw new ApiError(200, path, t("api.missingField", { field: "content" }), record);
     }
     return {
       path: typeof record.path === "string" ? record.path : filePath,
@@ -699,7 +700,7 @@ export const api = {
     const path = `/chats/${encodeURIComponent(id)}/messages`;
     const record = expectRecord(await request(path, { method: "POST", body }), path);
     const session = normalizeChatSession(record.session, path);
-    if (!isRecord(record.reply)) throw new ApiError(200, path, "对话响应缺少 reply", record);
+    if (!isRecord(record.reply)) throw new ApiError(200, path, t("api.missingField", { field: "reply" }), record);
     return { session, reply: record.reply as unknown as SendChatMessageResponse["reply"] };
   },
 };

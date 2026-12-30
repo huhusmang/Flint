@@ -14,6 +14,7 @@ import {
   type EvidenceTier,
 } from "../../lib/derive";
 import { formatAgentRuntime, isAgentActive } from "../../lib/format";
+import { t, useI18n } from "../../lib/i18n";
 import { compactHostPaths } from "../../lib/paths";
 import { useNow } from "../../lib/useNow";
 import type { RunDetail } from "../../types/contract";
@@ -37,13 +38,13 @@ const MAX_ZOOM = 2;
 
 type ColumnId = "lead" | "investigator" | "claim" | "adversary" | "provisioner" | "verifier";
 
-const COLUMNS: Array<{ id: ColumnId; label: string }> = [
-  { id: "lead", label: ROLE_LABELS.lead },
-  { id: "investigator", label: ROLE_LABELS.investigator },
-  { id: "claim", label: "候选漏洞" },
-  { id: "adversary", label: ROLE_LABELS.adversary },
-  { id: "provisioner", label: ROLE_LABELS.provisioner },
-  { id: "verifier", label: ROLE_LABELS.verifier },
+const COLUMN_IDS: readonly ColumnId[] = [
+  "lead",
+  "investigator",
+  "claim",
+  "adversary",
+  "provisioner",
+  "verifier",
 ];
 
 const ROLE_ICON: Record<RoleName, LucideIcon> = {
@@ -115,7 +116,7 @@ function byCreated(a: AgentTaskRecord, b: AgentTaskRecord): number {
 }
 
 /** Layered L→R causal DAG: lead → investigator → claim → adversary / verifier. */
-function buildGraph(detail: RunDetail, hideCancelled: boolean): MapGraph {
+function buildGraph(detail: RunDetail, hideCancelled: boolean, translate: typeof t = t): MapGraph {
   const lead = leadNode(detail);
   const children = detail.agents.filter(
     (agent) => agent.role !== "lead" && !(hideCancelled && agent.status === "cancelled"),
@@ -150,17 +151,18 @@ function buildGraph(detail: RunDetail, hideCancelled: boolean): MapGraph {
     verifier: verifiers.map((agent) => ({ agent })),
   };
 
-  const activeColumns = COLUMNS.filter((column) => grouped[column.id].length > 0);
-  const maxRows = Math.max(1, ...activeColumns.map((column) => grouped[column.id].length));
+  const activeColumns = COLUMN_IDS.filter((id) => grouped[id].length > 0);
+  const maxRows = Math.max(1, ...activeColumns.map((id) => grouped[id].length));
 
   const nodes: MapNode[] = [];
   const columns: MapGraph["columns"] = [];
 
-  activeColumns.forEach((column, columnIndex) => {
-    const entries = grouped[column.id];
+  activeColumns.forEach((columnId, columnIndex) => {
+    const entries = grouped[columnId];
     const x = PADDING + columnIndex * (NODE_W + COL_GAP);
     const offset = (maxRows - entries.length) / 2;
-    columns.push({ id: column.id, label: column.label, x, count: entries.length });
+    const label = columnId === "claim" ? translate("live.board.tab.claims") : ROLE_LABELS[columnId];
+    columns.push({ id: columnId, label, x, count: entries.length });
     entries.forEach((entry, row) => {
       nodes.push({
         id: entry.agent ? agentNodeId(entry.agent) : claimNodeId(entry.claim as ClaimRecord),
@@ -215,6 +217,7 @@ function edgePath(from: MapNode, to: MapNode): string {
 }
 
 function AgentNodeBody({ agent, now }: { agent: AgentTaskRecord; now: number }) {
+  const { t: translate } = useI18n();
   const Icon = ROLE_ICON[agent.role];
   return (
     <>
@@ -227,7 +230,11 @@ function AgentNodeBody({ agent, now }: { agent: AgentTaskRecord; now: number }) 
       <div className="mt-1 flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-faint">
         <span className="truncate">{formatAgentRuntime(agent, now)}</span>
         <span aria-hidden="true">·</span>
-        <span>{agent.turns} 轮</span>
+        <span>
+          {translate(agent.turns === 1 ? "live.turnSingular" : "live.turnPlural", {
+            count: agent.turns,
+          })}
+        </span>
       </div>
     </>
   );
@@ -240,6 +247,7 @@ function AgentOutcomePill({
   agent: AgentTaskRecord;
   outcome: { verdict?: AdversaryVerdict; verification?: VerificationVerdict } | undefined;
 }) {
+  const { t: translate } = useI18n();
   if (agent.role === "lead") {
     const state = agent.workState ?? "working";
     return (
@@ -251,14 +259,14 @@ function AgentOutcomePill({
   if (agent.status === "cancelled") {
     return (
       <Pill tone="neutral" className="shrink-0">
-        已取消
+        {translate("childStatus.cancelled")}
       </Pill>
     );
   }
   if (agent.status === "failed") {
     return (
       <Pill tone="danger" className="shrink-0">
-        失败
+        {translate("childStatus.failed")}
       </Pill>
     );
   }
@@ -280,21 +288,21 @@ function AgentOutcomePill({
     return (
       <Pill tone="info" className="shrink-0">
         <LiveDot tone="info" />
-        运行中
+        {translate("childStatus.running")}
       </Pill>
     );
   }
   if (agent.status === "queued") {
     return (
       <Pill tone="neutral" className="shrink-0">
-        排队中
+        {translate("format.queued")}
       </Pill>
     );
   }
   if (agent.status === "completed") {
     return (
       <Pill tone="ok" className="shrink-0">
-        已完成
+        {translate("leadState.completed")}
       </Pill>
     );
   }
@@ -312,6 +320,7 @@ export function ExecutionMap({
   onSelectAgent: (agentId: string) => void;
   onOpenClaim: (claimId: string) => void;
 }) {
+  const { t: translate } = useI18n();
   const [hideCancelled, setHideCancelled] = useState(false);
   const [hoverId, setHoverId] = useState<string | null>(null);
   const [transform, setTransform] = useState({ x: 0, y: 0, k: 1 });
@@ -323,7 +332,7 @@ export function ExecutionMap({
     null,
   );
 
-  const graph = useMemo(() => buildGraph(detail, hideCancelled), [detail, hideCancelled]);
+  const graph = useMemo(() => buildGraph(detail, hideCancelled, translate), [detail, hideCancelled, translate]);
   const nodeById = useMemo(() => new Map(graph.nodes.map((node) => [node.id, node])), [graph.nodes]);
 
   const verdictByAgent = useMemo(() => {
@@ -475,7 +484,7 @@ export function ExecutionMap({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center gap-3 border-b border-line px-4 py-2">
-        <div role="group" aria-label="节点筛选" className="flex items-center gap-1 rounded-full bg-subtle p-0.5">
+        <div role="group" aria-label={translate("live.map.filterAria")} className="flex items-center gap-1 rounded-full bg-subtle p-0.5">
           <button
             type="button"
             aria-pressed={!hideCancelled}
@@ -485,7 +494,7 @@ export function ExecutionMap({
               !hideCancelled ? "bg-elevated font-medium text-ink ring-1 ring-line" : "text-muted hover:text-ink",
             )}
           >
-            全部
+            {translate("live.map.filterAll")}
           </button>
           <button
             type="button"
@@ -496,7 +505,9 @@ export function ExecutionMap({
               hideCancelled ? "bg-elevated font-medium text-ink ring-1 ring-line" : "text-muted hover:text-ink",
             )}
           >
-            隐藏已取消{cancelledCount > 0 ? ` · ${cancelledCount}` : ""}
+            {cancelledCount > 0
+              ? translate("live.map.hideCancelledCount", { count: cancelledCount })
+              : translate("live.map.hideCancelled")}
           </button>
         </div>
 
@@ -505,7 +516,7 @@ export function ExecutionMap({
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
-            aria-label="缩小"
+            aria-label={translate("live.map.zoomOut")}
             onClick={() => zoomBy(1 / 1.2)}
             className="flint-focus flex size-7 items-center justify-center rounded-md text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
           >
@@ -516,7 +527,7 @@ export function ExecutionMap({
           </span>
           <button
             type="button"
-            aria-label="放大"
+            aria-label={translate("live.map.zoomIn")}
             onClick={() => zoomBy(1.2)}
             className="flint-focus flex size-7 items-center justify-center rounded-md text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
           >
@@ -528,7 +539,7 @@ export function ExecutionMap({
             className="flint-focus inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] text-muted transition-colors duration-150 hover:bg-hover hover:text-ink"
           >
             <Maximize2 className="size-3.5" />
-            适应画布
+            {translate("live.map.fitToView")}
           </button>
           <button
             type="button"

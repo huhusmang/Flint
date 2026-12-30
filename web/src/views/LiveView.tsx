@@ -23,6 +23,7 @@ import { SideChatDrawer } from "../components/SideChatDrawer";
 import { PageHeader } from "../components/ui/PageHeader";
 import { Button, EmptyState, ErrorNotice, Skeleton, Tabs, cx } from "../components/ui/primitives";
 import { agentDisplayTitle, isRunLive, leadNode } from "../lib/derive";
+import { useI18n } from "../lib/i18n";
 import { useApp, type LiveCenterTab } from "../lib/store";
 import { useMediaQuery } from "../lib/useMediaQuery";
 import type { AgentTaskRecord, RoleName } from "../types/domain";
@@ -30,17 +31,9 @@ import type { AgentTaskRecord, RoleName } from "../types/domain";
 type NarrowPane = "agents" | "center";
 
 /** Global-scope tabs only: a single node never masquerades as a global view. */
-const GLOBAL_TABS: Array<{ id: LiveCenterTab; label: string }> = [
-  { id: "map", label: "执行拓扑" },
-  { id: "timeline", label: "全局事件流" },
-  { id: "board", label: "审计产物" },
-  { id: "report", label: "审计报告" },
-];
+const GLOBAL_TAB_IDS = ["map", "timeline", "board", "report"] as const satisfies readonly LiveCenterTab[];
 
-const NARROW_TABS: Array<{ id: NarrowPane; label: string }> = [
-  { id: "agents", label: "执行节点" },
-  { id: "center", label: "运行工作区" },
-];
+const NARROW_TAB_IDS: readonly NarrowPane[] = ["agents", "center"];
 
 const ROLE_ICON: Record<RoleName, LucideIcon> = {
   lead: Compass,
@@ -50,12 +43,13 @@ const ROLE_ICON: Record<RoleName, LucideIcon> = {
   verifier: FlaskConical,
 };
 
-/** The header every non-detail state shares, so `运行` never loses its 52px grammar. */
+/** The header every non-detail state shares, so the live view never loses its 52px grammar. */
 function IdleHeader() {
   const { state, actions } = useApp();
+  const { t } = useI18n();
   return (
     <PageHeader
-      title="运行"
+      title={t("nav.live")}
       actions={
         <>
           <Button
@@ -65,10 +59,10 @@ function IdleHeader() {
             loading={state.runsLoading}
             onClick={() => void actions.refreshRuns()}
           >
-            刷新
+            {t("action.refresh")}
           </Button>
           <Button size="sm" variant="primary" onClick={() => actions.openNewAudit()}>
-            新建审计
+            {t("action.newAudit")}
           </Button>
         </>
       }
@@ -78,6 +72,7 @@ function IdleHeader() {
 
 export function LiveView() {
   const { state, actions } = useApp();
+  const { locale, t } = useI18n();
   const wide = useMediaQuery("(min-width: 1200px)");
   const [pane, setPane] = useState<NarrowPane>("center");
   const [sideChatOpen, setSideChatOpen] = useState(false);
@@ -97,9 +92,20 @@ export function LiveView() {
   }, [detail?.summary.runId]);
 
   const selectedAgent = useMemo(() => {
+    void locale;
     if (!detail || state.liveAgentId === null) return null;
     return detail.agents.find((agent) => agent.agentId === state.liveAgentId) ?? leadNode(detail);
-  }, [detail, state.liveAgentId]);
+  }, [detail, state.liveAgentId, locale]);
+
+  const globalTabs = useMemo(
+    () => GLOBAL_TAB_IDS.map((id) => ({ id, label: t(`live.tab.${id}` as const) })),
+    [t],
+  );
+
+  const narrowTabs = useMemo(
+    () => NARROW_TAB_IDS.map((id) => ({ id, label: t(`live.narrow.${id}` as const) })),
+    [t],
+  );
 
   if (state.detailError) {
     return (
@@ -118,7 +124,7 @@ export function LiveView() {
         <div className="flex h-full min-h-0 flex-col">
           <IdleHeader />
           <div className="flex min-h-0 flex-1 items-center justify-center">
-            <EmptyState icon={<Activity className="size-6" />} title="还没有审计运行" />
+            <EmptyState icon={<Activity className="size-6" />} title={t("live.empty.noRuns")} />
           </div>
         </div>
       );
@@ -166,7 +172,7 @@ export function LiveView() {
       <div className="flex h-9 shrink-0 items-center gap-3 border-b border-line px-4">
         <Tabs
           compact
-          items={GLOBAL_TABS.map((tab) =>
+          items={globalTabs.map((tab) =>
             tab.id === "timeline"
               ? { ...tab, count: state.timeline.length }
               : tab.id === "board"
@@ -199,8 +205,8 @@ export function LiveView() {
               </button>
               <button
                 type="button"
-                aria-label="针对此节点侧边追问"
-                title="针对此节点侧边追问"
+                aria-label={t("live.context.sideChatAria")}
+                title={t("live.context.sideChatAria")}
                 onClick={() => {
                   setSideChatAgent(contextAgent);
                   setSideChatOpen(true);
@@ -211,7 +217,7 @@ export function LiveView() {
               </button>
               <button
                 type="button"
-                aria-label="清除节点选择，返回全局视图"
+                aria-label={t("live.context.clearSelectionAria")}
                 onClick={clearSelection}
                 className="flint-focus flex size-4 shrink-0 items-center justify-center rounded text-faint transition-colors duration-150 hover:bg-hover hover:text-ink"
               >
@@ -280,7 +286,7 @@ export function LiveView() {
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="shrink-0 border-b border-line px-4">
-            <Tabs items={NARROW_TABS} value={pane} onChange={setPane} />
+            <Tabs items={narrowTabs} value={pane} onChange={setPane} />
           </div>
           <div className="min-h-0 flex-1 overflow-hidden">
             {pane === "agents" ? tree : center}

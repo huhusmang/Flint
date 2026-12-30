@@ -15,6 +15,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { isRunLive } from "../lib/derive";
+import { useI18n, type MessageKey } from "../lib/i18n";
 import { latestProjectRuns } from "../lib/projectDisplay";
 import { VIEW_PATHS } from "../lib/router";
 import { useApp, type ViewId } from "../lib/store";
@@ -34,34 +35,29 @@ export function FlintMark({ className }: { className?: string }) {
 
 interface NavItem {
   id: ViewId;
-  label: string;
+  labelKey: MessageKey;
   icon: LucideIcon;
   shortcut: string;
   group: "workbench" | "config";
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: "overview", label: "概览", icon: LayoutDashboard, shortcut: "1", group: "workbench" },
-  { id: "projects", label: "项目", icon: FolderGit, shortcut: "2", group: "workbench" },
-  { id: "chat", label: "对话", icon: MessageSquare, shortcut: "3", group: "workbench" },
-  { id: "live", label: "运行", icon: Activity, shortcut: "4", group: "workbench" },
-  { id: "findings", label: "漏洞", icon: ShieldAlert, shortcut: "5", group: "workbench" },
-  { id: "providers", label: "模型配置", icon: Plug, shortcut: "6", group: "config" },
-  { id: "roles", label: "Agent 角色", icon: Users, shortcut: "7", group: "config" },
-  { id: "skills", label: "技能管理", icon: Blocks, shortcut: "8", group: "config" },
-  { id: "doctor", label: "环境检查", icon: Stethoscope, shortcut: "9", group: "config" },
+  { id: "overview", labelKey: "nav.overview", icon: LayoutDashboard, shortcut: "1", group: "workbench" },
+  { id: "projects", labelKey: "nav.projects", icon: FolderGit, shortcut: "2", group: "workbench" },
+  { id: "chat", labelKey: "nav.chat", icon: MessageSquare, shortcut: "3", group: "workbench" },
+  { id: "live", labelKey: "nav.live", icon: Activity, shortcut: "4", group: "workbench" },
+  { id: "findings", labelKey: "nav.findings", icon: ShieldAlert, shortcut: "5", group: "workbench" },
+  { id: "providers", labelKey: "nav.providers", icon: Plug, shortcut: "6", group: "config" },
+  { id: "roles", labelKey: "nav.roles", icon: Users, shortcut: "7", group: "config" },
+  { id: "skills", labelKey: "nav.skills", icon: Blocks, shortcut: "8", group: "config" },
+  { id: "doctor", labelKey: "nav.doctor", icon: Stethoscope, shortcut: "9", group: "config" },
 ];
 
-const GROUP_LABELS: Record<NavItem["group"], string> = {
-  workbench: "工作台",
-  config: "配置",
-};
-
-const CONNECTION_LABEL: Record<WsStatus, string> = {
-  open: "已连接",
-  connecting: "连接中",
-  reconnecting: "重连中",
-  closed: "已断开",
+const CONNECTION_KEY: Record<WsStatus, MessageKey> = {
+  open: "conn.open",
+  connecting: "conn.connecting",
+  reconnecting: "conn.reconnecting",
+  closed: "conn.closed",
 };
 
 const CONNECTION_TONE = {
@@ -80,6 +76,7 @@ export function NavRail({
 }) {
   const { state, actions } = useApp();
   const { theme, setTheme } = useTheme();
+  const { locale, setLocale, toggleLocale, t } = useI18n();
 
   const confirmedTotal = latestProjectRuns(state.runs, state.projects).reduce((total, run) => total + run.confirmedCount, 0);
   const liveRunCount = state.runs.filter(isRunLive).length;
@@ -87,6 +84,7 @@ export function NavRail({
 
   const renderItem = (item: NavItem) => {
     const Icon = item.icon;
+    const label = t(item.labelKey);
     const active = state.view === item.id;
     const confirmed = item.id === "findings" && confirmedTotal > 0 ? confirmedTotal : null;
     const liveCount = item.id === "live" && liveRunCount > 0 ? liveRunCount : null;
@@ -103,11 +101,11 @@ export function NavRail({
           }}
           title={
             liveCount
-              ? `运行：当前有 ${liveCount} 项审计正在执行`
+              ? t("nav.liveTooltip", { count: liveCount })
               : confirmed
-                ? `漏洞：各项目最近一次已完成或进行中的运行，共 ${confirmed} 项已确认`
+                ? t("nav.findingsTooltip", { count: confirmed })
                 : collapsed
-                  ? `${item.label}（${item.shortcut}）`
+                  ? t("nav.collapsedItemTooltip", { label, shortcut: item.shortcut })
                   : undefined
           }
           aria-current={active ? "page" : undefined}
@@ -124,7 +122,7 @@ export function NavRail({
               <LiveDot tone="info" />
             </span>
           ) : null}
-          {collapsed ? null : <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>}
+          {collapsed ? null : <span className="min-w-0 flex-1 truncate text-left">{label}</span>}
           {collapsed ? null : liveCount !== null ? (
             <Pill tone="info" className="font-mono tabular-nums">
               <LiveDot tone="info" />
@@ -142,7 +140,7 @@ export function NavRail({
 
   return (
     <nav
-      aria-label="主导航"
+      aria-label={t("nav.mainAria")}
       className={cx(
         "flex h-full shrink-0 flex-col border-r border-line bg-subtle transition-[width] duration-200",
         collapsed ? "w-[56px]" : "w-[224px]",
@@ -159,7 +157,7 @@ export function NavRail({
             actions.navigate("overview");
           }}
           className="flint-focus flex min-w-0 items-center gap-2 rounded-lg py-1 text-left"
-          aria-label="Flint 首页"
+          aria-label={t("nav.homeAria")}
         >
           <FlintMark className="size-6 shrink-0" />
           {collapsed ? null : (
@@ -167,7 +165,7 @@ export function NavRail({
           )}
         </a>
         {collapsed ? null : (
-          <IconButton label="收起导航" size="sm" className="ml-auto" onClick={onToggleCollapse}>
+          <IconButton label={t("nav.collapse")} size="sm" className="ml-auto" onClick={onToggleCollapse}>
             <PanelLeftClose className="size-4" />
           </IconButton>
         )}
@@ -175,7 +173,7 @@ export function NavRail({
 
       {collapsed ? (
         <div className="flex shrink-0 flex-col items-center gap-1 px-2">
-          <IconButton label="展开导航" size="sm" onClick={onToggleCollapse}>
+          <IconButton label={t("nav.expand")} size="sm" onClick={onToggleCollapse}>
             <PanelLeftOpen className="size-4" />
           </IconButton>
         </div>
@@ -185,7 +183,9 @@ export function NavRail({
         {(["workbench", "config"] as const).map((group) => (
           <div key={group} className="mb-5 last:mb-0">
             {collapsed ? null : (
-              <p className="mb-1 px-2 text-[11.5px] font-medium text-faint">{GROUP_LABELS[group]}</p>
+              <p className="mb-1 px-2 text-[11.5px] font-medium text-faint">
+                {t(`nav.group.${group}` as const)}
+              </p>
             )}
             <ul className="space-y-0.5">{NAV_ITEMS.filter((item) => item.group === group).map(renderItem)}</ul>
           </div>
@@ -196,21 +196,24 @@ export function NavRail({
         {degraded ? (
           <div
             className={cx("flex items-center gap-2 px-1", collapsed && "justify-center px-0")}
-            title={CONNECTION_LABEL[state.connection]}
+            title={t(CONNECTION_KEY[state.connection])}
           >
             <LiveDot tone={CONNECTION_TONE[state.connection]} pulse={state.connection === "reconnecting"} />
             {collapsed ? null : (
               <span className="min-w-0 flex-1 truncate text-[12px] text-muted">
-                {CONNECTION_LABEL[state.connection]}
+                {t(CONNECTION_KEY[state.connection])}
               </span>
             )}
           </div>
         ) : null}
 
         {collapsed ? (
-          <div className={cx("flex justify-center", degraded && "mt-2")}>
+          <div className={cx("flex flex-col items-center gap-1.5", degraded && "mt-2")}>
+            <IconButton label={t("lang.switchAria")} size="sm" onClick={toggleLocale}>
+              <span className="font-mono text-[11px] font-semibold">{locale === "zh" ? "中" : "EN"}</span>
+            </IconButton>
             <IconButton
-              label={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
+              label={theme === "dark" ? t("theme.switchToLight") : t("theme.switchToDark")}
               size="sm"
               onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
             >
@@ -218,46 +221,79 @@ export function NavRail({
             </IconButton>
           </div>
         ) : (
-          <div
-            role="radiogroup"
-            aria-label="主题"
-            className={cx(
-              "grid grid-cols-2 gap-1 rounded-lg border border-line bg-canvas p-1",
-              degraded && "mt-2.5",
-            )}
-          >
-            <button
-              type="button"
-              role="radio"
-              aria-checked={theme === "light"}
-              aria-label="浅色主题"
-              onClick={() => setTheme("light")}
-              className={cx(
-                "flint-focus inline-flex h-7 items-center justify-center gap-1.5 rounded-md text-[12px] transition-[background-color,color,box-shadow] duration-150",
-                theme === "light"
-                  ? "bg-subtle font-medium text-ink shadow-card ring-1 ring-line"
-                  : "text-muted hover:text-ink",
-              )}
+          <div className={cx("space-y-2", degraded && "mt-2.5")}>
+            <div
+              role="radiogroup"
+              aria-label={t("lang.groupAria")}
+              className="grid grid-cols-2 gap-1 rounded-lg border border-line bg-canvas p-1"
             >
-              <Sun className="size-3.5" />
-              浅色
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={theme === "dark"}
-              aria-label="深色主题"
-              onClick={() => setTheme("dark")}
-              className={cx(
-                "flint-focus inline-flex h-7 items-center justify-center gap-1.5 rounded-md text-[12px] transition-[background-color,color,box-shadow] duration-150",
-                theme === "dark"
-                  ? "bg-subtle font-medium text-ink shadow-card ring-1 ring-line"
-                  : "text-muted hover:text-ink",
-              )}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={locale === "en"}
+                onClick={() => setLocale("en")}
+                className={cx(
+                  "flint-focus inline-flex h-7 items-center justify-center rounded-md text-[12px] transition-[background-color,color,box-shadow] duration-150",
+                  locale === "en"
+                    ? "bg-subtle font-medium text-ink shadow-card ring-1 ring-line"
+                    : "text-muted hover:text-ink",
+                )}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={locale === "zh"}
+                onClick={() => setLocale("zh")}
+                className={cx(
+                  "flint-focus inline-flex h-7 items-center justify-center rounded-md text-[12px] transition-[background-color,color,box-shadow] duration-150",
+                  locale === "zh"
+                    ? "bg-subtle font-medium text-ink shadow-card ring-1 ring-line"
+                    : "text-muted hover:text-ink",
+                )}
+              >
+                中文
+              </button>
+            </div>
+            <div
+              role="radiogroup"
+              aria-label={t("theme.groupAria")}
+              className="grid grid-cols-2 gap-1 rounded-lg border border-line bg-canvas p-1"
             >
-              <Moon className="size-3.5" />
-              深色
-            </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={theme === "light"}
+                aria-label={t("theme.lightAria")}
+                onClick={() => setTheme("light")}
+                className={cx(
+                  "flint-focus inline-flex h-7 items-center justify-center gap-1.5 rounded-md text-[12px] transition-[background-color,color,box-shadow] duration-150",
+                  theme === "light"
+                    ? "bg-subtle font-medium text-ink shadow-card ring-1 ring-line"
+                    : "text-muted hover:text-ink",
+                )}
+              >
+                <Sun className="size-3.5" />
+                {t("theme.light")}
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={theme === "dark"}
+                aria-label={t("theme.darkAria")}
+                onClick={() => setTheme("dark")}
+                className={cx(
+                  "flint-focus inline-flex h-7 items-center justify-center gap-1.5 rounded-md text-[12px] transition-[background-color,color,box-shadow] duration-150",
+                  theme === "dark"
+                    ? "bg-subtle font-medium text-ink shadow-card ring-1 ring-line"
+                    : "text-muted hover:text-ink",
+                )}
+              >
+                <Moon className="size-3.5" />
+                {t("theme.dark")}
+              </button>
+            </div>
           </div>
         )}
       </div>

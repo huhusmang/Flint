@@ -21,6 +21,7 @@ import {
   formatUsd,
   shortId,
 } from "../../lib/format";
+import { useI18n } from "../../lib/i18n";
 import { runProjectName, runProjectSubtitle } from "../../lib/projectDisplay";
 import { buildRunPopoverGroups } from "../../lib/runMenu";
 import { useApp } from "../../lib/store";
@@ -45,6 +46,7 @@ export function RunStatusBar({
   onOpenSideChat?: () => void;
 }) {
   const { state, actions } = useApp();
+  const { t } = useI18n();
   const [confirmAbort, setConfirmAbort] = useState(false);
   const [aborting, setAborting] = useState(false);
   const [freshOpen, setFreshOpen] = useState(false);
@@ -67,7 +69,7 @@ export function RunStatusBar({
   );
   const budgetWarningRole = budgetWarningAgent
     ? ROLE_LABELS[budgetWarningAgent.role]
-    : "子代理";
+    : t("live.budgetScope.child");
   const terminalReason =
     summary.status === "failed" || summary.status === "aborted"
       ? (summary.error ?? detail.agents.find((agent) => agent.role === "lead")?.error)?.trim() || null
@@ -76,11 +78,11 @@ export function RunStatusBar({
   const abort = async () => {
     setAborting(true);
     try {
-      await api.abortRun(summary.runId, "工作台人工中止");
-      actions.notify("warn", "已请求中止");
+      await api.abortRun(summary.runId, t("live.statusBar.abortReason"));
+      actions.notify("warn", t("live.statusBar.abortRequested"));
       setConfirmAbort(false);
     } catch (cause) {
-      actions.notify("danger", "中止失败", errorMessage(cause));
+      actions.notify("danger", t("live.statusBar.abortFailed"), errorMessage(cause));
     } finally {
       setAborting(false);
     }
@@ -104,16 +106,21 @@ export function RunStatusBar({
   return (
     <>
       <PageHeader
-        title="运行"
+        title={t("nav.live")}
         controls={
           <>
-            <PopoverMenu label="选择审计运行" groups={runGroups} width={360} searchPlaceholder="搜索运行…">
+            <PopoverMenu
+              label={t("live.statusBar.selectRunAria")}
+              groups={runGroups}
+              width={360}
+              searchPlaceholder={t("live.statusBar.searchRunsPlaceholder")}
+            >
               {({ ref, open, toggle }) => (
                 <PopoverPill
                   triggerRef={ref}
                   open={open}
                   onToggle={toggle}
-                  label="选择审计运行"
+                  label={t("live.statusBar.selectRunAria")}
                   icon={<FolderGit className="size-3.5" />}
                   mono
                 >
@@ -135,10 +142,10 @@ export function RunStatusBar({
               icon={<RefreshCw className="size-3.5" />}
               onClick={() => actions.refreshDetail()}
             >
-              刷新
+              {t("action.refresh")}
             </Button>
             <Button size="sm" variant="ghost" onClick={() => setFreshOpen(true)}>
-              重新扫描
+              {t("live.statusBar.freshScan")}
             </Button>
             <Button
               size="sm"
@@ -147,16 +154,16 @@ export function RunStatusBar({
               disabled={live}
               onClick={() => setResumeOpen(true)}
             >
-              继续运行
+              {t("live.statusBar.resume")}
             </Button>
             {live ? (
               confirmAbort ? (
                 <>
                   <Button size="sm" variant="danger" loading={aborting} onClick={() => void abort()}>
-                    确认中止
+                    {t("live.statusBar.confirmAbort")}
                   </Button>
                   <Button size="sm" variant="ghost" onClick={() => setConfirmAbort(false)}>
-                    取消
+                    {t("action.cancel")}
                   </Button>
                 </>
               ) : (
@@ -166,7 +173,7 @@ export function RunStatusBar({
                   icon={<Square className="size-3.5" />}
                   onClick={() => setConfirmAbort(true)}
                 >
-                  中止
+                  {t("live.statusBar.abort")}
                 </Button>
               )
             ) : null}
@@ -182,7 +189,7 @@ export function RunStatusBar({
           )}
         >
           <div className="min-w-0">
-            <dt className="text-[11.5px] text-faint">费用</dt>
+            <dt className="text-[11.5px] text-faint">{t("live.statusBar.metricCost")}</dt>
             <dd className="mt-0.5 flex flex-wrap items-center gap-x-1.5 font-mono text-[12.5px] tabular-nums text-ink">
               <span
                 className={cx(
@@ -190,7 +197,7 @@ export function RunStatusBar({
                   telemetry.budgetUsd > 0 && costRatio >= 1 && "text-danger",
                   cost.unpriced && telemetry.totalCostUsd === 0 && "text-muted",
                 )}
-                title={cost.unpriced ? "部分历史节点未记录价格信息" : undefined}
+                title={cost.unpriced ? t("live.statusBar.unpricedHint") : undefined}
               >
                 {telemetry.totalCostUsd > 0 ? formatUsd(telemetry.totalCostUsd) : "—"}
               </span>
@@ -202,45 +209,45 @@ export function RunStatusBar({
               <ProgressBar
                 ratio={costRatio}
                 tone={costRatio >= 1 ? "danger" : costRatio >= 0.8 ? "warn" : "ink"}
-                label="预算使用率"
+                label={t("live.statusBar.budgetUsageAria")}
                 className="mt-1.5"
               />
             ) : null}
           </div>
 
           {totalTokens > 0 ? (
-            <Cluster label="用量">
+            <Cluster label={t("live.statusBar.metricUsage")}>
               <span className="whitespace-nowrap">{formatTokens(totalTokens)} tok</span>
               <span className="whitespace-nowrap text-faint">
-                · 缓存命中 {formatPercent(telemetry.cacheHitRate)}
+                · {t("live.statusBar.cacheHit", { rate: formatPercent(telemetry.cacheHitRate) })}
               </span>
             </Cluster>
           ) : null}
 
-          <Cluster label="耗时">
+          <Cluster label={t("live.statusBar.metricElapsed")}>
             <span className="whitespace-nowrap">{formatDuration(telemetry.elapsedSec)}</span>
             {telemetry.wallClockSec > 0 ? (
               <span className="whitespace-nowrap text-faint">/ {formatDuration(telemetry.wallClockSec)}</span>
             ) : null}
           </Cluster>
 
-          <Cluster label="文件覆盖">
+          <Cluster label={t("live.statusBar.metricCoverage")}>
             <span className="whitespace-nowrap">{telemetry.touchedFilesCount}</span>
             <span className="whitespace-nowrap text-faint">/ {telemetry.totalSourceFilesCount}</span>
           </Cluster>
 
-          <Cluster label="结论">
+          <Cluster label={t("live.statusBar.metricFindings")}>
             <span
               className={cx(
                 "whitespace-nowrap",
                 telemetry.verified.confirmed > 0 ? "text-ok" : "text-faint",
               )}
             >
-              {telemetry.verified.confirmed} 已确认
+              {t("live.statusBar.confirmedCount", { count: telemetry.verified.confirmed })}
             </span>
             {telemetry.verified.envBlocked > 0 ? (
               <span className="whitespace-nowrap text-warn">
-                · {telemetry.verified.envBlocked} 环境受限
+                · {t("live.statusBar.envBlockedCount", { count: telemetry.verified.envBlocked })}
               </span>
             ) : null}
           </Cluster>
@@ -248,7 +255,7 @@ export function RunStatusBar({
 
         <div className="flex shrink-0 items-center gap-2">
           <Button size="sm" icon={<ShieldAlert className="size-3.5" />} onClick={openFindings}>
-            漏洞 ({telemetry.claims.total})
+            {t("live.statusBar.findingsButton", { count: telemetry.claims.total })}
           </Button>
           <Button
             size="sm"
@@ -257,17 +264,22 @@ export function RunStatusBar({
               onOpenSideChat ? onOpenSideChat() : actions.openChat({ runId: summary.runId })
             }
           >
-            {onOpenSideChat ? "侧边追问" : "对话分析"}
+            {onOpenSideChat ? t("live.statusBar.sideChat") : t("live.statusBar.openChat")}
           </Button>
         </div>
       </div>
 
       {state.budgetWarning ? (
         <div className="shrink-0 border-b border-line bg-warn-tint px-6 py-1.5 text-[12px] text-warn">
-          预算预警（
-          {state.budgetWarning.scope === "global" ? "全场" : budgetWarningRole}
-          ）：{formatUsd(state.budgetWarning.costUsd)} / {formatUsd(state.budgetWarning.limitUsd)}（
-          {formatPercent(state.budgetWarning.ratio)}）
+          {t("live.statusBar.budgetWarningBanner", {
+            scope:
+              state.budgetWarning.scope === "global"
+                ? t("live.budgetScope.global")
+                : budgetWarningRole,
+            cost: formatUsd(state.budgetWarning.costUsd),
+            limit: formatUsd(state.budgetWarning.limitUsd),
+            percent: formatPercent(state.budgetWarning.ratio),
+          })}
         </div>
       ) : null}
 
@@ -287,7 +299,9 @@ export function RunStatusBar({
               summary.status === "failed" ? "text-danger" : "text-ink",
             )}
           >
-            {summary.status === "failed" ? "失败原因" : "中止原因"}
+            {summary.status === "failed"
+              ? t("live.statusBar.failureReason")
+              : t("live.statusBar.abortReasonLabel")}
           </span>
           <span className="min-w-0 break-words font-mono text-[11.5px]">
             {scrubHostPaths(terminalReason)}

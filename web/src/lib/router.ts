@@ -1,4 +1,5 @@
 import type { InboxTab } from "./derive";
+import { liveRecord, t } from "./i18n";
 import type { Severity } from "../types/domain";
 import type { LiveCenterTab, ViewId } from "./store";
 
@@ -46,17 +47,22 @@ export const VIEW_PATHS: Record<ViewId, string> = {
   doctor: "/doctor",
 };
 
-export const VIEW_TITLES: Record<ViewId, string> = {
-  overview: "概览",
-  projects: "项目",
-  chat: "对话",
-  live: "运行",
-  findings: "漏洞",
-  providers: "模型配置",
-  roles: "Agent 角色",
-  skills: "技能管理",
-  doctor: "环境检查",
-};
+const VIEW_IDS: readonly ViewId[] = [
+  "overview",
+  "projects",
+  "chat",
+  "live",
+  "findings",
+  "providers",
+  "roles",
+  "skills",
+  "doctor",
+];
+
+export const VIEW_TITLES: Record<ViewId, string> = liveRecord(
+  (view) => t(`nav.${view}` as const),
+  VIEW_IDS,
+);
 
 const VALID_INBOX_TABS = new Set<InboxTab>([
   "high",

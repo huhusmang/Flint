@@ -43,21 +43,16 @@ import {
   isAgentActive,
 } from "../../lib/format";
 import { compactHostPaths } from "../../lib/paths";
+import { t, useI18n } from "../../lib/i18n";
 import type { StreamItem } from "../../lib/store";
 import { useMediaQuery } from "../../lib/useMediaQuery";
 import { useNow } from "../../lib/useNow";
 import type { AgentTraceItem } from "../../types/contract";
 import type { AgentAction, AgentTaskRecord, RoleName } from "../../types/domain";
 
-const ACTION_LABEL: Record<AgentAction["kind"], string> = {
-  tool_start: "工具调用",
-  tool_end: "工具返回",
-  note: "笔记",
-  fact: "关键发现",
-  claim: "候选漏洞",
-  steer: "指令",
-  status: "状态",
-};
+function actionLabel(kind: AgentAction["kind"], translate: typeof t = t): string {
+  return translate(`live.stream.action.${kind}` as const);
+}
 
 const SUMMARY_FIELDS = [
   "command",
@@ -266,12 +261,7 @@ function fromLive(item: StreamItem, turnIndex: number): InspectorItem {
 
 type FilterId = "all" | "tool" | "artifact" | "error";
 
-const FILTER_CHIPS: Array<{ id: FilterId; label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "tool", label: "工具" },
-  { id: "artifact", label: "产物" },
-  { id: "error", label: "错误" },
-];
+const FILTER_IDS: readonly FilterId[] = ["all", "tool", "artifact", "error"];
 
 function matchesFilter(item: InspectorItem, filter: FilterId): boolean {
   if (filter === "all") return true;
@@ -280,12 +270,12 @@ function matchesFilter(item: InspectorItem, filter: FilterId): boolean {
   return "isError" in item && item.isError === true;
 }
 
-function leafLabel(item: InspectorItem): string {
+function leafLabel(item: InspectorItem, translate: typeof t = t): string {
   switch (item.kind) {
     case "thinking":
-      return `思考 · ${truncate(item.text, 26)}`;
+      return translate("live.stream.leafThinking", { preview: truncate(item.text, 26) });
     case "text":
-      return `回复 · ${truncate(item.text, 26)}`;
+      return translate("live.stream.leafReply", { preview: truncate(item.text, 26) });
     case "tool":
       return toolLeafLabel(item.toolName, item.argsPreview);
     default:
@@ -329,6 +319,7 @@ function ThinkingRow({
   open: boolean;
   onToggle: () => void;
 }) {
+  const { t: translate } = useI18n();
   const safe = compactHostPaths(text);
   const firstLine = safe.replace(/\s+/g, " ").trim();
 
@@ -343,7 +334,9 @@ function ThinkingRow({
         <ChevronRight
           className={cx("size-3.5 shrink-0 text-faint transition-transform duration-150", open && "rotate-90")}
         />
-        <span className="shrink-0 text-[11.5px] font-medium text-faint">思考</span>
+        <span className="shrink-0 text-[11.5px] font-medium text-faint">
+          {translate("live.stream.thinking")}
+        </span>
         <span className="min-w-0 flex-1 truncate text-[12px] text-faint">{firstLine}</span>
       </button>
       {open ? (
@@ -364,6 +357,7 @@ function ToolCard({
   open: boolean;
   onToggle: () => void;
 }) {
+  const { t: translate } = useI18n();
   const summary = compactHostPaths(summarizeToolArgs(item.toolName, item.argsPreview));
   const formattedArgs = compactHostPaths(formatArgs(item.argsPreview));
 
@@ -404,17 +398,17 @@ function ToolCard({
         <div className="space-y-2 border-t border-line px-2.5 py-2">
           {item.argsPreview ? (
             <div>
-              <p className="mb-1 text-[11px] text-faint">参数</p>
+              <p className="mb-1 text-[11px] text-faint">{translate("live.stream.toolArgs")}</p>
               <pre className="max-h-56 overflow-auto rounded-md bg-subtle px-2 py-1.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-muted">
                 {formattedArgs}
               </pre>
             </div>
           ) : (
-            <p className="text-[11.5px] text-faint">无参数预览</p>
+            <p className="text-[11.5px] text-faint">{translate("live.stream.noArgsPreview")}</p>
           )}
           {item.resultPreview ? (
             <div>
-              <p className="mb-1 text-[11px] text-faint">返回</p>
+              <p className="mb-1 text-[11px] text-faint">{translate("live.stream.toolResult")}</p>
               <pre
                 className={cx(
                   "max-h-56 overflow-auto rounded-md bg-subtle px-2 py-1.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words",
@@ -486,6 +480,7 @@ export function LiveStream({
   live: boolean;
   items: StreamItem[];
 }) {
+  const { t: translate } = useI18n();
   const wide = useMediaQuery("(min-width: 1100px)");
   const [treeOpen, setTreeOpen] = useState(true);
   const autoCollapsed = useRef(false);
@@ -621,7 +616,7 @@ export function LiveStream({
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
         {!treeOpen ? (
           <IconButton
-            label="展开运行过程导航"
+            label={translate("live.stream.expandNav")}
             size="sm"
             onClick={() => setTreeOpen(true)}
           >
@@ -646,7 +641,11 @@ export function LiveStream({
           <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-faint">{runtime}</span>
         ) : null}
         {agent.turns > 0 ? (
-          <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-faint">{agent.turns} 轮</span>
+          <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-faint">
+            {translate(agent.turns === 1 ? "live.turnSingular" : "live.turnPlural", {
+              count: agent.turns,
+            })}
+          </span>
         ) : null}
         {tokens > 0 ? (
           <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-faint">
@@ -665,12 +664,16 @@ export function LiveStream({
           <aside className="flex w-[236px] shrink-0 flex-col border-r border-line">
             <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2.5">
               <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-muted">
-                运行过程导航
+                {translate("live.stream.navTitle")}
               </span>
               <span className="shrink-0 font-mono text-[11px] tabular-nums text-faint">{visible.length}</span>
               {turns.length > 0 ? (
                 <IconButton
-                  label={allTurnsCollapsed ? "展开全部轮次" : "折叠全部轮次"}
+                  label={
+                    allTurnsCollapsed
+                      ? translate("live.stream.expandAllTurns")
+                      : translate("live.stream.collapseAllTurns")
+                  }
                   size="sm"
                   onClick={toggleAllTurns}
                 >
@@ -682,7 +685,7 @@ export function LiveStream({
                 </IconButton>
               ) : null}
               <IconButton
-                label="收起运行过程导航"
+                label={translate("live.stream.collapseNav")}
                 size="sm"
                 onClick={() => setTreeOpen(false)}
               >
@@ -691,20 +694,20 @@ export function LiveStream({
             </div>
 
             <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5">
-              {FILTER_CHIPS.map((chip) => {
-                const active = chip.id === filter;
+              {FILTER_IDS.map((chipId) => {
+                const active = chipId === filter;
                 return (
                   <button
-                    key={chip.id}
+                    key={chipId}
                     type="button"
                     aria-pressed={active}
-                    onClick={() => setFilter(chip.id)}
+                    onClick={() => setFilter(chipId)}
                     className={cx(
                       "flint-focus h-6 rounded-full px-2 text-[11.5px] whitespace-nowrap transition-[background-color,color] duration-150",
                       active ? "bg-active font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
                     )}
                   >
-                    {chip.label}
+                    {translate(`live.stream.filter.${chipId}` as const)}
                   </button>
                 );
               })}
@@ -712,7 +715,9 @@ export function LiveStream({
 
             <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
               {turns.length === 0 ? (
-                <p className="px-2 py-6 text-center text-[12px] text-faint">没有匹配的步骤</p>
+                <p className="px-2 py-6 text-center text-[12px] text-faint">
+                  {translate("live.stream.noMatchingSteps")}
+                </p>
               ) : (
                 turns.map(([turn, list]) => {
                   const collapsed = collapsedTurns[turn] === true;
@@ -731,7 +736,9 @@ export function LiveStream({
                         ) : (
                           <ChevronDown className="size-3 shrink-0" />
                         )}
-                        <span className="min-w-0 flex-1 truncate">第 {turn} 轮</span>
+                        <span className="min-w-0 flex-1 truncate">
+                          {translate("live.stream.turnHeading", { turn })}
+                        </span>
                         <span className="shrink-0 font-mono text-[11px] tabular-nums">{list.length}</span>
                       </button>
 
@@ -751,7 +758,7 @@ export function LiveStream({
                                 )}
                               >
                                 <LeafMarker item={item} />
-                                <span className="min-w-0 flex-1 truncate">{leafLabel(item)}</span>
+                                <span className="min-w-0 flex-1 truncate">{leafLabel(item, translate)}</span>
                               </button>
                             </li>
                           ))}
@@ -769,7 +776,7 @@ export function LiveStream({
           <div ref={scrollRef} onScroll={onScroll} className="h-full overflow-y-auto overflow-x-hidden px-5 py-4">
             {agent.role !== "lead" && agent.status === "cancelled" && agent.error ? (
               <div className="mb-3 rounded-lg border border-line bg-subtle px-3 py-2 text-[12px] leading-relaxed text-muted">
-                <span className="font-medium text-ink">主控已取消</span>
+                <span className="font-medium text-ink">{translate("live.cancelledByLead")}</span>
                 <span className="mx-1.5 text-faint">·</span>
                 <span>{scrubHostPaths(agent.error)}</span>
               </div>
@@ -792,7 +799,7 @@ export function LiveStream({
                   <ChevronRight
                     className={cx("size-3.5 shrink-0 text-faint transition-transform duration-150", briefOpen && "rotate-90")}
                   />
-                  <span className="shrink-0 font-medium text-ink">任务说明</span>
+                  <span className="shrink-0 font-medium text-ink">{translate("live.stream.taskBrief")}</span>
                   {!briefOpen ? (
                     <span className="min-w-0 flex-1 truncate text-faint">{compactHostPaths(agent.brief)}</span>
                   ) : null}
@@ -818,7 +825,7 @@ export function LiveStream({
             ) : visible.length === 0 ? (
               fallback.length > 0 ? (
                 <div>
-                  <p className="mb-2 text-[12px] text-faint">该代理已结束，以下为最近动作记录。</p>
+                  <p className="mb-2 text-[12px] text-faint">{translate("live.stream.fallbackNotice")}</p>
                   <ol>
                     {fallback.map((action, index) => (
                       <li
@@ -829,7 +836,7 @@ export function LiveStream({
                           {formatTime(action.ts)}
                         </span>
                         <span className="shrink-0 rounded-full bg-hover px-2 text-[11.5px] leading-5 text-muted">
-                          {ACTION_LABEL[action.kind]}
+                          {actionLabel(action.kind, translate)}
                         </span>
                         <span className="min-w-0 flex-1 break-words font-mono text-[11.5px] leading-relaxed text-muted">
                           {compactHostPaths(action.detail)}
@@ -840,8 +847,8 @@ export function LiveStream({
                 </div>
               ) : (
                 <EmptyState
-                  title="暂无输出"
-                  description="选中正在运行的代理后，模型文本、思考与工具调用会实时出现在这里。"
+                  title={translate("live.stream.emptyTitle")}
+                  description={translate("live.stream.emptyDesc")}
                 />
               )
             ) : (
@@ -849,7 +856,9 @@ export function LiveStream({
                 {turns.map(([turn, list]) => (
                   <div key={turn} className="space-y-2">
                     {turns.length > 1 ? (
-                      <p className="pt-1 text-[11px] text-faint">第 {turn} 轮</p>
+                      <p className="pt-1 text-[11px] text-faint">
+                        {translate("live.stream.turnHeading", { turn })}
+                      </p>
                     ) : null}
                     {list.map((item) => (
                       <div
@@ -908,7 +917,7 @@ export function LiveStream({
               className="flint-focus absolute right-4 bottom-4 inline-flex items-center gap-1.5 rounded-full border border-line bg-elevated px-3 py-1.5 text-[12px] text-ink shadow-pop transition-colors duration-150 hover:bg-hover"
             >
               <ArrowDown className="size-3.5" />
-              回到最新
+              {translate("live.jumpToLatest")}
             </button>
           ) : null}
         </div>
