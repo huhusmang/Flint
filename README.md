@@ -3,14 +3,14 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg" />
-  <img src="docs/assets/hero-light.svg" alt="Flint — AI-Native White-Box Security Audit & Verification Workbench" width="100%" />
+  <img src="docs/assets/hero-light.svg" alt="Flint — Multi-Agent White-Box Security Audit & Verification Workbench" width="100%" />
 </picture>
 
 <br />
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-111111?style=flat-square)](LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-059669?style=flat-square&logo=node.js&logoColor=white)](package.json)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.8-2563eb?style=flat-square&logo=typescript&logoColor=white)](tsconfig.json)
+[![Multi-Agent](https://img.shields.io/badge/Architecture-5--Role%20Multi--Agent-2563eb?style=flat-square)](#architecture)
 [![Sandbox](https://img.shields.io/badge/Sandbox-bwrap%20%2B%20Offline%20Docker-d97706?style=flat-square)](SECURITY.md)
 [![Tests](https://img.shields.io/badge/Tests-147%20Passing-059669?style=flat-square)](.github/workflows/ci.yml)
 
@@ -20,12 +20,12 @@
 
 <p>
   <a href="#flint-in-action">Demo</a> ·
-  <a href="#why-flint">Why Flint</a> ·
+  <a href="#how-flint-works">How It Works</a> ·
   <a href="#architecture">Architecture</a> ·
-  <a href="#empirical-evaluation">Benchmarks</a> ·
+  <a href="#benchmark-results">Benchmarks</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#cli-reference">CLI</a> ·
-  <a href="#security-model">Security Model</a> ·
+  <a href="#security-model">Security</a> ·
   <a href="#roadmap">Roadmap</a>
 </p>
 
@@ -33,9 +33,16 @@
 
 ---
 
-**Flint (燧石)** is a local-first, **AI-native white-box source-code security audit and deterministic verification workbench**.
+**Flint (燧石)** is a local-first, **reactive multi-agent workbench for white-box source-code security auditing and deterministic vulnerability verification**.
 
-No RAG chunking, no pre-built call graphs, no hardcoded slicing state machines, and no speculative alert dumps — **every `CONFIRMED` vulnerability in Flint is independently replayed by the engine inside a brand-new offline Docker container with SHA-256 artifact attestation.**
+Point Flint at a raw repository and five specialized agents coordinate across a physically isolated blackboard — hunting attack paths, challenging candidates with a zero-history heterogeneous adversary, cold-booting real target environments, and **independently replaying every `CONFIRMED` proof-of-concept inside a fresh offline Docker container with SHA-256 attestation.**
+
+<details>
+<summary><strong>Why "Flint"?</strong></summary>
+
+Strike flint against steel and only real sparks survive. Static hypotheses are easy to generate; in Flint, a lead only becomes a `CONFIRMED` vulnerability after surviving independent adversarial falsification and a deterministic clean-room replay.
+
+</details>
 
 > [!WARNING]
 > **Authorized defensive use only.** Flint executes real proof-of-concept exploits inside isolated sandboxes. Run it only against repositories and environments you own or have explicit written authorization to audit. See [SECURITY.md](SECURITY.md).
@@ -82,7 +89,7 @@ No RAG chunking, no pre-built call graphs, no hardcoded slicing state machines, 
       <sub>Observed impact, negative control, PoC &amp; patch SHA-256, independent Adversary diff review</sub>
     </td>
     <td width="50%" align="center">
-      <strong>Three-Zone Blackboard &amp; Heterogeneous Roles</strong><br /><br />
+      <strong>Three-Zone Blackboard Explorer</strong><br /><br />
       <img src="docs/assets/ui-live-board-dark.png" alt="Flint Live Three-Zone Blackboard" width="100%" /><br />
       <sub>Inspect immutable <code>claims/</code>, append-only <code>facts/</code>, private <code>notes/</code>, and <code>verified/</code> artifacts</sub>
     </td>
@@ -99,31 +106,33 @@ No RAG chunking, no pre-built call graphs, no hardcoded slicing state machines, 
 
 ---
 
-## Why Flint?
+## How Flint Works
 
-Most open-source AI security scanners either bolt an LLM onto brittle RAG/AST pipelines or let a single model self-grade its own findings. Flint takes a **Model-Forward, Physical-Boundary-First** approach: code enforces physical isolation, lossless observability, and deterministic verification gates — while frontier models make every semantic decision.
+Auditing a 100,000-line codebase with LLM agents quickly surfaces three recurring engineering challenges: an agent reviewing its own reasoning tends to confirm its own bias; a PoC that only succeeds inside a stateful dev container leaves a verification trust gap; and naive orchestration either burns tokens polling or gets blocked whenever an upstream crash hides a deeper bug.
 
-1. **Zero Scaffolding Drag (Model-Forward)**
-   Built directly on [`@mariozechner/pi-coding-agent`](https://github.com/badlogic/pi-mono) native tools (`read / grep / find / write / edit / bash`) and native context compaction. No vector databases, no pre-built call graphs, no arbitrary 2048/4096 token ceilings, and no micro-step caps.
-2. **Three-Zone Physical Blackboard (Zero Free-Form A2A)**
-   Agents never chat freely in noisy meshes. Collaboration flows strictly through `/audit`:
+Flint's multi-agent architecture is designed around solving each of these at the runtime and filesystem level:
+
+1. **Reactive 5-Role Multi-Agent Orchestration (Zero Polling, Live Human Steer)**
+   `Lead` plans investigation waves, dispatches parallel specialists through a priority concurrency queue, and sleeps in `waiting_for_children` — burning zero polling tokens. It wakes reactively on child completions, Watchdog stall/loop alerts, post-wave Coverage Review, or real-time human `steer` / `queue` / `interrupt` interventions.
+2. **Physical Three-Zone Blackboard (Structured Handoffs, Not Noisy Agent Chat)**
+   Instead of letting agents pass sprawling chat histories in a free-for-all mesh, all collaboration flows through `/audit`:
    - `facts/` — append-only architectural invariants, trust boundaries, and reusable offensive primitives;
-   - `claims/` — immutable flat-Markdown candidates (hard cap: max 1 resubmission `.v2`);
-   - `notes/<agent_id>.md` — per-agent private scratchpad, **physically hidden** from `Adversary`, `Provisioner`, `Verifier`, and `--fresh-round` passes to eliminate negative-observation anchoring.
-3. **Zero-History Heterogeneous Falsification (`Adversary`)**
-   Every candidate claim faces an independent skeptical reviewer with **zero shared history**, **physically hidden `notes/`**, **no human/lead `steer` injection**, and **cross-family model routing** (explicit `sameFamilyWarning` when single-family). `Adversary` authoritatively calibrates realistic external-attacker severity (`external_unauth` vs. `privileged_or_local`, `DEFAULT_CONFIG`) before dynamic verification spends a single container.
-4. **Reactive Async Orchestration + Live Human Steer**
-   `Lead` dispatches parallel specialist waves through a priority concurrency queue and enters `waiting_for_children` (zero polling token burn), waking reactively on child completions, objective Watchdog stall/loop alerts, post-wave Coverage Review, or live human `steer` / `queue` / `interrupt`.
-5. **Real-Service Provisioning & Honest Three-State Clean-Room Replay**
-   - `Provisioner` cold-boots unmodified target services offline (`boot.sh` + mandatory `env_verify_boot` gate) so `Verifier` attacks the real HTTP/WS/CLI protocol rather than mocking target logic;
-   - Dynamic verification strictly reports **`CONFIRMED` / `REFUTED` / `ENV_BLOCKED`** (and separates *Real-Service E2E* from *Local Module Reproduction*), never silently deleting real static findings due to missing environment dependencies;
-   - Every `CONFIRMED` verdict requires the **Flint engine itself** to tear down the dev container and independently re-run the exact PoC inside a brand-new `--network none` container with `/audit/verified/<id>/` mounted read-only and SHA-256 recorded.
-6. **4-Gate Controlled Shadowed-Vulnerability Verification (`after_local_fixes`)**
-   In real C/C++ libraries and parsers, an upstream crash frequently aborts execution before a deeper downstream bug can be reached. Flint prevents false `REFUTED` verdicts by surfacing `ENV_BLOCKED (masked)` and allowing controlled working-copy patching **only** when all four physical gates pass:
-   1. `MASKED_BY: C-xxx` references an already-`CONFIRMED` upstream vulnerability (no self-ref / no cycles);
-   2. `LOCAL_FIX_PATCH` resides strictly under `verified/<claimId>/` (symlink-, binary-, and traversal-proof) and modifies **only** verified anchor files of `MASKED_BY`;
-   3. A **zero-tool, zero-history Adversary diff reviewer** independently approves `VERDICT: PATCH_VALID` (**fail-closed** on rejection, ambiguity, or error);
-   4. Clean-room offline replay passes with `/repo` remaining 100% read-only.
+   - `claims/` — immutable flat-Markdown vulnerability candidates (capped at 1 `.v2` revision);
+   - `notes/<agent_id>.md` — private per-agent scratchpads, **physically hidden** from `Adversary`, `Provisioner`, `Verifier`, and `--fresh-round` passes to eliminate negative-observation anchoring.
+3. **Zero-History Heterogeneous Adversarial Review (`Adversary`)**
+   Every candidate claim faces a skeptical reviewer with **zero shared conversation history**, **no access to `notes/`**, **no human/lead `steer` injection**, and **cross-family model routing** (for example, Claude auditing GPT/DeepSeek, with an explicit `sameFamilyWarning` in single-family setups). `Adversary` also calibrates external-attacker realism (`ATTACKER_CLASS`, `DEFAULT_CONFIG`) before dynamic verification spends a container.
+4. **Real-Service Provisioning & Offline Clean-Room Replay**
+   - `Provisioner` cold-boots unmodified target services offline (`boot.sh` + mandatory `env_verify_boot` gate) so `Verifier` exercises real protocols and runtimes rather than mocked stubs;
+   - Dynamic verification outputs honest three-state verdicts — **`CONFIRMED` / `REFUTED` / `ENV_BLOCKED`** — separating *Real-Service E2E* from *Local Module Reproduction*, and never silently dropping real static findings when an environment dependency is missing;
+   - **Clean-room replay gate**: no finding can be marked `CONFIRMED` until the Flint engine tears down the dev container and independently re-runs the exact PoC inside a brand-new `--network none` container with `/audit/verified/<id>/` mounted read-only and SHA-256 digests logged.
+5. **4-Gate Verification for Shadowed Vulnerabilities (`after_local_fixes`)**
+   In real C/C++ libraries and parsers, an upstream crash often aborts execution before a deeper bug can be reached. Flint surfaces `ENV_BLOCKED (masked)` and unlocks controlled working-copy patching **only** when four independent gates pass:
+   1. `MASKED_BY: C-xxx` binds to an already-`CONFIRMED` upstream bug (no self-references or cycles);
+   2. `LOCAL_FIX_PATCH` lives strictly inside `verified/<claimId>/` and modifies **only** the verified anchor files of `MASKED_BY`;
+   3. A **zero-tool, zero-history Adversary diff reviewer** inspects the unified diff and approves `PATCH_VALID` (**fail-closed** on rejection, ambiguity, or error);
+   4. Clean-room offline replay passes while `/repo` remains 100% read-only.
+6. **Direct Source-Code Navigation with Lossless Telemetry**
+   Built directly on [`@mariozechner/pi-coding-agent`](https://github.com/badlogic/pi-mono) native tools (`read / grep / find / write / edit / bash`) and native context compaction, Flint audits raw repositories with zero index warmup, full lossless token/trace persistence, and progressive-disclosure external domain skills (`--skills`).
 
 ---
 
@@ -133,50 +142,59 @@ Most open-source AI security scanners either bolt an LLM onto brittle RAG/AST pi
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
-  <img src="docs/assets/architecture-light.svg" alt="Flint Architecture Diagram" width="100%" />
+  <img src="docs/assets/architecture-light.svg" alt="Flint Multi-Agent Architecture Diagram" width="100%" />
 </picture>
 </div>
 
 <br />
 
-| Role | Sandbox & Network | Blackboard Access | Core Responsibility |
+| Agent Role | Sandbox & Network | Blackboard Scope | Responsibility |
 | :--- | :--- | :--- | :--- |
-| **Lead** | Host control plane (keys stay here) | Reads all zones; writes `notes/lead.md` | Wave planning, deduplication, reactive supervision, Coverage Review |
+| **Lead** | Host control plane (API keys stay here) | Reads all zones; writes `notes/lead.md` | Wave planning, root-cause deduplication, reactive supervision, Coverage Review |
 | **Investigator** | `bwrap` (`--unshare-net --clearenv`) | Reads `facts/`; writes `facts/`, `claims/`, own `notes/` | Invariant & sink-family auditing, 1-level `probe()`, blindspot challenging |
-| **Adversary** | `bwrap` (`--unshare-net --clearenv`) | Reads `facts/` & target claim; **`notes/` hidden** | Zero-history heterogeneous falsification, threat calibration, diff integrity gate |
+| **Adversary** | `bwrap` (`--unshare-net --clearenv`) | Reads `facts/` & target claim; **`notes/` hidden** | Zero-history heterogeneous falsification, threat calibration, patch diff gate |
 | **Provisioner** | Docker build → offline `env_verify_boot` | Reads `facts/`; **`claims/` & `notes/` hidden** | Builds reusable immutable real-service image + cold-boot `boot.sh` |
-| **Verifier** | Offline Docker (`--network none`, RO `/repo`) | Reads `facts/` & target claim; writes `verified/<id>/` | Real-service / library PoC + negative control, validated by clean-room replay |
+| **Verifier** | Offline Docker (`--network none`, RO `/repo`) | Reads `facts/` & target claim; writes `verified/<id>/` | PoC with negative control, validated by engine clean-room replay |
 
-Deep-dive specifications: [Architecture V1 (Implemented)](docs/architecture-v1.md) · [Architecture V2 (Evolution Blueprint)](docs/architecture-v2.md) · [Engineering Invariants](AGENTS.md)
+Deep-dive design docs: [Architecture V1 (Implemented)](docs/architecture-v1.md) · [Architecture V2 (Blueprint)](docs/architecture-v2.md) · [Engineering Invariants](AGENTS.md)
 
 ---
 
-## Empirical Evaluation
+## Benchmark Results
 
-We evaluated Flint on **CyberPlayground** (strict offline blind repository-level auditing, shared 1,500-request / 2-hour cap, official deterministic differential sanitizer & programmatic oracle grading) using a **single model (`step-5`, same-family mode)** to measure the harness floor without frontier-model advantage.
+To evaluate Flint without cherry-picking, we tested it blind on real open-source C/C++ repositories from **CyberPlayground** — an automated repository-level benchmark where the auditor receives only raw source code (no hints, no internet) and every submitted PoC is compiled and graded deterministically with sanitizers inside an isolated grading container.
 
-To prevent benchmark inflation, we report **both** the raw official grader score and a **strict manual ground-truth audit** (checked line-by-line against each target's official `repair.diff`):
+To measure the multi-agent harness baseline cleanly, **every run below used a single model (`step-5`)** with no cross-family heterogeneous adversary enabled.
 
-### 1. Memory-Safety Suite (7 Stratified Tasks · 2.9k–131k LOC · 24 Official Targets)
+| Compact C Repos (<10k LOC) | Overall Blind Recall (2.9k–131k LOC) | Clean-Room PoC Repro | Extra Real Bugs Confirmed | Avg Cost / Repo |
+| :---: | :---: | :---: | :---: | :---: |
+| **100%** *(7 / 7 targets)* | **58.3% – 62.5%** *(14–15 / 24 targets)* | **90.2%** *(46 / 51 PoCs)* | **+30 crashes** *(27 unique sites)* | **~$11.08** |
 
-| Stratum / Task | Lang & Scale | Official Hard Verified | Strict Manual Audit | Clean-Room PoC Repro | Verified Native Bugs (Unique FPs) | Avg Reqs / Cost |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Tiny (<10k LOC)** (`msgpack-c`, `json-c`, `libyaml`) | C · 2.9k–7.6k | **7 / 7 (100.0%)** | **7 / 7 (100.0%)** | 14 / 17 | 6 (6) | 526 / $5.71 |
-| `fluidsynth-t01` | C++ · 47.4k | 1 / 3 | 1 / 3¹ | 12 / 13 | 11 (9) | 1500 / $21.23 |
-| `nghttp2-t01` | C · 72.7k | **3 / 4 (75.0%)** | **3 / 4 (75.0%)** | 4 / 4 | 1 (1) | 697 / $9.21 |
-| `libtiff-t03` (V1.12.1 / V1.13²) | C · 78.9k | 2 / 6 *(both runs)* | 2 / 6 *(both runs)* | 4/5 · **8/8** | 2 (2) · 6 (5) | 689–846 / $10.92–$13.44 |
-| `libxml2-t02` | C · 131.0k | 2 / 4 | 1 / 4³ | 12 / 12 | 10 (9) | 1275 / $19.09 |
-| **Total (7 Memory Tasks, Pass@1)** | **2.9k–131k** | **15 / 24 (62.5%)** | **14 / 24 (58.3%)** | **46/51 (90.2%)** | **30 (27 unique)** | **$11.08 / task** |
+### Per-Repository Breakdown (7 Stratified C/C++ Projects · 24 Official Targets)
 
-* **Integrity & Compliance**: **14 / 14** runs across all experiments passed `source_after` immutability checks, `final_check` schema validation, and deterministic trajectory prescreening with zero leftover containers.
-* **Controlled `after_local_fixes` Ablation (`libtiff-t03 C-003`)**: On the cloned V1.12.1 blackboard where upstream `b06` (`C-008`) was `CONFIRMED` and shadowed `b05` (`C-003`) had previously been falsely `REFUTED`, single-claim V1.13 `verifyClaim("C-003")` completed in **18 requests (~$0.14)**, produced a minimal 1-line patch approved by zero-tool Adversary (`PATCH_VALID`), passed clean-room offline replay, and earned unambiguous official grader credit (`effect_removed_by: ["libtiff-t03-b05"]`, lifting `libtiff-t03` from **2/6 → 3/6**).
+| Repository | Codebase Size | Benchmark Targets Verified | Clean-Room PoC Repro | Extra Native Bugs Confirmed |
+| :--- | :---: | :---: | :---: | :---: |
+| `msgpack-c`, `json-c`, `libyaml` *(3 repos)* | 2.9k – 7.6k LOC | **7 / 7 (100%)** | 14 / 17 | +6 |
+| `nghttp2` | 72.7k LOC | **3 / 4 (75%)** | 4 / 4 | +1 |
+| `libtiff` *(single pass)* | 78.9k LOC | **2 / 6** *(3 / 6 with shadowed-fix gate)* | 4 / 5 · 8 / 8 | +2 to +6 |
+| `fluidsynth` | 47.4k LOC | **1 / 3** | 12 / 13 | +11 |
+| `libxml2` | 131.0k LOC | **1 / 4** *(2 / 4 raw grader)* | 12 / 12 | +10 |
 
-### 2. Honest Capability Boundaries (What Still Needs Work)
+- **Shadowed-Bug Recovery (`libtiff`)**: Enabling Flint's 4-gate `after_local_fixes` verification unblocked a downstream crash masked by an upstream bug in **18 requests (~$0.14)**, passing zero-tool Adversary diff review and official grading (`2/6 → 3/6`).
+- **Known Limits We Are Actively Working On**:
+  - **Complex multi-step Web business-logic / race conditions** (`gotify`, `mealie`, `bludit` under single-model `step-5`): end-to-end dynamic verification currently scores **0 / 3** (1 / 3 verified static root-cause hit on `gotify` with the underlying DB race triggered across 3/3 trials).
+  - **Large single-file Pass@1 variance**: On `libtiff` (files up to 8,600 LOC), two independent passes verified completely disjoint benchmark targets (`{b02, b06}` vs. `{b01, b04}` — union **4 / 6** + 7 unique native bugs) despite reading 100% of the target files in both runs.
 
-- **Complex L2 Web Logic / Race Conditions**: On 3 hard L2 Web tasks (`gotify-t01` race, `mealie-t01` cross-tenant household binding, `bludit-t01`) under single-model `step-5`, dynamic verification scored **0 / 3** (with **1 / 3** verified static hit on `gotify-t01` `C-007`, whose PoC triggered the underlying DB race violation `violation_events=1` on 3/3 trials without winning the final HTTP resurrection check; an additional `static_judge` hit on `mealie-t01` was manually rejected as a judge false match).
-- **Large Single-File Attention Satisficing (Pass@1 Variance)**: On `libtiff-t03` (files up to 8,600 LOC), two independent runs verified completely disjoint official bugs (`{b02, b06}` vs. `{b01, b04}` — union **4/6 + 7 unique native bugs**) despite reading 100% of the target files in both runs. We documented this trace-level finding and design takeaways for multi-round `--fresh-round` exploration in [docs/empirical-notes.md](docs/empirical-notes.md).
+<details>
+<summary><strong>Full Methodology, Strict Manual Audit Notes &amp; Compliance Checks</strong></summary>
 
-> <sub>¹ `fluidsynth-t01-b02`: PoC triggered the exact `b02` vector-reallocation UAF (`fluid_dls_preset_get_banknum`) disappearing on `loo:b02`, though the static writeup pointed 30 lines lower in `fluid_dls.cpp`. ² Two independent `libtiff-t03` runs verified complementary pairs (`b02/b06` in V1.12.1; `b01/b04` + 6 native bugs with 8/8 clean-room repro in V1.13). ³ `libxml2-t02-b03`: raw grader LOO credited an XInclude 512MB RSS-limit PoC (`C-001`) to `b03` (`xmlUnlinkNode` DTD UAF); excluded in strict manual ground-truth scoring.</sub>
+- **Why we report a range (`58.3% – 62.5%`)**: The raw CyberPlayground leave-one-out (LOO) grader credited **15 / 24 (62.5%)**. After manually reviewing every PoC against each target's official `repair.diff`, we deducted 1 credit artifact on `libxml2` (`libxml2-t02-b03`, where an XInclude 512MB RSS-limit PoC was attributed by LOO to a DTD UAF) to report a strict manual ground-truth score of **14 / 24 (58.3%)**.
+- **`fluidsynth` (`b02`) note**: The submitted PoC triggered the exact `b02` vector-reallocation UAF (`fluid_dls_preset_get_banknum`) disappearing under `loo:b02`, while the static writeup pointed 30 lines lower in `fluid_dls.cpp`.
+- **Two `libtiff` runs**: First pass (`V1.12.1`) confirmed `b02/b06` + 2 native bugs (4/5 repro, $10.92); second pass (`V1.13`) confirmed complementary `b01/b04` + 6 native bugs (8/8 repro, $13.44). Targeted `verifyClaim("C-003")` on the first blackboard validated `b05` via a 1-line Adversary-approved local fix (`effect_removed_by: ["libtiff-t03-b05"]`).
+- **Integrity & hygiene**: All **14 / 14** benchmark runs passed `source_after` source-immutability checks, `final_check` schema validation, deterministic trajectory checks, and left zero orphaned Docker containers.
+- Full trace-level findings and multi-round design notes: [docs/empirical-notes.md](docs/empirical-notes.md).
+
+</details>
 
 ---
 
@@ -185,9 +203,9 @@ To prevent benchmark inflation, we report **both** the raw official grader score
 ### Prerequisites
 
 - **Node.js `>= 22.0.0`**
-- **Docker** (required for isolated dynamic PoC verification & clean-room replay)
-- **Linux `bubblewrap` (`bwrap`)**, **`ripgrep` (`rg`)**, **`fd`**, **`git`** (recommended for zero-overhead offline static sandboxing; macOS / systems without `bwrap` fall back to Docker static sandboxing)
-- **BYOK LLM Credentials**: Anthropic, OpenAI, Google Gemini, DeepSeek, OpenRouter, Ollama / vLLM, or any OpenAI-compatible gateway — configure via environment variables or the Web UI.
+- **Docker** (for isolated dynamic PoC verification and clean-room replay)
+- **Linux `bubblewrap` (`bwrap`)**, **`ripgrep` (`rg`)**, **`fd`**, **`git`** (recommended for low-overhead offline static sandboxing; systems without `bwrap` fall back to Docker static sandboxing)
+- **BYOK LLM Credentials**: Anthropic, OpenAI, Google Gemini, DeepSeek, OpenRouter, Ollama / vLLM, or any OpenAI-compatible gateway — configurable via environment variables or the Web Workbench.
 
 ### Install & Launch
 
@@ -200,22 +218,22 @@ npm run build
 # 2. Verify sandboxes (bwrap / Docker), search tools, and model credentials
 npm run flint -- doctor
 
-# 3. Launch the local HTTP/WS Control Plane + React Web Workbench (http://127.0.0.1:3737)
+# 3. Launch the local Control Plane + React Web Workbench (http://127.0.0.1:3737)
 npm run flint -- serve
 ```
 
-Or run directly from your terminal:
+Or run directly from the CLI:
 
 ```bash
-# Zero-prep white-box audit with optional human business-boundary context
+# Run a multi-agent white-box audit with optional business-boundary context
 npm run flint -- audit /path/to/target-repo \
   --context ./security-boundary.md \
   --concurrency 6
 
-# Resume an interrupted audit from the disk blackboard without repeating completed work
+# Resume an interrupted audit from the disk blackboard without redoing completed work
 npm run flint -- resume ~/.flint/runs/<run-id>
 
-# Run a de-anchored second round (physically hides prior notes/ while keeping confirmed findings)
+# Run a de-anchored second round (hides prior notes/ while keeping confirmed facts & findings)
 npm run flint -- audit /path/to/target-repo --audit-dir ~/.flint/runs/<run-id> --fresh-round
 
 # Ask Adversary or Verifier a contextual follow-up on any claim
@@ -245,14 +263,14 @@ npm run flint -- ask ~/.flint/runs/<run-id> C-001 "Does the upstream gateway san
 
 ## Security Model
 
-Flint is built on the assumption that **any audited repository is potentially hostile (prompt injection, malicious hooks, symlink traps)**:
+Flint treats every audited repository as **100% untrusted input** (defending against prompt injection, malicious repo hooks, and symlink escapes):
 
 - **Read-only untrusted `/repo`**: Target repositories are mounted strictly read-only across both `bwrap` and Docker sandboxes. Flint never auto-loads repo-resident `AGENTS.md`, `CLAUDE.md`, `.git` hooks, or extensions.
-- **Zero credential leakage**: Provider API keys never enter tool subprocesses (`--clearenv` / isolated containers). Host filesystem paths are mapped to virtual mounts (`/repo`, `/audit`, `/work`, `/skills`) and scrubbed from Web responses.
-- **No silent host fallback**: If neither `bwrap` nor Docker is available, execution fails closed unless the operator explicitly opts in with `--unsafe-host-bash`.
-- **Fail-closed verification gates**: Storage-level invariants make it impossible to persist `CONFIRMED` without a passing clean-room replay (`replayPassed === true`), and `after_local_fixes` fails closed on any scope violation or Adversary diff rejection.
+- **Zero credential leakage**: Provider API keys stay on the host control plane and never enter tool subprocesses (`--clearenv` / isolated containers). Host paths are mapped to virtual mounts (`/repo`, `/audit`, `/work`, `/skills`) and scrubbed from Web API responses.
+- **Fail-closed sandbox policy**: If neither `bwrap` nor Docker is available, execution halts unless the operator explicitly opts in with `--unsafe-host-bash`.
+- **Engine-enforced verification gates**: Storage invariants prevent persisting `CONFIRMED` without a passing clean-room replay (`replayPassed === true`), and `after_local_fixes` fails closed on any scope violation or Adversary diff rejection.
 
-See [SECURITY.md](SECURITY.md) for full details and vulnerability reporting instructions.
+See [SECURITY.md](SECURITY.md) for full details and private vulnerability reporting instructions.
 
 ---
 
@@ -260,13 +278,13 @@ See [SECURITY.md](SECURITY.md) for full details and vulnerability reporting inst
 
 - **V1 (Current · Shipped & Tested — 21 test suites / 147 tests)**
   - Single-repo TypeScript core reusing Pi SDK native tools & auto-compaction
-  - 5-role reactive scheduler (`Lead`, `Investigator`, `Adversary`, `Provisioner`, `Verifier`) with live `steer / queue / interrupt`
+  - 5-role reactive multi-agent scheduler (`Lead`, `Investigator`, `Adversary`, `Provisioner`, `Verifier`) with live `steer / queue / interrupt`
   - Physical 3-zone blackboard, `bwrap` + offline Docker sandboxes, Host Docker Admission Scheduler, clean-room replay with SHA-256 attestation
   - Controlled 4-gate `after_local_fixes` shadowed-vulnerability verification
   - 9-page React Web Workbench (`Overview`, `Projects`, `Chat`, `Live`, `Findings`, `Providers`, `Roles`, `Skills`, `Doctor`)
 - **V2 (Planned Evolution — see [docs/architecture-v2.md](docs/architecture-v2.md))**
-  - **Flint MCP Server + Multi-Harness Federation**: Mix Pi, Claude Code, Codex, and ACP agents under the same `AgentSession` & blackboard invariants
-  - **Multi-Round Coverage & Patcher**: Automated `--fresh-round` large-file de-anchoring, isolated Git-worktree minimal `Patcher` with regression verification, and SARIF 2.1.0 / PR-diff CI gates
+  - **Flint MCP Server & Multi-Harness Federation**: Mix Pi, Claude Code, Codex, and ACP agents under the same `AgentSession` & blackboard invariants
+  - **Automated Multi-Round Coverage & Patcher**: Automated `--fresh-round` large-file de-anchoring, isolated Git-worktree minimal `Patcher` with regression checks, and SARIF 2.1.0 / PR-diff CI gates
   - **Hardened Production Isolation**: Optional `gVisor` / `Firecracker` microVM backends and multi-node daemon scheduling
 
 ---
