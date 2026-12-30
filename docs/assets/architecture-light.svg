@@ -27,8 +27,8 @@
 
     <rect x="16" y="96" width="288" height="66" rx="8" fill="#fffbeb" stroke="#d97706" stroke-opacity="0.4"/>
     <text x="28" y="116" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#111111">Lead Orchestrator</text>
-    <text x="28" y="133" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#52525b">waiting_for_children (0-poll) · TaskQueue</text>
-    <text x="28" y="149" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#b45309">Watchdog · Coverage Review · Dedup</text>
+    <text x="28" y="133" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#52525b">event-driven async waves (zero polling)</text>
+    <text x="28" y="149" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#b45309">Stall Watchdog · Coverage Check · Dedup</text>
   </g>
 
   <!-- Zone B: Three-Zone Physical Blackboard -->
@@ -54,7 +54,7 @@
     <rect x="182" y="106" width="150" height="56" rx="8" fill="#ecfdf5" stroke="#059669" stroke-opacity="0.32"/>
     <text x="192" y="125" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#065f46">verified/&lt;C&gt;/</text>
     <text x="192" y="141" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#047857">PoCs, patches, logs</text>
-    <text x="192" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10" fill="#047857">SHA-256 + _env/</text>
+    <text x="192" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10" fill="#047857">SHA-256 receipts</text>
   </g>
 
   <!-- Zone C: Untrusted Target Repo -->
@@ -80,7 +80,7 @@
       <text x="14" y="24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#111111">1. Investigators</text>
       <text x="14" y="42" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#71717a">bwrap offline sandbox</text>
       <text x="14" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#52525b">• Invariant &amp; sink-family waves</text>
-      <text x="14" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#52525b">• 1-level read-only probe()</text>
+      <text x="14" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#52525b">• Lightweight read-only sub-probes</text>
       <text x="14" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#52525b">• Blindspot challenger mode</text>
       <text x="14" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#52525b">• Writes facts/ &amp; claims/</text>
     </g>
@@ -92,7 +92,7 @@
       <text x="14" y="42" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#1d4ed8">0-history · hetero family · no steer</text>
       <text x="14" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#1e40af">• Physically blind to notes/</text>
       <text x="14" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#1e40af">• Authoritative severity calibration</text>
-      <text x="14" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#1e40af">• PASS / REJECT / NEED_EVIDENCE</text>
+      <text x="14" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#1e40af">• Pass / Reject / Request Evidence</text>
       <text x="14" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#1e40af">• Zero-tool patch diff integrity gate</text>
     </g>
 
@@ -101,10 +101,10 @@
       <rect width="256" height="130" rx="10" fill="#fffbeb" stroke="#d97706" stroke-opacity="0.4"/>
       <text x="14" y="24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#92400e">3. Provisioner &amp; Verifier</text>
       <text x="14" y="42" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#b45309">Docker --network none · fresh /work</text>
-      <text x="14" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#78350f">• Cold-boots real services (boot.sh)</text>
+      <text x="14" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#78350f">• Cold-boots unmodified real services</text>
       <text x="14" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#78350f">• Exploit + mandatory negative control</text>
-      <text x="14" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#78350f">• Honest 3-state (incl. masked)</text>
-      <text x="14" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#78350f">• Controlled after_local_fixes diff</text>
+      <text x="14" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#78350f">• Honest 3-state verdicts (incl. masked)</text>
+      <text x="14" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#78350f">• 4-gate shadowed-bug verification</text>
     </g>
 
     <!-- Specialist 4: Deterministic Replay Engine -->

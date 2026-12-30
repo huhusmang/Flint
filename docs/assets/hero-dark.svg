@@ -147,7 +147,7 @@
       <text x="16" y="22" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#fafafa">Provisioner + Dynamic Verifier</text>
       <rect x="358" y="8" width="56" height="19" rx="5" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.4"/>
       <text x="369" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#fbbf24">Docker</text>
-      <text x="16" y="41" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#a1a1aa">cold-boot real service · negative control · 4-gate local fix</text>
+      <text x="16" y="41" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#a1a1aa">cold-boot real service · negative control · shadowed bugs</text>
     </g>
 
     <!-- Node 5: Clean-Room Deterministic Replay Receipt -->
@@ -157,7 +157,7 @@
         <animate attributeName="r" values="4.2;5.8;4.2" dur="2.4s" repeatCount="indefinite"/>
       </circle>
       <text x="34" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#6ee7b7">CONFIRMED · CLEAN-ROOM REPLAY PASS (exit=0)</text>
-      <text x="34" y="37" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#34d399">poc_sha256: 8e8fa1a5… · patch_gate: PATCH_VALID · notes/: hidden</text>
+      <text x="34" y="37" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#34d399">sha256: 8e8fa1a5… · diff_review: pass · notes/: hidden</text>
     </g>
   </g>
 </svg>
