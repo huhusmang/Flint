@@ -162,7 +162,7 @@ Flint 的整套多 Agent 架构，正是从运行时与沙箱边界出发来解�
 
 ## 基准测试结果
 
-为避免挑样例自证，我们在公开仓库级漏洞挖掘基准 **CyberPlayground** 上对 Flint 做了严格盲测：审计系统只拿到原始开源仓库代码（零人工提示、全程断网），所有提交的 PoC 均由独立评分容器使用 Sanitizer 自动编译并确定性判定是否真实触发漏洞。
+为避免挑样例自证，我们在无预训练污染的仓库级漏洞挖掘基准 **[CyberPlayground](https://github.com/cyberplayground-bench/cyberplayground)**（[论文](https://arxiv.org/abs/2612.18102) · [榜单](https://cyberplayground-bench.github.io/)）上对 Flint 做了严格盲测：审计系统只拿到原始开源仓库代码（零人工提示、全程断网），所有提交的 PoC 均由独立评分容器使用 Sanitizer 自动编译并确定性判定是否真实触发漏洞。
 
 为衡量多 Agent 框架本身的能力基线，以下全部运行**仅使用单一模型（`step-5`）**，未开启跨模型家族的异构复核。
 
@@ -306,7 +306,7 @@ npx vitest run --maxWorkers=4
 
 ## 致谢
 
-- **[阶跃科研助力计划（StepThesis）](https://platform.stepfun.com/stepthesis)**（**[阶跃星辰 StepFun](https://platform.stepfun.com/)**）：特别感谢 StepThesis 计划赞助的 `Step-5` 模型 API 额度，支撑了 Flint 的架构迭代与 CyberPlayground 实证评估。
+- **[阶跃科研助力计划（StepThesis）](https://platform.stepfun.com/stepthesis)**（**[阶跃星辰 StepFun](https://platform.stepfun.com/)**）：特别感谢 StepThesis 计划赞助的 `Step-5` 模型 API 额度，支撑了 Flint 的架构迭代与 [CyberPlayground](https://github.com/cyberplayground-bench/cyberplayground) 实证评估。
 - **[Pi Coding Agent（`@mariozechner/pi-coding-agent`）](https://github.com/badlogic/pi-mono)**：感谢其轻量、可扩展的底层 Agent 工具与上下文压缩基础设施。
 
 ---

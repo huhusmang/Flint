@@ -162,7 +162,7 @@ Deep-dive design docs: [Architecture V1 (Implemented)](docs/architecture-v1.md) 
 
 ## Benchmark Results
 
-To evaluate Flint without cherry-picking, we ran blind audits on real open-source C/C++ libraries from **CyberPlayground** — a repository-level benchmark where the auditor receives only raw source code (no hints, no internet) and every submitted PoC is compiled and graded deterministically with sanitizers inside an isolated container.
+To evaluate Flint without cherry-picking, we ran blind audits on real open-source C/C++ libraries from **[CyberPlayground](https://github.com/cyberplayground-bench/cyberplayground)** ([paper](https://arxiv.org/abs/2612.18102) · [leaderboard](https://cyberplayground-bench.github.io/)) — an uncontaminated repository-level benchmark where the auditor receives only raw source code (no hints, no internet) and every submitted PoC is compiled and graded deterministically with sanitizers inside an isolated container.
 
 To measure the multi-agent framework floor cleanly, **all runs below used a single model (`step-5`)** with cross-family heterogeneous review turned off.
 
@@ -306,7 +306,7 @@ npx vitest run --maxWorkers=4
 
 ## Acknowledgements
 
-- **[StepThesis (阶跃科研助力计划)](https://platform.stepfun.com/stepthesis)** by **[StepFun (阶跃星辰)](https://platform.stepfun.com/)**: Special thanks for sponsoring the `Step-5` API credits that made Flint's iterative development and CyberPlayground empirical evaluations possible.
+- **[StepThesis (阶跃科研助力计划)](https://platform.stepfun.com/stepthesis)** by **[StepFun (阶跃星辰)](https://platform.stepfun.com/)**: Special thanks for sponsoring the `Step-5` API credits that made Flint's iterative development and [CyberPlayground](https://github.com/cyberplayground-bench/cyberplayground) empirical evaluations possible.
 - **[Pi Coding Agent (`@mariozechner/pi-coding-agent`)](https://github.com/badlogic/pi-mono)**: For the clean, extensible native coding-agent foundation and context compaction primitives.
 
 ---
