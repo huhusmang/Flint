@@ -606,10 +606,16 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           c.originalSeverity && c.originalSeverity !== c.severity
             ? `${c.originalSeverity}->${c.severity}`
             : c.severity;
+        const authorChild = c.authorId ? this.activeChildren.get(c.authorId) : undefined;
+        const authorStillActive =
+          c.status === "pending" &&
+          authorChild !== undefined &&
+          (authorChild.record.status === "running" || authorChild.record.status === "queued");
         const posture = [
           c.attackerClass,
           c.defaultConfig === false ? "non-default" : undefined,
           c.verification?.proofMode ? `proof=${c.verification.proofMode}` : undefined,
+          authorStillActive ? `author=${c.authorId} running` : undefined,
         ]
           .filter(Boolean)
           .join("|");

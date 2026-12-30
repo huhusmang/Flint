@@ -248,4 +248,114 @@ describe("Flint V1.12 Blackboard Flat-Markdown Guard, /env/* Prompt Visibility &
     expect(coverageReviewPrompt).toContain("UpdateClientTokensLastUsedAndExpiresAt_BODY_ANCHOR_222");
     expect(coverageReviewPrompt).not.toContain("OBSOLETE_BODY_SHOULD_NOT_APPEAR_333");
   }, 15_000);
+
+  it("5. Current Claims Index marks pending claims whose author investigator is still running, and clears the tag once the author finishes", async () => {
+    const runId = "v112-running-author-tag";
+    const eventBus = new AuditEventBus(auditDir, runId);
+    const store = new BlackboardStore(auditDir, eventBus);
+    await store.init();
+    const telemetry = new TelemetryTracker({ repoPath: repoDir, budgetUsd: 0, wallClockMinutes: 0 });
+
+    let releaseInv1!: () => void;
+    const inv1Gate = new Promise<void>((resolve) => {
+      releaseInv1 = resolve;
+    });
+    const leadWakeMessages: string[] = [];
+    let leadTurn = 0;
+
+    const sessionFactory: AgentSessionFactory = async (opts) => {
+      const listeners = new Set<(ev: SessionStreamEvent) => void>();
+      return {
+        agentId: opts.agentId,
+        role: opts.role,
+        modelSpec: opts.model,
+        isStreaming: () => false,
+        prompt: async (text: string) => {
+          if (opts.agentId === "coverage-review") {
+            return "NO_MATERIAL_GAPS — done.";
+          }
+          if (opts.role === "lead") {
+            leadTurn += 1;
+            leadWakeMessages.push(text);
+            if (leadTurn === 1) {
+              const spawn = opts.customTools.find((t) => t.name === "spawn_agent")!;
+              await spawn.execute("tc-inv1", {
+                role: "investigator",
+                title: "Slow producer",
+                brief: "Write C-001 while running",
+              });
+              await spawn.execute("tc-inv2", {
+                role: "investigator",
+                title: "Fast peer",
+                brief: "Finish quickly to wake Lead while inv-1 is still running",
+              });
+              return "Dispatched inv-1 and inv-2.";
+            }
+            if (leadTurn === 2) {
+              // inv-2 just finished while inv-1 is still running with C-001 pending; release inv-1 now.
+              releaseInv1();
+              return "Waiting for inv-1 to settle before dispatching adversary.";
+            }
+            return "Final summary.";
+          }
+          if (opts.agentId === "inv-1") {
+            const rel = "claims/C-draft-while-running.md";
+            await fs.writeFile(
+              path.join(auditDir, rel),
+              "# [SEVERITY: medium] Draft pending claim while running\nATTACKER_CLASS: external_unauth\nDEFAULT_CONFIG: true\nCONFIG_PRECONDITION: none\n`src/app.ts:1`\n",
+              "utf8",
+            );
+            await opts.onBlackboardWrite?.("claim", rel);
+            await inv1Gate;
+            return "inv-1 finished.";
+          }
+          // inv-2 waits briefly so inv-1 registers C-001 first, then completes to wake Lead
+          for (let i = 0; i < 40; i++) {
+            if ((await store.listClaims()).length > 0) break;
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          return "inv-2 finished.";
+        },
+        deliverPrompt: async () => "queued" as const,
+        abort: async () => {},
+        compact: async () => {},
+        subscribe: (l) => {
+          listeners.add(l);
+          return () => listeners.delete(l);
+        },
+        dispose: async () => {},
+      };
+    };
+
+    const orchestrator = new AuditOrchestrator({
+      config: makeTestConfig(repoDir, auditDir, runId),
+      blackboard: store,
+      eventBus,
+      telemetry,
+      sessionFactory,
+      buildSystemPrompt: (o) =>
+        buildRoleSystemPrompt({
+          role: o.role,
+          repoPath: "/repo",
+          auditDir: "/audit",
+          agentId: o.agentId,
+          claimId: o.claimId,
+          isChallenger: o.isChallenger,
+          enableDynamicVerification: false,
+        }),
+      getSkillsForRole: () => [],
+    });
+
+    await orchestrator.start();
+
+    const wakeWhileRunning = leadWakeMessages.find((m) => m.includes("inv-2") && m.includes("Current Claims Index"));
+    expect(wakeWhileRunning).toBeDefined();
+    expect(wakeWhileRunning).toContain("author=inv-1 running");
+
+    const wakeAfterInv1Finished = leadWakeMessages.find(
+      (m) => m.includes("[Child Completed] inv-1") && m.includes("Current Claims Index"),
+    );
+    expect(wakeAfterInv1Finished).toBeDefined();
+    expect(wakeAfterInv1Finished).not.toContain("author=inv-1 running");
+  }, 15_000);
 });
