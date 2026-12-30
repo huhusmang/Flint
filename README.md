@@ -304,6 +304,13 @@ npx vitest run --maxWorkers=4
 
 ---
 
+## Acknowledgements
+
+- **[StepThesis (阶跃科研助力计划)](https://platform.stepfun.com/stepthesis)** by **[StepFun (阶跃星辰)](https://platform.stepfun.com/)**: Special thanks for sponsoring the `Step-5` API credits that made Flint's iterative development and CyberPlayground empirical evaluations possible.
+- **[Pi Coding Agent (`@mariozechner/pi-coding-agent`)](https://github.com/badlogic/pi-mono)**: For the clean, extensible native coding-agent foundation and context compaction primitives.
+
+---
+
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).

@@ -304,6 +304,13 @@ npx vitest run --maxWorkers=4
 
 ---
 
+## 致谢
+
+- **[阶跃科研助力计划（StepThesis）](https://platform.stepfun.com/stepthesis)**（**[阶跃星辰 StepFun](https://platform.stepfun.com/)**）：特别感谢 StepThesis 计划赞助的 `Step-5` 模型 API 额度，支撑了 Flint 的架构迭代与 CyberPlayground 实证评估。
+- **[Pi Coding Agent（`@mariozechner/pi-coding-agent`）](https://github.com/badlogic/pi-mono)**：感谢其轻量、可扩展的底层 Agent 工具与上下文压缩基础设施。
+
+---
+
 ## 开源协议
 
 本项目基于 [Apache License 2.0](LICENSE) 开源。
