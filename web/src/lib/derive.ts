@@ -215,6 +215,9 @@ export function claimStatusLabel(claim: ClaimRecord, runLive: boolean): string {
     }
     return EVIDENCE_TIER_LABELS[tier];
   }
+  if (tier === "env_blocked" && claim.verification?.blockReason === "masked") {
+    return "前置遮蔽";
+  }
   if (tier === "pending") {
     if (claim.status === "in_review" && runLive) return "复核中";
     return runLive ? "待复核" : "未复核";

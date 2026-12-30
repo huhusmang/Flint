@@ -1772,7 +1772,7 @@ export class WorkspaceStore {
                 ? `- 独立复核 (${focusedClaim.adversaryVerdict.verdict} · ${focusedClaim.adversaryVerdict.model}): ${focusedClaim.adversaryVerdict.summary}`
                 : "",
               focusedClaim.verification
-                ? `- 动态验证 (${focusedClaim.verification.verdict} [${focusedClaim.verification.tier}]): ${focusedClaim.verification.summary}${focusedClaim.verification.pocPath ? ` | PoC: ${focusedClaim.verification.pocPath}` : ""}${focusedClaim.verification.pocSha256 ? ` (SHA-256: ${focusedClaim.verification.pocSha256})` : ""}`
+                ? `- 动态验证 (${focusedClaim.verification.verdict}${focusedClaim.verification.blockReason ? `/${focusedClaim.verification.blockReason}` : ""} [${focusedClaim.verification.tier}]${focusedClaim.verification.sourceBasis === "after_local_fixes" ? ` · 修复前置 ${focusedClaim.verification.maskedByClaimId ?? "上游"} 后复现` : ""}): ${focusedClaim.verification.summary}${focusedClaim.verification.pocPath ? ` | PoC: ${focusedClaim.verification.pocPath}` : ""}${focusedClaim.verification.pocSha256 ? ` (SHA-256: ${focusedClaim.verification.pocSha256})` : ""}${focusedClaim.verification.localFixPatchPath ? ` | 前置补丁: ${focusedClaim.verification.localFixPatchPath}` : ""}`
                 : "",
               focusedClaim.content ? `\n### 漏洞声明原文\n${focusedClaim.content}` : "",
             ].filter(Boolean);

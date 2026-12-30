@@ -77,6 +77,7 @@ export function webJson(value: unknown, run?: RunSummary): string {
       }
       case "filePath":
       case "pocPath":
+      case "localFixPatchPath":
       case "logPath":
       case "replayLogPath":
       case "reportPath": {

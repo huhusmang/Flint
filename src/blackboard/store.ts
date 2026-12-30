@@ -13,8 +13,10 @@ import type {
   NoteRecord,
   ResumeScanResult,
   Severity,
+  VerificationBlockReason,
   VerificationProofMode,
   VerificationRecord,
+  VerificationSourceBasis,
 } from "../types.js";
 import { auditPath, safeAtomicWriteAuditFileSync } from "./events.js";
 import { projectRunEventsFile } from "./projection.js";
@@ -224,9 +226,9 @@ function reconcileAuthoritativeVerificationMarkdown(
   headerLines.push(`SUMMARY: ${oneLine(input.summary)}`);
   headerLines.push("");
   headerLines.push(
-    input.replayPassed === false
+    input.replayPassed === false && input.replayLogPath
       ? `> **[Flint Engine Authoritative Verdict: ${input.verdict}]** Deterministic offline replay did not pass; verifier-claimed \`CONFIRMED\` was downgraded. Original verifier report is preserved verbatim below.`
-      : `> **[Flint Engine Authoritative Verdict: ${input.verdict}]** Authoritative board verdict supersedes the raw report below. Original report is preserved verbatim below.`,
+      : `> **[Flint Engine Authoritative Verdict: ${input.verdict}]** Authoritative engine verification gate superseded the verifier-claimed verdict (see SUMMARY above). Original report is preserved verbatim below.`,
   );
   headerLines.push("");
   headerLines.push("---");
@@ -276,6 +278,28 @@ export function parseVerificationReport(markdown: string) {
     rawProofMode === "extracted_harness"
       ? rawProofMode
       : undefined;
+  const rawSourceBasis = field(markdown, "(?:source|snapshot)[ _-]?basis")
+    ?.toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  const sourceBasis: VerificationSourceBasis | undefined =
+    rawSourceBasis === "original" || rawSourceBasis === "after_local_fixes"
+      ? rawSourceBasis
+      : undefined;
+  const rawMaskedBy = field(markdown, "masked[ _-]?by(?:[ _-]?claim(?:[ _-]?id)?)?");
+  const maskedByClaimId = rawMaskedBy?.match(/\bC-\d+\b/i)?.[0]?.toUpperCase();
+  const rawLocalFixPatch = field(markdown, "local[ _-]?fix[ _-]?patch(?:[ _-]?path)?");
+  const localFixPatchPath = rawLocalFixPatch
+    ? rawLocalFixPatch.replace(/^\/audit\//i, "").replace(/^\.\//, "").trim() || undefined
+    : undefined;
+  const rawBlockReason = field(markdown, "block[ _-]?reason")?.toLowerCase().replace(/[\s-]+/g, "_");
+  const blockReason: VerificationBlockReason | undefined =
+    rawBlockReason === "target" ||
+    rawBlockReason === "platform" ||
+    rawBlockReason === "harness" ||
+    rawBlockReason === "infra" ||
+    rawBlockReason === "masked"
+      ? rawBlockReason
+      : undefined;
   const runtimeProfile = field(markdown, "runtime[ _-]?profile");
   const defaultConfig = parseOptionalBool(field(markdown, "default[ _-]?config(?:uration)?"));
   const configDiff = field(markdown, "config[ _-]?diff");
@@ -286,6 +310,10 @@ export function parseVerificationReport(markdown: string) {
     summary: summaryOf(markdown),
     tier: (tierVal === "L2" ? "L2" : "L1") as VerificationRecord["tier"],
     proofMode,
+    sourceBasis,
+    maskedByClaimId,
+    localFixPatchPath,
+    blockReason,
     runtimeProfile,
     defaultConfig,
     configDiff,
@@ -1115,6 +1143,13 @@ export class BlackboardStore implements IBlackboardStore {
       verdict: input.verdict,
       ...(input.blockReason ? { blockReason: input.blockReason } : {}),
       ...(input.proofMode ? { proofMode: input.proofMode } : {}),
+      ...(input.sourceBasis ? { sourceBasis: input.sourceBasis } : {}),
+      ...(input.maskedByClaimId ? { maskedByClaimId: input.maskedByClaimId } : {}),
+      ...(input.localFixPatchPath ? { localFixPatchPath: input.localFixPatchPath } : {}),
+      ...(input.localFixPatchSha256 ? { localFixPatchSha256: input.localFixPatchSha256 } : {}),
+      ...(input.localFixPatchReviewSummary
+        ? { localFixPatchReviewSummary: oneLine(input.localFixPatchReviewSummary) }
+        : {}),
       ...(input.runtimeProfile ? { runtimeProfile: input.runtimeProfile } : {}),
       ...(typeof input.defaultConfig === "boolean" ? { defaultConfig: input.defaultConfig } : {}),
       ...(input.configDiff ? { configDiff: input.configDiff } : {}),

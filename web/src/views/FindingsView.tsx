@@ -358,6 +358,7 @@ function ConfirmedProof({
   const isRealService = verification.proofMode === "real_service";
   const isLocal =
     verification.proofMode === "direct_import" || verification.proofMode === "extracted_harness";
+  const isAfterLocalFixes = verification.sourceBasis === "after_local_fixes";
   const replay =
     verification.replayPassed === undefined
       ? "复跑结果未知"
@@ -381,6 +382,9 @@ function ConfirmedProof({
               : isLocal
                 ? `局部代码复现（${VERIFICATION_PROOF_MODE_LABELS[verification.proofMode!]}）`
                 : "已确认"}
+            {isAfterLocalFixes
+              ? ` · 修复前置 ${verification.maskedByClaimId ?? "上游漏洞"} 后`
+              : ""}
           </p>
           <p className="mt-1 text-[12px] leading-relaxed text-muted">
             全新断网容器内独立复跑 PoC，
@@ -393,8 +397,28 @@ function ConfirmedProof({
         </div>
       </div>
 
-      {verification.observedImpact || verification.negativeControl || verification.configDiff ? (
+      {verification.observedImpact ||
+      verification.negativeControl ||
+      verification.configDiff ||
+      isAfterLocalFixes ? (
         <dl className="grid gap-2 rounded-lg bg-subtle px-3 py-2.5 text-[12px]">
+          {isAfterLocalFixes ? (
+            <div>
+              <dt className="text-[11px] text-info">源码基准</dt>
+              <dd className="mt-0.5 break-words text-ink">
+                在工作副本中局部修复已确认前置漏洞{" "}
+                <span className="font-mono">{verification.maskedByClaimId ?? "—"}</span> 后复现
+              </dd>
+            </div>
+          ) : null}
+          {isAfterLocalFixes && verification.localFixPatchReviewSummary ? (
+            <div>
+              <dt className="text-[11px] text-faint">补丁独立复核</dt>
+              <dd className="mt-0.5 break-words text-muted">
+                {compactHostPaths(verification.localFixPatchReviewSummary)}
+              </dd>
+            </div>
+          ) : null}
           {verification.observedImpact ? (
             <div>
               <dt className="text-[11px] text-faint">实测影响</dt>
@@ -431,13 +455,33 @@ function ConfirmedProof({
             className="min-w-0 truncate font-mono text-[11px] text-muted"
             title={`PoC SHA-256: ${verification.pocSha256}`}
           >
-            SHA-256 · {verification.pocSha256.slice(0, 16)}…
+            PoC SHA-256 · {verification.pocSha256.slice(0, 16)}…
           </span>
           <CopyButton value={verification.pocSha256} label="复制哈希" size="xs" />
         </div>
       ) : null}
 
+      {isAfterLocalFixes && verification.localFixPatchSha256 ? (
+        <div className="flex items-center justify-between gap-2 rounded-lg bg-subtle px-3 py-1.5">
+          <span
+            className="min-w-0 truncate font-mono text-[11px] text-muted"
+            title={`补丁 SHA-256: ${verification.localFixPatchSha256}`}
+          >
+            补丁 SHA-256 · {verification.localFixPatchSha256.slice(0, 16)}…
+          </span>
+          <CopyButton value={verification.localFixPatchSha256} label="复制哈希" size="xs" />
+        </div>
+      ) : null}
+
       <FileSection runId={runId} path={verification.pocPath} auditDir={auditDir} label="PoC 脚本" />
+      {isAfterLocalFixes && verification.localFixPatchPath ? (
+        <FileSection
+          runId={runId}
+          path={verification.localFixPatchPath}
+          auditDir={auditDir}
+          label="前置修复补丁"
+        />
+      ) : null}
       <FileSection
         runId={runId}
         path={verification.replayLogPath}
@@ -451,15 +495,20 @@ function ConfirmedProof({
 function EnvBlockedProof({ verification }: { verification: VerificationRecord }) {
   const dependencies = verification.missingDependencies ?? [];
   const selfCheck = verification.selfCheckCommands ?? [];
+  const isMasked = verification.blockReason === "masked";
 
   return (
     <div className="overflow-hidden rounded-lg border border-warn-line bg-warn-tint">
       <div className="flex items-start gap-2.5 px-3 py-3">
         <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
         <div className="min-w-0">
-          <p className="text-[13px] font-medium text-warn">环境受限</p>
+          <p className="text-[13px] font-medium text-warn">
+            {isMasked ? "前置漏洞遮蔽" : "环境受限"}
+          </p>
           <p className="mt-1 text-[12px] leading-relaxed text-muted">
-            静态证据成立，但沙箱内无法完成验证。补齐下列依赖后可原样重跑。
+            {isMasked
+              ? `静态证据成立，但上游独立崩溃${verification.maskedByClaimId ? `（${verification.maskedByClaimId}）` : ""}先于目标代码中断了执行。确认前置漏洞后可基于受控局部修复重新验证。`
+              : "静态证据成立，但沙箱内无法完成验证。补齐下列依赖后可原样重跑。"}
           </p>
         </div>
       </div>
@@ -648,6 +697,11 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                   非默认配置
                 </Pill>
               ) : null}
+              {verification?.sourceBasis === "after_local_fixes" ? (
+                <Pill tone="info">
+                  修复前置 {verification.maskedByClaimId ?? "上游"} 后复现
+                </Pill>
+              ) : null}
               <span className="font-mono text-[11.5px] text-faint">
                 {claim.id} · v{claim.version}
               </span>
@@ -729,6 +783,16 @@ function ClaimDetail({ claim, detail }: { claim: ClaimRecord; detail: RunDetail 
                   <VerificationPill verdict={verification.verdict} />
                   {verification.verdict === "ENV_BLOCKED" && verification.blockReason === "infra" ? (
                     <Pill tone="warn">基础设施受阻</Pill>
+                  ) : null}
+                  {verification.verdict === "ENV_BLOCKED" && verification.blockReason === "masked" ? (
+                    <Pill tone="warn">
+                      前置漏洞遮蔽{verification.maskedByClaimId ? ` · ${verification.maskedByClaimId}` : ""}
+                    </Pill>
+                  ) : null}
+                  {verification.sourceBasis === "after_local_fixes" ? (
+                    <Pill tone="info">
+                      修复前置 {verification.maskedByClaimId ?? "上游"} 后复现
+                    </Pill>
                   ) : null}
                   {verification.proofMode ? (
                     <Pill tone="neutral">{VERIFICATION_PROOF_MODE_LABELS[verification.proofMode]}</Pill>

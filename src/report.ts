@@ -106,9 +106,15 @@ export function generateAuditReport(input: GenerateReportInput): string {
   const confirmed = sorted.filter((c) => c.status === "confirmed");
   const realServiceConfirmed = confirmed.filter(isRealServiceConfirmed);
   const localReproConfirmed = confirmed.filter((c) => !isRealServiceConfirmed(c));
+  const afterLocalFixesConfirmed = confirmed.filter(
+    (c) => c.verification?.sourceBasis === "after_local_fixes",
+  );
   const envBlocked = sorted.filter((c) => c.status === "env_blocked");
   const infraBlocked = envBlocked.filter((c) => c.verification?.blockReason === "infra");
-  const targetEnvBlocked = envBlocked.filter((c) => c.verification?.blockReason !== "infra");
+  const maskedBlocked = envBlocked.filter((c) => c.verification?.blockReason === "masked");
+  const targetEnvBlocked = envBlocked.filter(
+    (c) => c.verification?.blockReason !== "infra" && c.verification?.blockReason !== "masked",
+  );
   const staticPassed = sorted.filter((c) => c.status === "passed" || c.status === "verifying");
   const excluded = sorted.filter((c) => c.status === "rejected" || c.status === "refuted");
   const duplicates = sorted.filter((c) => c.status === "duplicate");
@@ -121,6 +127,7 @@ export function generateAuditReport(input: GenerateReportInput): string {
   );
 
   const repoDisplayName = path.basename(config.repoPath.replace(/[\\/]+$/, "")) || "repo";
+  const maskedClause = maskedBlocked.length > 0 ? `、${maskedBlocked.length} 条前置漏洞遮蔽待解封项` : "";
   const infraClause = infraBlocked.length > 0 ? `、${infraBlocked.length} 条验证基础设施受阻待重跑项` : "";
   const condClause =
     conditionalOrPrivileged.length > 0
@@ -134,12 +141,15 @@ export function generateAuditReport(input: GenerateReportInput): string {
   if (localReproConfirmed.length > 0) {
     confirmedSummaryParts.push(`${localReproConfirmed.length} 条局部代码复现`);
   }
+  if (afterLocalFixesConfirmed.length > 0) {
+    confirmedSummaryParts.push(`含 ${afterLocalFixesConfirmed.length} 条修复前置漏洞后复现`);
+  }
 
   const postureHeadline =
     confirmed.length > 0
-      ? `发现 ${confirmed.length} 条经断网容器独立复跑通过的漏洞（${confirmedSummaryParts.join("，")}），另保留 ${targetEnvBlocked.length} 条目标/平台环境受限项${infraClause}与 ${staticPassed.length} 条静态放行待验项${condClause}。`
+      ? `发现 ${confirmed.length} 条经断网容器独立复跑通过的漏洞（${confirmedSummaryParts.join("，")}），另保留 ${targetEnvBlocked.length} 条目标/平台环境受限项${maskedClause}${infraClause}与 ${staticPassed.length} 条静态放行待验项${condClause}。`
       : envBlocked.length + staticPassed.length > 0
-        ? `未产生动态复跑通过的 PoC，但有 ${targetEnvBlocked.length} 条目标/平台环境受限项（ENV_BLOCKED）${infraClause}与 ${staticPassed.length} 条经反方证伪放行（PASS）的静态候选洞需结合现场环境确认${condClause}。`
+        ? `未产生动态复跑通过的 PoC，但有 ${targetEnvBlocked.length} 条目标/平台环境受限项（ENV_BLOCKED）${maskedClause}${infraClause}与 ${staticPassed.length} 条经反方证伪放行（PASS）的静态候选洞需结合现场环境确认${condClause}。`
         : `本次审计共审阅 ${telemetry.touchedFilesCount}/${telemetry.totalSourceFilesCount} 个源码文件，未发现穿过独立证伪官的高确定性漏洞（已排除 ${excluded.length} 条误报/撤回/运行时拦截线索）。`;
 
   const totalInput = telemetry.totalInputTokens ?? 0;
@@ -196,17 +206,25 @@ export function generateAuditReport(input: GenerateReportInput): string {
       `| :--- | :---: | :---: | :---: | :--- | :--- | :--- |`,
     );
     for (const c of actionable) {
+      const afterFixSuffix =
+        c.status === "confirmed" && c.verification?.sourceBasis === "after_local_fixes"
+          ? `（修复前置 ${c.verification.maskedByClaimId ?? "上游漏洞"} 后）`
+          : "";
       const badge =
         c.status === "confirmed"
-          ? isRealServiceConfirmed(c)
-            ? "**CONFIRMED** (真实服务)"
-            : c.verification?.proofMode
-              ? `**局部复现** (${PROOF_MODE_LABELS[c.verification.proofMode] ?? c.verification.proofMode})`
-              : "**CONFIRMED**"
+          ? `${
+              isRealServiceConfirmed(c)
+                ? "**CONFIRMED** (真实服务)"
+                : c.verification?.proofMode
+                  ? `**局部复现** (${PROOF_MODE_LABELS[c.verification.proofMode] ?? c.verification.proofMode})`
+                  : "**CONFIRMED**"
+            }${afterFixSuffix}`
           : c.status === "env_blocked"
             ? c.verification?.blockReason === "infra"
               ? "`ENV_BLOCKED (INFRA)`"
-              : "`ENV_BLOCKED`"
+              : c.verification?.blockReason === "masked"
+                ? `\`ENV_BLOCKED (前置遮蔽${c.verification.maskedByClaimId ? `: ${c.verification.maskedByClaimId}` : ""})\``
+                : "`ENV_BLOCKED`"
             : "`STATIC_PASS`";
       const anchors = c.anchors.map((a) => `\`${a}\``).join(", ") || "—";
       const action =
@@ -274,6 +292,24 @@ export function generateAuditReport(input: GenerateReportInput): string {
         lines.push(
           `- **动态验证官裁决**：\`${c.verification.verdict}\`${blockTag} [${c.verification.tier}]${proofDetail}${runtimeDetail} — ${c.verification.summary}`,
         );
+        if (c.verification.sourceBasis === "after_local_fixes") {
+          lines.push(
+            `- **源码基准**：修复已确认前置漏洞 \`${c.verification.maskedByClaimId ?? "unknown"}\` 后复现（\`after_local_fixes\`）`,
+          );
+          if (c.verification.localFixPatchPath) {
+            const patchHashPart = c.verification.localFixPatchSha256
+              ? `（SHA-256: \`${c.verification.localFixPatchSha256}\`）`
+              : "";
+            lines.push(`- **前置修复补丁**：\`${c.verification.localFixPatchPath}\`${patchHashPart}`);
+          }
+          if (c.verification.localFixPatchReviewSummary) {
+            lines.push(`- **补丁独立复核**：${c.verification.localFixPatchReviewSummary}`);
+          }
+        } else if (c.verification.blockReason === "masked") {
+          lines.push(
+            `- **遮蔽前置漏洞**：${c.verification.maskedByClaimId ? `\`${c.verification.maskedByClaimId}\`` : "上游崩溃尚未归档（需先确认前置崩溃后重验）"}`,
+          );
+        }
         if (c.verification.observedImpact) {
           lines.push(`- **实测影响**：${c.verification.observedImpact}`);
         }

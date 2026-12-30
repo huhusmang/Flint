@@ -55,7 +55,10 @@ import {
 import { AuditEventBus } from "./blackboard/events.js";
 import { projectRunEventsFile } from "./blackboard/projection.js";
 import { BlackboardStore } from "./blackboard/store.js";
-import { finalizeClaimVerification } from "./blackboard/verification-finalize.js";
+import {
+  finalizeClaimVerification,
+  reviewLocalFixPatchWithAdversary,
+} from "./blackboard/verification-finalize.js";
 import { TelemetryTracker } from "./telemetry.js";
 import { AuditOrchestrator } from "./scheduler/orchestrator.js";
 import {
@@ -683,12 +686,26 @@ export class FlintRunner implements IFlintRunner {
     });
 
     try {
-      const prompt = [
+      const existingClaims = await blackboard.listClaims(false);
+      const confirmedOthers = existingClaims.filter(
+        (c) => c.status === "confirmed" && c.id !== claim.id,
+      );
+      const promptParts = [
         `## On-Demand Verification for ${claim.id} (v${claim.version} — ${claim.severity.toUpperCase()})`,
         `File: \`${claim.relPath}\``,
         "",
         claim.content ?? claim.title,
-      ].join("\n");
+      ];
+      if (confirmedOthers.length > 0) {
+        promptParts.push(
+          "",
+          "## Already-Confirmed Claims (Reference ONLY for `MASKED_BY` if an Upstream Crash Blocks Reaching Target)",
+          ...confirmedOthers.map(
+            (c) => `- ${c.id}: ${c.title}${c.anchors.length > 0 ? ` (${c.anchors.join(", ")})` : ""}`,
+          ),
+        );
+      }
+      const prompt = promptParts.join("\n");
 
       const rawText = await session.prompt(prompt);
       const finalized = await finalizeClaimVerification({
@@ -703,6 +720,14 @@ export class FlintRunner implements IFlintRunner {
         // On-demand verification always persists an updated record (including infra ENV_BLOCKED)
         // so the caller gets an explicit VerificationRecord back.
         keepPassedOnReplayInfraFailure: false,
+        reviewLocalFixPatch: async (review) =>
+          await reviewLocalFixPatchWithAdversary({
+            sessionFactory,
+            repoPath,
+            auditDir,
+            adversaryModel: config.roles.adversary.model,
+            review,
+          }),
       });
       if (finalized.kind !== "recorded") {
         throw new Error(`Verification finalization for ${claimId} returned ${finalized.kind}: ${finalized.summary}`);

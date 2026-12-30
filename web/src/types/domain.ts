@@ -138,8 +138,9 @@ export interface AdversaryResult {
   createdAt: string;
 }
 
-export type VerificationBlockReason = "target" | "platform" | "harness" | "infra";
+export type VerificationBlockReason = "target" | "platform" | "harness" | "infra" | "masked";
 export type VerificationProofMode = "real_service" | "direct_import" | "extracted_harness";
+export type VerificationSourceBasis = "original" | "after_local_fixes";
 
 export interface RuntimeProfileRecord {
   profile: string;
@@ -168,6 +169,11 @@ export interface VerificationRecord {
   verdict: VerificationVerdict;
   blockReason?: VerificationBlockReason;
   proofMode?: VerificationProofMode;
+  sourceBasis?: VerificationSourceBasis;
+  maskedByClaimId?: string;
+  localFixPatchPath?: string;
+  localFixPatchSha256?: string;
+  localFixPatchReviewSummary?: string;
   runtimeProfile?: string;
   defaultConfig?: boolean;
   configDiff?: string;

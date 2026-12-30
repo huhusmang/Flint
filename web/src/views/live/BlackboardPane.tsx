@@ -75,7 +75,11 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
         badge:
           claim.status === "duplicate" && claim.duplicateOf
             ? `${SEVERITY_LABELS[claim.severity]} · 并入 ${claim.duplicateOf}`
-            : `${SEVERITY_LABELS[claim.severity]} · ${CLAIM_STATUS_LABELS[claim.status]}`,
+            : claim.status === "env_blocked" && claim.verification?.blockReason === "masked"
+              ? `${SEVERITY_LABELS[claim.severity]} · 前置遮蔽`
+              : claim.status === "confirmed" && claim.verification?.sourceBasis === "after_local_fixes"
+                ? `${SEVERITY_LABELS[claim.severity]} · 修复前置后确认`
+                : `${SEVERITY_LABELS[claim.severity]} · ${CLAIM_STATUS_LABELS[claim.status]}`,
         tone:
           claim.status === "confirmed"
             ? ("ok" as Tone)
@@ -140,6 +144,7 @@ function entriesFor(tab: BoardTab, detail: RunDetail): BoardEntry[] {
                 : "warn";
           push(claim.id, "验证报告", verification.reportPath, tone);
           push(claim.id, "PoC 脚本", verification.pocPath, tone);
+          push(claim.id, "前置修复补丁", verification.localFixPatchPath, tone);
           push(claim.id, "独立复跑日志", verification.replayLogPath, tone);
         }
       }

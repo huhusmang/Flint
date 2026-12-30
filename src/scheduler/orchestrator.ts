@@ -25,7 +25,10 @@ import {
   BlackboardStore,
   parseAdversaryReport,
 } from "../blackboard/store.js";
-import { finalizeClaimVerification } from "../blackboard/verification-finalize.js";
+import {
+  finalizeClaimVerification,
+  reviewLocalFixPatchWithAdversary,
+} from "../blackboard/verification-finalize.js";
 import { persistedEvents } from "../blackboard/events.js";
 import { generateAuditReport } from "../report.js";
 import { TaskQueue, withExponentialBackoff } from "./queue.js";
@@ -615,6 +618,12 @@ export class AuditOrchestrator implements IAuditOrchestrator {
           c.attackerClass,
           c.defaultConfig === false ? "non-default" : undefined,
           c.verification?.proofMode ? `proof=${c.verification.proofMode}` : undefined,
+          c.verification?.sourceBasis === "after_local_fixes"
+            ? `after_local_fixes(${c.verification.maskedByClaimId ?? "upstream"})`
+            : undefined,
+          c.verification?.blockReason === "masked"
+            ? `masked(${c.verification.maskedByClaimId ?? "upstream"})`
+            : undefined,
           authorStillActive ? `author=${c.authorId} running` : undefined,
         ]
           .filter(Boolean)
@@ -1379,10 +1388,27 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       }
     }
 
-    if (record.role === "verifier" && this.deps.sandboxRuntime?.formatPeerEnvIndex) {
-      const peerEnv = (await this.deps.sandboxRuntime.formatPeerEnvIndex().catch(() => ""))?.trim();
-      if (peerEnv) {
-        sections.push(`## Available Peer Environment Snapshots & Notes\n${peerEnv}`);
+    if (record.role === "verifier") {
+      const confirmedClaims = this.cachedClaims.filter(
+        (c) => c.status === "confirmed" && c.id !== record.claimId,
+      );
+      if (confirmedClaims.length > 0) {
+        const confirmedLines = confirmedClaims
+          .map((c) => {
+            const anchors = c.anchors.length > 0 ? ` (${c.anchors.join(", ")})` : "";
+            return `- ${c.id}: ${c.title}${anchors}`;
+          })
+          .join("\n");
+        sections.push(
+          `## Already-Confirmed Claims (Reference ONLY for \`MASKED_BY\` if an Upstream Crash Blocks Reaching Target)\n` +
+            `${confirmedLines}`,
+        );
+      }
+      if (this.deps.sandboxRuntime?.formatPeerEnvIndex) {
+        const peerEnv = (await this.deps.sandboxRuntime.formatPeerEnvIndex().catch(() => ""))?.trim();
+        if (peerEnv) {
+          sections.push(`## Available Peer Environment Snapshots & Notes\n${peerEnv}`);
+        }
       }
     }
 
@@ -1536,6 +1562,18 @@ export class AuditOrchestrator implements IAuditOrchestrator {
       recentHasInfraError: child.recentErrors.some((e) => e.detail.includes("[Flint Sandbox Infra:")),
       signal,
       keepPassedOnReplayInfraFailure: true,
+      reviewLocalFixPatch: async (review) =>
+        await reviewLocalFixPatchWithAdversary({
+          sessionFactory: this.deps.sessionFactory,
+          repoPath: this.deps.config.repoPath,
+          auditDir: this.deps.config.auditDir,
+          adversaryModel: this.deps.config.roles.adversary.model,
+          review,
+          onUsage: (patchAgentId, usage) => {
+            this.deps.telemetry.recordUsage(patchAgentId, usage);
+            this.emitTelemetry(false);
+          },
+        }),
       onReplayStart: (command) => {
         const replayStartedAtMs = Date.now();
         child.lastActivityAtMs = replayStartedAtMs;
