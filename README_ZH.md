@@ -211,7 +211,7 @@ Flint 的整套多 Agent 架构，正是从运行时与沙箱边界出发来解�
 
 ```bash
 # 1. 克隆仓库、安装前后端依赖并构建
-git clone <your-repo-url> flint && cd flint
+git clone https://github.com/huhusmang/Flint.git flint && cd flint
 npm install && npm --prefix web install
 npm run build
 

@@ -211,7 +211,7 @@ To measure the multi-agent framework floor cleanly, **all runs below used a sing
 
 ```bash
 # 1. Clone, install dependencies (backend + React workbench), and build
-git clone <your-repo-url> flint && cd flint
+git clone https://github.com/huhusmang/Flint.git flint && cd flint
 npm install && npm --prefix web install
 npm run build
 

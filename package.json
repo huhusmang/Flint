@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Flint — Reactive multi-agent white-box security auditing & deterministic verification workbench",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/huhusmang/Flint.git"
+  },
+  "homepage": "https://github.com/huhusmang/Flint#readme",
+  "bugs": {
+    "url": "https://github.com/huhusmang/Flint/issues"
+  },
   "type": "module",
   "keywords": [
     "security",
